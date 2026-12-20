@@ -227,11 +227,10 @@ fn open_tcp(host: &str, port: u16) -> io::Result<TcpStream> {
 
 pub fn list_ports() -> Vec<String> {
     #[cfg(feature = "serial")]
-    let mut v = list_serial_ports();
+    let serial = list_serial_ports();
     #[cfg(not(feature = "serial"))]
-    let mut v = Vec::new();
-    v.push(SIMULATOR.into());
-    v
+    let serial = Vec::new();
+    serial.into_iter().chain([SIMULATOR.into()]).collect()
 }
 
 #[cfg(feature = "serial")]
@@ -1321,6 +1320,70 @@ mod tests {
             assert!(serial_port_priority(&other_usb) < serial_port_priority(&legacy));
         }
         assert_eq!(list_ports().last().map(String::as_str), Some(SIMULATOR));
+    }
+
+    /// Connect a polled worker to the simulator and drain events until it reports in.
+    fn polled_simulator() -> (PolledWorker, Sender<DevCmd>, Receiver<DevEvent>) {
+        let (mut worker, tx, rx) = PolledWorker::new();
+        tx.send(DevCmd::ConnectTransport { name: SIMULATOR.into(), transport: Box::new(Simulator::new()) }).unwrap();
+        let deadline = Instant::now() + Duration::from_secs(5);
+        loop {
+            assert!(Instant::now() < deadline, "simulator never connected");
+            worker.poll();
+            if rx.try_iter().any(|e| matches!(e, DevEvent::Connected(_))) {
+                return (worker, tx, rx);
+            }
+            std::thread::sleep(Duration::from_millis(5));
+        }
+    }
+
+    fn finished(rx: &Receiver<DevEvent>) -> Vec<(bool, String)> {
+        rx.try_iter()
+            .filter_map(|e| match e {
+                DevEvent::JobFinished { ok, msg } => Some((ok, msg)),
+                _ => None,
+            })
+            .collect()
+    }
+
+    #[test]
+    fn job_commands_are_refused_while_disconnected() {
+        let (mut worker, tx, rx) = PolledWorker::new();
+        tx.send(DevCmd::StartJob { name: "t".into(), lines: vec!["G0 X1".into()] }).unwrap();
+        tx.send(DevCmd::UploadAndRun { name: "t".into(), gcode: "G0 X1".into(), http_port: 80 }).unwrap();
+        tx.send(DevCmd::Line("G0 X1".into())).unwrap();
+        worker.poll();
+        assert_eq!(
+            finished(&rx),
+            [(false, "Not connected".into()), (false, "SD upload needs a WiFi connection".into())],
+        );
+    }
+
+    #[test]
+    fn second_job_is_refused_while_one_is_running() {
+        let (mut worker, tx, rx) = polled_simulator();
+        let slow: Vec<String> = (0..20).map(|i| format!("G1 X{} F600 S100", if i % 2 == 0 { 100 } else { 0 })).collect();
+        tx.send(DevCmd::StartJob { name: "first".into(), lines: slow }).unwrap();
+        tx.send(DevCmd::StartJob { name: "second".into(), lines: vec!["G0 X0".into()] }).unwrap();
+        worker.poll();
+        assert_eq!(finished(&rx), [(false, "A job is already running".into())]);
+    }
+
+    #[test]
+    fn console_passwords_are_masked_in_the_log() {
+        let (mut worker, tx, rx) = polled_simulator();
+        tx.send(DevCmd::Line("  $Sta/Password=hunter2  ".into())).unwrap();
+        tx.send(DevCmd::Line("$Sta/SSID=home".into())).unwrap();
+        tx.send(DevCmd::Line("   ".into())).unwrap();
+        worker.poll();
+        let sent: Vec<String> = rx
+            .try_iter()
+            .filter_map(|e| match e {
+                DevEvent::Log(LogKind::Sent, l) => Some(l),
+                _ => None,
+            })
+            .collect();
+        assert_eq!(sent, ["$Sta/Password=********", "$Sta/SSID=home"]);
     }
 
     #[test]
