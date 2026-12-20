@@ -1,0 +1,5173 @@
+//! The main window: workspace with canvas, Cuts/Layers,
+//! Laser / Move / Console panels and a colour palette.
+
+use std::collections::{BTreeSet, HashMap, HashSet, VecDeque};
+use std::path::{Path, PathBuf};
+use std::sync::mpsc::{self, Receiver, Sender};
+use std::sync::{Arc, Weak};
+use std::time::Instant;
+
+use eframe::egui::{
+    self, Align2, Color32, FontId, Key, Modifiers, Pos2, Rect, RichText, Sense, Shape, Stroke, StrokeKind, Vec2,
+};
+
+use crate::device::{self, DevCmd, DevEvent, LogKind};
+use crate::discover::{self, Found};
+use crate::gcode::{self, JobOptions, Seg, Stats};
+use crate::geom::{dist_point_segment, point_in_polygon, Affine, BBox, P};
+use crate::dxf;
+use crate::import;
+use crate::joblog::{self, JobStart};
+use crate::machine_state::{Conn, JobRun, MachineEffect, MachineState};
+use crate::jobgen::{GenOutput, GenTask, Limits, Poll};
+use crate::testgen::{self, CellShape, RowVar, TestKind, TestParams};
+use crate::ipc;
+use crate::pulse;
+use crate::materials::{MaterialStore, Preset};
+use crate::materials_ui::{Notice, PresetsUi};
+use crate::model::{Checklist, ChecklistEntry, Dither, FrameShape, LayerMode, LeadKind, MachineOrigin, ObjKind, Object, PathData, Project, RasterImage, Seam, Settings, StartAnchor, StartFrom, PALETTE};
+use crate::uiutil::{self, BLUE, COOL, ICE, MIDNIGHT, PAPER, SLATE};
+
+mod arrange_ui;
+mod fill_ui;
+mod history_file;
+mod layers_ui;
+mod preview_raster;
+mod probe_ui;
+mod resume_ui;
+
+const MAX_RATE: f64 = gcode::EST_MAX_RATE;
+const ACCEL: f64 = gcode::EST_ACCEL;
+const LIMITS: Limits = Limits { max_rate: MAX_RATE, accel: ACCEL };
+const UNDO_LIMIT: usize = 100;
+
+fn link_transforms_match(a: Affine, b: Affine) -> bool {
+    const EPSILON: f64 = 1e-9;
+    [a.a - b.a, a.b - b.b, a.c - b.c, a.d - b.d, a.e - b.e, a.f - b.f]
+        .into_iter()
+        .all(|delta| delta.abs() <= EPSILON)
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Tool {
+    Select,
+    Rect,
+    Ellipse,
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Tab {
+    Laser,
+    Move,
+    Console,
+}
+
+enum Drag {
+    None,
+    Move { start: P, start_bb: BBox, orig: Vec<(u64, Affine)> },
+    Scale { anchor: P, start_bb: BBox, corner: P, orig: Vec<(u64, Affine)> },
+    Rubber { start: Pos2 },
+    Create { start: P },
+}
+
+/// Job history window state.
+struct History {
+    open: bool,
+    rows: Vec<joblog::JobRecord>,
+    load_error: Option<String>,
+    filter: String,
+    /// 0 start, 1 file, 2 connection, 3 est, 4 actual, 5 result
+    sort_col: usize,
+    sort_desc: bool,
+    filtered_idx: Vec<usize>,
+    index_key: Option<(String, usize, bool)>,
+    confirm_clear: bool,
+    open_error_tx: Sender<String>,
+    open_error_rx: Receiver<String>,
+}
+
+impl History {
+    fn refresh_index(&mut self) {
+        if self.index_key.as_ref().is_some_and(|(filter, col, desc)| {
+            (filter, *col, *desc) == (&self.filter, self.sort_col, self.sort_desc)
+        }) {
+            return;
+        }
+        let mut idx: Vec<_> = (0..self.rows.len())
+            .filter(|&i| joblog::matches_filter(&self.rows[i], &self.filter))
+            .collect();
+        idx.sort_by(|&a, &b| {
+            let (x, y) = (&self.rows[a], &self.rows[b]);
+            let order = match self.sort_col {
+                1 => x.file.to_lowercase().cmp(&y.file.to_lowercase()),
+                2 => x.connection.cmp(&y.connection),
+                3 => x.estimate_s.total_cmp(&y.estimate_s),
+                4 => x.duration_s.total_cmp(&y.duration_s),
+                5 => x.result.cmp(&y.result),
+                _ => x.start.cmp(&y.start),
+            };
+            if self.sort_desc { order.reverse() } else { order }
+        });
+        self.filtered_idx = idx;
+        self.index_key = Some((self.filter.clone(), self.sort_col, self.sort_desc));
+    }
+}
+
+struct Preview {
+    segs: Vec<Seg>,
+    stats: Stats,
+    texture: Option<PreviewTexture>,
+}
+
+struct PreviewTexture {
+    handle: egui::TextureHandle,
+    key: preview_raster::CacheKey,
+}
+
+/// What a background job-generation run is for.
+enum JobPurpose {
+    /// Start a job: confirm dialog once ready.
+    Start { offset: P },
+    /// Write the project's G-code to a file.
+    Export(PathBuf),
+    /// Material test file (generated from its own project, so edits don't make it stale).
+    ExportTest(PathBuf),
+    /// Time estimate message after adding a material test.
+    TestEstimate,
+}
+
+impl JobPurpose {
+    fn label(&self) -> &'static str {
+        match self {
+            JobPurpose::Start { .. } => "Preparing job",
+            JobPurpose::Export(_) | JobPurpose::ExportTest(_) => "Exporting G-code",
+            JobPurpose::TestEstimate => "Estimating material test",
+        }
+    }
+}
+
+struct JobGen {
+    task: GenTask,
+    purpose: JobPurpose,
+}
+
+/// Only show the progress bar for runs longer than this (avoids flicker).
+const GEN_BAR_DELAY: std::time::Duration = std::time::Duration::from_millis(150);
+
+struct PendingStart {
+    rev: u64,
+    offset: P,
+    gcode: String,
+    stats: Stats,
+    warnings: Vec<String>,
+    /// Pre-start checklist items and their tick state (reset for every job).
+    checklist: Vec<ChecklistEntry>,
+    ticks: Vec<bool>,
+}
+
+fn start_bed_warning(stats: &Stats, bed: &BBox) -> Option<String> {
+    stats.motion_bbox.filter(|bbox| !bed.contains_box(bbox))
+        .map(|_| "Job extends outside the bed area – soft limits will trigger an alarm.".into())
+}
+
+#[derive(Debug, PartialEq, Eq)]
+enum PendingUnsaved {
+    New,
+    OpenFile(PathBuf),
+    Quit,
+}
+
+pub struct App {
+    project: Project,
+    settings: Settings,
+    /// True when `settings.json` failed to load on startup; suppresses automatic
+    /// saves so we never overwrite a corrupt or unreadable file with defaults.
+    settings_load_failed: bool,
+    undo: Vec<(Project, u64)>,
+    redo: Vec<(Project, u64)>,
+    sel: BTreeSet<u64>,
+    origin: Pos2,
+    zoom: f32,
+    fitted: bool,
+    tool: Tool,
+    drag: Drag,
+    drag_checkpointed: bool,
+    // The Weak keeps each cached address reserved without retaining the raster data.
+    textures: HashMap<usize, (Weak<RasterImage>, egui::TextureHandle)>,
+    dev: Sender<DevCmd>,
+    events: Receiver<DevEvent>,
+    /// Connection, controller status and active job lifecycle.
+    machine: MachineState,
+    log: VecDeque<(LogKind, String)>,
+    console_in: String,
+    ports: Vec<String>,
+    /// Background serial-port enumeration (never blocks the UI thread).
+    port_scan: crate::portscan::PortScan,
+    /// Cached bounding boxes / frame outline for the canvas.
+    geom: crate::viewcache::GeomCache,
+    rev: u64,
+    doc_rev: u64,
+    next_doc_rev: u64,
+    saved_doc_rev: u64,
+    preview_rev: u64,
+    preview: Option<Preview>,
+    show_preview: bool,
+    preview_t: f32,
+    cur_layer: Option<u32>,
+    project_path: Option<PathBuf>,
+    pending_unsaved: Option<PendingUnsaved>,
+    allow_close: bool,
+    message: Option<(String, bool, Instant)>,
+    /// Earliest time the next alignment pulse is accepted (the last pulse is still firing / settling).
+    pulse_ready_at: Option<Instant>,
+    pending_start: Option<PendingStart>,
+    /// Background preview generation (`rev` = revision it was started from).
+    preview_task: Option<GenTask>,
+    /// Background generation for start / export / test estimate (one at a time).
+    job_gen: Option<JobGen>,
+    egui_ctx: egui::Context,
+    brand_icon: egui::TextureHandle,
+    show_settings: bool,
+    lock_ratio: bool,
+    rotate_deg: f64,
+    tab: Tab,
+    cursor_world: Option<P>,
+    search: Option<Receiver<SearchMsg>>,
+    search_progress: (usize, usize),
+    manual_host: String,
+    wifi_ssid: String,
+    wifi_pass: String,
+    wifi_hostname: String,
+    ipc: Option<Receiver<ipc::Msg>>,
+    link_seen: Option<(std::time::SystemTime, u64)>,
+    link_pending: Option<((std::time::SystemTime, u64), Instant)>,
+    link_checked: Instant,
+    show_test: bool,
+    test: TestParams,
+    /// "Replace the design" instead of adding the test next to what is there.
+    test_clear: bool,
+    /// Move a new test to a free spot when its position is already taken.
+    test_autoplace: bool,
+    setup: Option<probe_ui::Setup>,
+    arrange: arrange_ui::ArrangeState,
+    fill: fill_ui::FillState,
+    history: History,
+    /// Where the job history is written (None disables logging).
+    job_log_path: Option<PathBuf>,
+    /// Material library (layer setting presets) and its dialogs.
+    presets: PresetsUi,
+    /// Resume-after-interruption offer and dialog.
+    resume: resume_ui::ResumeUi,
+}
+
+fn file_key(p: &std::path::Path) -> Option<(std::time::SystemTime, u64)> {
+    let m = std::fs::metadata(p).ok()?;
+    Some((m.modified().ok()?, m.len()))
+}
+
+enum SearchMsg {
+    Progress(usize, usize),
+    Done(Vec<Found>),
+}
+
+fn c32(c: [u8; 3]) -> Color32 {
+    Color32::from_rgb(c[0], c[1], c[2])
+}
+
+fn shape_layer(project: &mut Project, active: Option<u32>) -> u32 {
+    if let Some(layer) = active.and_then(|id| project.layer(id)).filter(|l| l.mode != LayerMode::Image) {
+        return layer.id;
+    }
+    project.layer_for_color([0, 0, 0], LayerMode::Line)
+}
+
+impl App {
+    pub fn new(cc: &eframe::CreationContext<'_>, msgs: Vec<ipc::Msg>) -> Self {
+        uiutil::apply_brand_theme(&cc.egui_ctx);
+        let ctx = cc.egui_ctx.clone();
+        let ipc_ctx = cc.egui_ctx.clone();
+        let ipc_rx = ipc::listen(move || ipc_ctx.request_repaint());
+        let (dev, events) = device::spawn(move || ctx.request_repaint());
+        let (settings, settings_error) = match Settings::load() {
+            Ok(s) => (s, None),
+            Err(e) => (
+                Settings::default(),
+                Some(format!("Could not load settings ({e:#}); using defaults without overwriting the file")),
+            ),
+        };
+        let settings_load_failed = settings_error.is_some();
+        let (materials, materials_warning) = MaterialStore::load();
+        let mut app = Self::with_device(cc.egui_ctx.clone(), settings, materials, dev, events);
+        app.settings_load_failed = settings_load_failed;
+        app.ipc = ipc_rx;
+        // Enumerating serial ports can take hundreds of ms on Windows: scan in the background.
+        app.port_scan.start(&cc.egui_ctx);
+        let startup_errors: Vec<String> = [settings_error, materials_warning].into_iter().flatten().collect();
+        for w in &startup_errors {
+            eprintln!("{w}");
+        }
+        if !startup_errors.is_empty() {
+            app.error(startup_errors.join(" | "));
+        }
+        for m in msgs {
+            app.handle_msg(m);
+        }
+        app
+    }
+
+    fn with_device(egui_ctx: egui::Context, settings: Settings, materials: MaterialStore, dev: Sender<DevCmd>, events: Receiver<DevEvent>) -> Self {
+        let ports = crate::portscan::merge_ports(vec![device::SIMULATOR.into()], &settings.wifi_hosts, &settings.port);
+        let icon = uiutil::brand_icon();
+        let brand_icon = egui_ctx.load_texture(
+            "RigelCut icon",
+            egui::ColorImage::from_rgba_unmultiplied([icon.width as usize, icon.height as usize], &icon.rgba),
+            egui::TextureOptions::LINEAR,
+        );
+        let (open_error_tx, open_error_rx) = mpsc::channel();
+        App {
+            project: Project::default(),
+            settings,
+            settings_load_failed: false,
+            undo: Vec::new(),
+            redo: Vec::new(),
+            sel: BTreeSet::new(),
+            origin: Pos2::ZERO,
+            zoom: 1.0,
+            fitted: false,
+            tool: Tool::Select,
+            drag: Drag::None,
+            drag_checkpointed: false,
+            textures: HashMap::new(),
+            dev,
+            events,
+            machine: MachineState::new(),
+            log: VecDeque::new(),
+            console_in: String::new(),
+            ports,
+            port_scan: Default::default(),
+            geom: Default::default(),
+            rev: 1,
+            doc_rev: 1,
+            next_doc_rev: 2,
+            saved_doc_rev: 1,
+            preview_rev: 0,
+            preview: None,
+            show_preview: false,
+            preview_t: 1.0,
+            cur_layer: None,
+            project_path: None,
+            pending_unsaved: None,
+            allow_close: false,
+            message: None,
+            pulse_ready_at: None,
+            pending_start: None,
+            preview_task: None,
+            job_gen: None,
+            egui_ctx,
+            brand_icon,
+            show_settings: false,
+            lock_ratio: true,
+            rotate_deg: 90.0,
+            tab: Tab::Laser,
+            cursor_world: None,
+            search: None,
+            search_progress: (0, 0),
+            manual_host: String::new(),
+            wifi_ssid: String::new(),
+            wifi_pass: String::new(),
+            wifi_hostname: "laser-controller".into(),
+            ipc: None,
+            link_seen: None,
+            link_pending: None,
+            link_checked: Instant::now(),
+            history: History {
+                open: false,
+                rows: Vec::new(),
+                load_error: None,
+                filter: String::new(),
+                sort_col: 0,
+                sort_desc: true,
+                filtered_idx: Vec::new(),
+                index_key: None,
+                confirm_clear: false,
+                open_error_tx,
+                open_error_rx,
+            },
+            job_log_path: joblog::default_path(),
+            show_test: false,
+            test: TestParams::defaults(TestKind::Engrave),
+            test_clear: false,
+            test_autoplace: true,
+            setup: None,
+            arrange: Default::default(),
+            fill: Default::default(),
+            presets: PresetsUi::new(materials),
+            resume: Default::default(),
+        }
+    }
+
+    // ------------------------------------------------------------ helpers
+
+    fn to_screen(&self, p: P) -> Pos2 {
+        Pos2::new(self.origin.x + p.x as f32 * self.zoom, self.origin.y - p.y as f32 * self.zoom)
+    }
+    fn to_world(&self, s: Pos2) -> P {
+        P::new(((s.x - self.origin.x) / self.zoom) as f64, ((self.origin.y - s.y) / self.zoom) as f64)
+    }
+
+    fn info(&mut self, s: impl Into<String>) {
+        self.message = Some((s.into(), false, Instant::now()));
+    }
+    fn error(&mut self, s: impl Into<String>) {
+        self.message = Some((s.into(), true, Instant::now()));
+    }
+
+    pub(crate) fn save_settings(&mut self) {
+        if self.settings_load_failed {
+            return;
+        }
+        if let Err(e) = self.settings.save() {
+            let msg = format!("Could not save settings: {e:#}");
+            eprintln!("{msg}");
+            self.error(msg);
+        }
+    }
+
+    fn save_settings_explicit(&mut self) {
+        match self.settings.save() {
+            Ok(()) => {
+                self.settings_load_failed = false;
+                self.info("Saved settings");
+            }
+            Err(e) => {
+                let msg = format!("Could not save settings: {e:#}");
+                eprintln!("{msg}");
+                self.error(msg);
+            }
+        }
+    }
+
+    fn push_undo_snapshot(&mut self, snapshot: (Project, u64)) {
+        self.undo.push(snapshot);
+        if self.undo.len() > UNDO_LIMIT {
+            self.undo.remove(0);
+        }
+    }
+
+    fn checkpoint(&mut self) {
+        self.record_edit(self.project.clone());
+    }
+    fn record_edit(&mut self, before: Project) {
+        self.push_undo_snapshot((before, self.doc_rev));
+        self.redo.clear();
+        self.changed();
+    }
+    fn advance_doc_rev(&mut self) {
+        self.doc_rev = self.next_doc_rev;
+        self.next_doc_rev += 1;
+    }
+    fn changed(&mut self) {
+        self.advance_doc_rev();
+        self.invalidate_preview();
+    }
+    fn invalidate_preview(&mut self) {
+        self.rev += 1;
+    }
+    fn do_undo(&mut self) {
+        if let Some(snapshot) = self.undo.pop() {
+            let before = self.restore_snapshot(snapshot);
+            self.redo.push(before);
+        }
+    }
+    fn do_redo(&mut self) {
+        if let Some(snapshot) = self.redo.pop() {
+            let before = self.restore_snapshot(snapshot);
+            self.push_undo_snapshot(before);
+        }
+    }
+    fn restore_snapshot(&mut self, (project, doc_rev): (Project, u64)) -> (Project, u64) {
+        let before = (std::mem::replace(&mut self.project, project), std::mem::replace(&mut self.doc_rev, doc_rev));
+        let ids: BTreeSet<u64> = self.project.objects.iter().map(|o| o.id).collect();
+        self.sel.retain(|i| ids.contains(i));
+        self.invalidate_preview();
+        before
+    }
+
+    fn sel_bbox(&self) -> BBox {
+        self.project.bbox_of(self.sel.iter())
+    }
+
+    fn transform_selection(&mut self, t: Affine) {
+        for o in &mut self.project.objects {
+            if self.sel.contains(&o.id) {
+                o.transform = t.then_after(&o.transform);
+            }
+        }
+        self.changed();
+    }
+
+    fn connected(&self) -> bool {
+        self.machine.is_connected()
+    }
+    fn busy(&self) -> bool {
+        self.machine.is_busy()
+    }
+
+    fn send(&self, line: &str) {
+        let _ = self.dev.send(DevCmd::Line(line.to_string()));
+    }
+
+    // ------------------------------------------------------------ files
+
+    fn is_dirty(&self) -> bool {
+        self.doc_rev != self.saved_doc_rev
+    }
+
+    fn mark_clean(&mut self) {
+        self.saved_doc_rev = self.doc_rev;
+    }
+
+    fn window_title(&self) -> String {
+        let name = self.project_path.as_deref().and_then(Path::file_name)
+            .map_or(std::borrow::Cow::Borrowed("untitled"), |name| name.to_string_lossy());
+        let marker = if self.is_dirty() { "*" } else { "" };
+        format!("RigelCut — {marker}{name}")
+    }
+
+    fn request_transition(&mut self, ctx: &egui::Context, action: PendingUnsaved) {
+        if self.is_dirty() {
+            self.pending_unsaved.get_or_insert(action);
+        } else {
+            self.run_transition(ctx, action);
+        }
+    }
+
+    fn run_transition(&mut self, ctx: &egui::Context, action: PendingUnsaved) {
+        match action {
+            PendingUnsaved::New => {
+                self.checkpoint();
+                self.project = Project::default();
+                self.sel.clear();
+                self.project_path = None;
+                self.link_seen = None;
+                self.link_pending = None;
+                self.mark_clean();
+            }
+            PendingUnsaved::OpenFile(path) => self.open_project_now(path),
+            PendingUnsaved::Quit => {
+                self.allow_close = true;
+                ctx.send_viewport_cmd(egui::ViewportCommand::Close);
+            }
+        }
+    }
+
+    fn request_quit(&mut self, ctx: &egui::Context) {
+        self.request_transition(ctx, PendingUnsaved::Quit);
+    }
+
+    fn handle_close_request(&mut self, ctx: &egui::Context, close_requested: bool) -> bool {
+        if !close_requested || self.allow_close || !self.is_dirty() {
+            return false;
+        }
+        ctx.send_viewport_cmd(egui::ViewportCommand::CancelClose);
+        self.request_quit(ctx);
+        true
+    }
+
+    fn resolve_unsaved_discard(&mut self, ctx: &egui::Context) {
+        if let Some(action) = self.pending_unsaved.take() {
+            self.run_transition(ctx, action);
+        }
+    }
+
+    fn resolve_unsaved_cancel(&mut self) {
+        self.pending_unsaved = None;
+    }
+
+    fn resolve_unsaved_save_with(&mut self, ctx: &egui::Context, save_ok: bool) {
+        if save_ok {
+            self.resolve_unsaved_discard(ctx);
+        } else {
+            self.resolve_unsaved_cancel();
+        }
+    }
+
+    fn open_any(&mut self, path: PathBuf) {
+        if Project::has_extension(&path) {
+            self.request_transition(&self.egui_ctx.clone(), PendingUnsaved::OpenFile(path));
+        } else {
+            self.import(path);
+        }
+    }
+
+    fn open_project_now(&mut self, path: PathBuf) {
+        match Project::load(&path) {
+            Ok(p) => {
+                self.project = p;
+                self.undo.clear();
+                self.redo.clear();
+                self.sel.clear();
+                self.note_file(&path, false);
+                self.project_path = Some(path);
+                self.link_seen = self.project.linked_file.as_deref().and_then(file_key);
+                self.link_pending = None;
+                self.changed();
+                self.mark_clean();
+            }
+            Err(e) => self.error(format!("Open failed: {e:#}")),
+        }
+    }
+
+    fn import(&mut self, path: PathBuf) {
+        let ext = path.extension().and_then(|e| e.to_str()).unwrap_or("").to_ascii_lowercase();
+        if ext == "svg" || ext == "svgz" {
+            // SVGs are live-linked: saving them (e.g. in Inkscape) reloads them here.
+            self.link_file(path.clone(), path);
+        } else if self.import_unlinked(&path, &ext) {
+            self.note_file(&path, false);
+        }
+    }
+
+    fn import_unlinked(&mut self, path: &std::path::Path, ext: &str) -> bool {
+        let before = self.project.clone();
+        let mut note = String::new();
+        let r = match ext {
+            "dxf" => dxf::import_dxf(&mut self.project, path, self.settings.curve_tolerance).map(|(ids, report)| {
+                let s = report.summary();
+                note = format!(" on {} layer(s), drawn in {}{}", report.layers, report.units, if s.is_empty() { s } else { format!("; {s}") });
+                ids
+            }),
+            _ => import::import_bitmap(&mut self.project, path, (self.settings.bed_width, self.settings.bed_height)),
+        };
+        match r {
+            Ok(ids) => {
+                self.record_edit(before);
+                self.sel = ids.iter().copied().collect();
+                self.info(format!("Imported {} object(s) from {}{note}", ids.len(), path.display()));
+                true
+            }
+            Err(e) => {
+                self.project = before;
+                self.error(format!("Import failed: {e:#}"));
+                false
+            }
+        }
+    }
+
+    fn handle_msg(&mut self, m: ipc::Msg) {
+        match m {
+            ipc::Msg::Raise => {}
+            ipc::Msg::Open(p) => self.open_any(p),
+            ipc::Msg::Link { watch, from } => self.link_file(watch, from),
+        }
+    }
+
+    /// Live-link `watch`, loading its current content from `from`.
+    fn link_file(&mut self, watch: PathBuf, from: PathBuf) {
+        let mut project = self.project.clone();
+        if project.linked_file.as_ref() != Some(&watch) {
+            // A different file: earlier linked objects stay, but stop following their file.
+            for o in &mut project.objects {
+                o.link_base = None;
+            }
+            project.linked_source_ids.clear();
+            project.linked_file = Some(watch.clone());
+        }
+        let seen = file_key(&watch);
+        if self.import_link(project, &from) {
+            self.link_seen = seen;
+            self.link_pending = None;
+            if watch.exists() {
+                self.note_file(&watch, false);
+            }
+        }
+    }
+
+    fn reload_link(&mut self, content: &std::path::Path) {
+        self.import_link(self.project.clone(), content);
+    }
+
+    /// Replace the linked objects with a fresh import of `content`, keeping the
+    /// per-object placement applied in RigelCut and the layer settings (by colour and SVG paint mode).
+    fn import_link(&mut self, mut project: Project, content: &std::path::Path) -> bool {
+        let placements: HashMap<_, _> = project
+            .objects
+            .iter()
+            .filter_map(|o| {
+                let base = o.link_base?;
+                let placement = if link_transforms_match(o.transform, base) {
+                    Affine::IDENTITY
+                } else {
+                    base.inverse().map_or(Affine::IDENTITY, |inv| o.transform.then_after(&inv))
+                };
+                Some((o.id, placement))
+            })
+            .collect();
+        let had_linked = !placements.is_empty();
+        let was_selected = project.objects.iter().any(|o| o.link_base.is_some() && self.sel.contains(&o.id));
+        let prev_source_ids = std::mem::take(&mut project.linked_source_ids);
+        let legacy_order = prev_source_ids.is_empty();
+        let mut by_source: HashMap<_, VecDeque<_>> = HashMap::new();
+        if legacy_order {
+            let ordered = project.objects.iter().filter_map(|o| placements.get(&o.id).copied());
+            by_source.insert(None, ordered.collect());
+        } else {
+            for (id, source_id) in &prev_source_ids {
+                by_source
+                    .entry(source_id.as_deref())
+                    .or_default()
+                    .push_back(placements.get(id).copied().unwrap_or(Affine::IDENTITY));
+            }
+        }
+        let uniform_placements: HashMap<_, _> = by_source
+            .iter()
+            .filter_map(|(&key, placements)| {
+                let source_id = key?;
+                let first = *placements.front()?;
+                placements
+                    .iter()
+                    .all(|&placement| link_transforms_match(placement, first))
+                    .then_some((source_id, first))
+            })
+            .collect();
+        project.objects.retain(|o| o.link_base.is_none());
+        let first_imported = project.objects.len();
+        let resources_dir = project.linked_file.as_deref().unwrap_or(content).parent().map(std::path::Path::to_path_buf);
+        match import::import_svg_with_source_ids(&mut project, content, resources_dir.as_deref(), self.settings.curve_tolerance) {
+            Ok(source_ids) => {
+                for (o, (_, source_id)) in project.objects[first_imported..].iter_mut().zip(&source_ids) {
+                    let key = if legacy_order { None } else { source_id.as_deref() };
+                    let placement = by_source
+                        .get_mut(&key)
+                        .and_then(VecDeque::pop_front)
+                        .or_else(|| key.and_then(|id| uniform_placements.get(id).copied()));
+                    o.link_base = Some(o.transform);
+                    if let Some(placement) = placement.filter(|&p| !link_transforms_match(p, Affine::IDENTITY)) {
+                        o.transform = placement.then_after(&o.transform);
+                    }
+                }
+                let count = source_ids.len();
+                let ids_set: BTreeSet<u64> = source_ids.iter().map(|(id, _)| *id).collect();
+                project.linked_source_ids = source_ids;
+                let before = std::mem::replace(&mut self.project, project);
+                self.record_edit(before);
+                self.sel.retain(|i| self.project.objects.iter().any(|o| o.id == *i));
+                if was_selected || !had_linked {
+                    self.sel.extend(ids_set);
+                }
+                let name = self.project.linked_file.as_ref().and_then(|p| p.file_name()).map(|f| f.to_string_lossy().into_owned()).unwrap_or_default();
+                self.info(format!("{} {name} ({count} objects)", if had_linked { "Reloaded" } else { "Linked" }));
+                true
+            }
+            Err(e) => {
+                self.error(format!("Loading {} failed: {e:#}", content.display()));
+                false
+            }
+        }
+    }
+
+    fn unlink(&mut self) {
+        if self.project.linked_file.take().is_some() {
+            self.changed();
+        }
+        for o in &mut self.project.objects {
+            o.link_base = None;
+        }
+        self.project.linked_source_ids.clear();
+        self.link_seen = None;
+        self.link_pending = None;
+        self.info("Unlinked: objects are now independent of the SVG file");
+    }
+
+    /// Poll the linked file; reload once a change has been stable for 300 ms.
+    fn watch_link(&mut self, ctx: &egui::Context) {
+        let Some(path) = self.project.linked_file.clone() else { return };
+        ctx.request_repaint_after(std::time::Duration::from_millis(500));
+        if self.link_checked.elapsed() < std::time::Duration::from_millis(250) || !matches!(self.drag, Drag::None) {
+            return;
+        }
+        self.link_checked = Instant::now();
+        let Some(key) = file_key(&path) else { return };
+        if Some(key) == self.link_seen {
+            self.link_pending = None;
+            return;
+        }
+        match self.link_pending {
+            Some((k, since)) if k == key && since.elapsed() > std::time::Duration::from_millis(300) => {
+                self.link_seen = Some(key);
+                self.link_pending = None;
+                self.reload_link(&path);
+                ctx.send_viewport_cmd(egui::ViewportCommand::RequestUserAttention(egui::UserAttentionType::Informational));
+            }
+            Some((k, _)) if k == key => {}
+            _ => self.link_pending = Some((key, Instant::now())),
+        }
+    }
+
+    fn edit_in_inkscape(&mut self) {
+        let linked = self.project.linked_file.clone().filter(|p| p.exists());
+        let path = match linked {
+            Some(p) => p,
+            None => {
+                if self.project.objects.is_empty() {
+                    self.error("Nothing to edit – draw or import something first (or start Inkscape yourself and use Extensions → Laser → Send to RigelCut)");
+                    return;
+                }
+                // Write the design out as SVG, then link it so saves come back here.
+                let dir = match &self.project_path {
+                    Some(p) => p.parent().map(|d| d.to_path_buf()).unwrap_or_default(),
+                    None => std::env::var_os("HOME").map(PathBuf::from).unwrap_or_default().join(".local/share/rigelcut/designs"),
+                };
+                let stem = self.project_path.as_ref().and_then(|p| p.file_stem()).map(|s| s.to_string_lossy().into_owned()).unwrap_or_else(|| "design".into());
+                let mut path = dir.join(format!("{stem}.svg"));
+                let mut n = 2;
+                while path.exists() {
+                    path = dir.join(format!("{stem}-{n}.svg"));
+                    n += 1;
+                }
+                let svg = crate::svg_export::to_svg(&self.project, (self.settings.bed_width, self.settings.bed_height));
+                if let Err(e) = std::fs::create_dir_all(&dir).and_then(|_| std::fs::write(&path, svg)) {
+                    self.error(format!("Could not write {}: {e}", path.display()));
+                    return;
+                }
+                // everything now comes from (and follows) that file
+                let mut project = self.project.clone();
+                for o in &mut project.objects {
+                    o.link_base = Some(o.transform);
+                }
+                project.linked_source_ids.clear();
+                project.linked_file = Some(path.clone());
+                let seen = file_key(&path);
+                if !self.import_link(project, &path) {
+                    return;
+                }
+                self.link_seen = seen;
+                self.link_pending = None;
+                path
+            }
+        };
+        match std::process::Command::new(&self.settings.inkscape_cmd)
+            .arg(&path)
+            .stdin(std::process::Stdio::null())
+            .stdout(std::process::Stdio::null())
+            .stderr(std::process::Stdio::null())
+            .spawn()
+        {
+            Ok(_) => self.info(format!("Opened {} in Inkscape – save there (Ctrl+S) and it reloads here", path.display())),
+            Err(e) => self.error(format!("Could not start Inkscape ({}): {e}", self.settings.inkscape_cmd)),
+        }
+    }
+
+    /// Remember `path` in the recent list and its folder as the last open (or save) folder.
+    fn note_file(&mut self, path: &std::path::Path, saved: bool) {
+        let canon = crate::recent::canonical(path);
+        if let Some(dir) = canon.parent() {
+            if saved {
+                self.settings.last_save_dir = Some(dir.to_path_buf());
+            } else {
+                self.settings.last_open_dir = Some(dir.to_path_buf());
+            }
+        }
+        crate::recent::push(&mut self.settings.recent_files, path);
+        self.save_settings();
+    }
+
+    fn file_dialog(last_dir: &Option<PathBuf>) -> rfd::FileDialog {
+        let d = rfd::FileDialog::new();
+        match crate::recent::dialog_dir(last_dir) {
+            Some(dir) => d.set_directory(dir),
+            None => d,
+        }
+    }
+
+    fn file_dialog_result(&mut self, path: Option<PathBuf>) -> Option<PathBuf> {
+        // rfd returns None both for cancellation and when neither backend works.
+        #[cfg(target_os = "linux")]
+        if path.is_none() && !crate::file_picker::available() {
+            self.error(crate::file_picker::UNAVAILABLE);
+        }
+        path
+    }
+
+    fn pick_file(&mut self, configure: impl FnOnce(rfd::FileDialog) -> rfd::FileDialog) -> Option<PathBuf> {
+        let dialog = configure(Self::file_dialog(&self.settings.last_open_dir));
+        self.file_dialog_result(dialog.pick_file())
+    }
+
+    fn save_file(&mut self, configure: impl FnOnce(rfd::FileDialog) -> rfd::FileDialog) -> Option<PathBuf> {
+        let dialog = configure(Self::file_dialog(&self.settings.last_save_dir));
+        self.file_dialog_result(dialog.save_file())
+    }
+
+    /// Open an entry of the recent list; missing files are dropped with a message.
+    fn open_recent(&mut self, path: PathBuf) {
+        if path.exists() {
+            self.open_any(path);
+        } else {
+            crate::recent::remove(&mut self.settings.recent_files, &path);
+            self.error(format!("File not found, removed from recent files: {}", path.display()));
+            self.save_settings();
+        }
+    }
+
+    fn dialog_import(&mut self) {
+        let mut extensions = vec!["svg", "svgz", "dxf", "png", "jpg", "jpeg", "bmp", "gif", "webp", "tif", "tiff"];
+        extensions.push(Project::EXTENSION);
+        if let Some(p) = self.pick_file(|d| d
+            .add_filter("Supported", &extensions)
+            .add_filter("All files", &["*"]))
+        {
+            self.open_any(p);
+        }
+    }
+
+    fn dialog_open(&mut self) {
+        if let Some(p) = self.pick_file(|d| d.add_filter("RigelCut project", &[Project::EXTENSION])) {
+            self.open_any(p);
+        }
+    }
+
+    fn save_project(&mut self, save_as: bool) -> bool {
+        let path = if save_as || self.project_path.is_none() {
+            self.save_file(|d| d.add_filter("RigelCut project", &[Project::EXTENSION]).set_file_name(format!("project.{}", Project::EXTENSION)))
+        } else {
+            self.project_path.clone()
+        };
+        path.is_some_and(|path| self.save_project_to(path))
+    }
+
+    fn save_project_to(&mut self, mut path: PathBuf) -> bool {
+        if path.extension().is_none() {
+            path.set_extension(Project::EXTENSION);
+        }
+        match self.project.save(&path) {
+            Ok(()) => {
+                self.info(format!("Saved {}", path.display()));
+                self.note_file(&path, true);
+                self.project_path = Some(path);
+                self.mark_clean();
+                true
+            }
+            Err(e) => {
+                self.error(format!("Save failed: {e:#}"));
+                false
+            }
+        }
+    }
+
+    fn save_gcode(&mut self) {
+        if self.project.objects.is_empty() {
+            self.error("Nothing to export");
+            return;
+        }
+        let Some(mut path) = self.save_file(|d| d.add_filter("G-code", &["gcode", "nc", "gc"]).set_file_name("job.gcode"))
+        else {
+            return;
+        };
+        if path.extension().is_none() {
+            path.set_extension("gcode");
+        }
+        self.spawn_job_gen(self.project.clone(), JobOptions::default(), JobPurpose::Export(path));
+    }
+
+    /// Start a background generation for `purpose`; refuses while one is running.
+    fn spawn_job_gen(&mut self, project: Project, opts: JobOptions, purpose: JobPurpose) -> bool {
+        if self.job_gen.is_some() {
+            self.error("Already generating G-code – wait for it or cancel it first");
+            return false;
+        }
+        let ctx = self.egui_ctx.clone();
+        let task = GenTask::spawn(self.rev, project, self.settings.clone(), opts, LIMITS, false, move || ctx.request_repaint());
+        self.job_gen = Some(JobGen { task, purpose });
+        true
+    }
+
+    /// Collect finished background runs. Called once per frame.
+    fn poll_gen(&mut self, ctx: &egui::Context) {
+        if !self.show_preview {
+            self.preview_task = None; // dropping cancels it
+        }
+        if let Some(t) = &self.preview_task {
+            match t.poll(self.rev) {
+                Poll::Pending => {}
+                Poll::Done(GenOutput { segs, stats, .. }) => {
+                    self.preview = Some(Preview { segs, stats, texture: None });
+                    self.preview_rev = t.rev;
+                    self.preview_task = None;
+                }
+                // stale: ensure_preview restarts it for the current revision
+                Poll::Stale | Poll::Cancelled => self.preview_task = None,
+                Poll::Failed(error) => {
+                    self.preview_task = None;
+                    self.show_preview = false;
+                    self.error(format!("Preview failed: {error}"));
+                }
+            }
+        }
+        if let Some(jg) = &self.job_gen {
+            // A material-test file doesn't depend on the canvas, so edits never make it stale.
+            let rev = if matches!(jg.purpose, JobPurpose::ExportTest(_)) { jg.task.rev } else { self.rev };
+            let r = jg.task.poll(rev);
+            if !matches!(r, Poll::Pending) {
+                let purpose = self.job_gen.take().unwrap().purpose;
+                self.finish_job_gen(purpose, r);
+            }
+        }
+        if self.preview_task.is_some() || self.job_gen.is_some() {
+            ctx.request_repaint_after(std::time::Duration::from_millis(50));
+        }
+    }
+
+    fn finish_job_gen(&mut self, purpose: JobPurpose, r: Poll) {
+        let out = match r {
+            Poll::Done(out) => out,
+            Poll::Cancelled => {
+                self.info(format!("{} cancelled", purpose.label()));
+                return;
+            }
+            Poll::Failed(error) => {
+                self.error(format!("{} failed: {error}", purpose.label()));
+                return;
+            }
+            Poll::Stale => {
+                // The design changed while generating: never use the old G-code.
+                match purpose {
+                    JobPurpose::Start { .. } => {
+                        self.info("Design changed while preparing the job – regenerating");
+                        self.prepare_start();
+                    }
+                    JobPurpose::Export(path) => {
+                        self.spawn_job_gen(self.project.clone(), JobOptions::default(), JobPurpose::Export(path));
+                    }
+                    JobPurpose::ExportTest(_) | JobPurpose::TestEstimate => {}
+                }
+                return;
+            }
+            Poll::Pending => unreachable!(),
+        };
+        match purpose {
+            JobPurpose::Start { offset } => self.confirm_start(out, offset),
+            JobPurpose::Export(path) | JobPurpose::ExportTest(path) => match std::fs::write(&path, out.gcode) {
+                Ok(()) => {
+                    self.info(format!("Wrote {}", path.display()));
+                    if let Some(d) = crate::recent::canonical(&path).parent() {
+                        self.settings.last_save_dir = Some(d.to_path_buf());
+                        self.save_settings();
+                    }
+                }
+                Err(e) => self.error(format!("Write failed: {e}")),
+            },
+            JobPurpose::TestEstimate => {
+                self.info(format!("Material test added – estimated {}. Frame it, then Start.", gcode::fmt_duration(out.stats.seconds)))
+            }
+        }
+    }
+
+    /// Floating progress bar(s) with Cancel for background generation.
+    fn gen_progress_window(&mut self, ctx: &egui::Context) {
+        let mut rows: Vec<(&'static str, f32, u8)> = Vec::new();
+        if let Some(jg) = self.job_gen.as_ref().filter(|j| j.task.started.elapsed() > GEN_BAR_DELAY) {
+            rows.push((jg.purpose.label(), jg.task.progress(), 1));
+        }
+        if let Some(t) = self.preview_task.as_ref().filter(|t| t.started.elapsed() > GEN_BAR_DELAY) {
+            rows.push(("Updating preview", t.progress(), 2));
+        }
+        if rows.is_empty() {
+            return;
+        }
+        let mut cancel = 0;
+        egui::Window::new("gen_progress")
+            .title_bar(false)
+            .resizable(false)
+            .collapsible(false)
+            .anchor(Align2::CENTER_BOTTOM, [0.0, -70.0])
+            .show(ctx, |ui| {
+                for (label, f, which) in rows {
+                    ui.horizontal(|ui| {
+                        ui.spinner();
+                        ui.label(label);
+                        ui.add(egui::ProgressBar::new(f).desired_width(220.0).show_percentage());
+                        if ui.button("Cancel").clicked() {
+                            cancel = which;
+                        }
+                    });
+                }
+            });
+        match cancel {
+            1 => {
+                if let Some(jg) = &self.job_gen {
+                    jg.task.cancel();
+                }
+            }
+            2 => {
+                self.preview_task = None;
+                self.show_preview = false;
+            }
+            _ => {}
+        }
+    }
+
+    // ------------------------------------------------------------ editing
+
+    fn delete_selection(&mut self) {
+        if self.sel.is_empty() {
+            return;
+        }
+        self.checkpoint();
+        self.project.objects.retain(|o| !self.sel.contains(&o.id));
+        self.sel.clear();
+    }
+
+    /// Edit → Weld: replace the selected vector objects (all on one layer) by
+    /// one object holding the union of their closed contours. One undo step.
+    fn weld_selection(&mut self) {
+        let picked: Vec<&Object> = self
+            .project
+            .objects
+            .iter()
+            .filter(|o| self.sel.contains(&o.id) && matches!(o.kind, ObjKind::Vector(_)))
+            .collect();
+        if picked.len() < 2 && picked.iter().all(|o| crate::weld::closed_count(&o.world_paths()) < 2) {
+            self.error("Weld: select at least two overlapping shapes");
+            return;
+        }
+        let layer = picked[0].layer;
+        if picked.iter().any(|o| o.layer != layer) {
+            self.error("Weld: the selected objects are on different layers – move them to one layer first");
+            return;
+        }
+        let groups: Vec<Vec<PathData>> = picked.iter().map(|o| o.world_paths()).collect();
+        let before: usize = groups.iter().map(|g| crate::weld::closed_count(g)).sum();
+        let paths = crate::weld::weld_objects(&groups);
+        if crate::weld::closed_count(&paths) == 0 {
+            self.error("Weld: the selection has no closed shapes");
+            return;
+        }
+        let after = crate::weld::closed_count(&paths);
+        let ids: BTreeSet<u64> = picked.iter().map(|o| o.id).collect();
+        let n = ids.len();
+        self.checkpoint();
+        // the welded object takes the place (drawing order) of the first selected one
+        let at = self.project.objects.iter().position(|o| ids.contains(&o.id)).unwrap_or(0);
+        self.project.objects.retain(|o| !ids.contains(&o.id));
+        let id = self.project.alloc_id();
+        let obj = Object { id, layer, transform: Affine::IDENTITY, kind: ObjKind::Vector(paths), link_base: None };
+        self.project.objects.insert(at.min(self.project.objects.len()), obj);
+        self.sel.clear();
+        self.sel.insert(id);
+        self.info(format!("Welded {n} object(s): {before} closed contours → {after}"));
+    }
+
+    fn duplicate_selection(&mut self) {
+        if self.sel.is_empty() {
+            return;
+        }
+        self.checkpoint();
+        let copies: Vec<Object> = self.project.objects.iter().filter(|o| self.sel.contains(&o.id)).cloned().collect();
+        self.sel.clear();
+        for mut o in copies {
+            o.id = self.project.alloc_id();
+            o.transform = Affine::translate(5.0, -5.0).then_after(&o.transform);
+            self.sel.insert(o.id);
+            self.project.objects.push(o);
+        }
+    }
+
+    fn mirror(&mut self, horizontal: bool) {
+        let bb = self.sel_bbox();
+        if bb.is_empty() {
+            return;
+        }
+        self.checkpoint();
+        let (sx, sy) = if horizontal { (-1.0, 1.0) } else { (1.0, -1.0) };
+        self.transform_selection(Affine::scale_about(sx, sy, bb.center()));
+    }
+
+    fn rotate(&mut self, deg: f64) {
+        let bb = self.sel_bbox();
+        if bb.is_empty() {
+            return;
+        }
+        self.checkpoint();
+        self.transform_selection(Affine::rotate_about(deg, bb.center()));
+    }
+
+    fn center_on_bed(&mut self) {
+        let bb = self.sel_bbox();
+        if bb.is_empty() {
+            return;
+        }
+        self.checkpoint();
+        let c = bb.center();
+        self.transform_selection(Affine::translate(self.settings.bed_width / 2.0 - c.x, self.settings.bed_height / 2.0 - c.y));
+    }
+
+    fn assign_color(&mut self, color: [u8; 3]) {
+        if self.sel.is_empty() {
+            return;
+        }
+        self.checkpoint();
+        let sel: Vec<(u64, bool, LayerMode)> = self
+            .project
+            .objects
+            .iter()
+            .filter(|o| self.sel.contains(&o.id))
+            .map(|o| {
+                let cur = self.project.layer(o.layer).map(|l| l.mode).unwrap_or(LayerMode::Line);
+                (o.id, matches!(o.kind, ObjKind::Image(_)), cur)
+            })
+            .collect();
+        for (id, is_img, cur) in sel {
+            let mode = if is_img { LayerMode::Image } else if cur == LayerMode::Image { LayerMode::Line } else { cur };
+            let lid = self.project.layer_for_color(color, mode);
+            if let Some(o) = self.project.objects.iter_mut().find(|o| o.id == id) {
+                o.layer = lid;
+            }
+            self.cur_layer = Some(lid);
+        }
+        self.project.prune_layers();
+    }
+
+    fn create_shape(&mut self, a: P, b: P, ellipse: bool) {
+        let bb = BBox::of_points(&[a, b]);
+        if bb.width() < 0.2 || bb.height() < 0.2 {
+            return;
+        }
+        let pts = if ellipse {
+            let c = bb.center();
+            let (rx, ry) = (bb.width() / 2.0, bb.height() / 2.0);
+            let n = ((rx.max(ry) * 4.0) as usize).clamp(24, 360);
+            let mut v: Vec<P> = (0..n)
+                .map(|i| {
+                    let t = i as f64 / n as f64 * std::f64::consts::TAU;
+                    P::new(c.x + rx * t.cos(), c.y + ry * t.sin())
+                })
+                .collect();
+            v.push(v[0]);
+            v
+        } else {
+            vec![bb.min, P::new(bb.max.x, bb.min.y), bb.max, P::new(bb.min.x, bb.max.y), bb.min]
+        };
+        self.checkpoint();
+        let lid = shape_layer(&mut self.project, self.cur_layer);
+        let id = self.project.alloc_id();
+        self.project.objects.push(Object { id, layer: lid, transform: Affine::IDENTITY, kind: ObjKind::Vector(vec![PathData { pts, closed: true }]), link_base: None });
+        self.sel = [id].into_iter().collect();
+    }
+
+    // ------------------------------------------------------------ machine
+
+    fn job_offset(&self) -> Option<P> {
+        match self.settings.start_from {
+            StartFrom::Absolute => Some(P::default()),
+            StartFrom::CurrentPosition => {
+                let st = self.machine.status()?;
+                let bb = self.project.output_bbox();
+                Some(gcode::placement_offset(&bb, self.settings.start_anchor, st.wpos(), &self.settings))
+            }
+        }
+    }
+
+    /// Where the job lands on the bed (machine coords) for the current start
+    /// settings, or `None` when it can't be known yet.
+    fn landing_bbox(&self) -> Option<BBox> {
+        let bb = self.project.output_bbox();
+        if bb.is_empty() {
+            return None;
+        }
+        Some(self.settings.machine_origin.bbox_to_machine(&bb, self.settings.bed()).translated(self.job_offset()?))
+    }
+
+    /// A point of the job (bed coordinates) shifted by the start-from `offset`, as a bed point
+    /// again: where it lands on the canvas. The offset lives in controller coordinates.
+    fn job_point_on_bed(&self, p: P, off: P) -> P {
+        let m = self.settings.to_machine(p);
+        self.settings.to_bed(P::new(m.x + off.x, m.y + off.y))
+    }
+
+    fn bed_bbox(&self) -> BBox {
+        BBox { min: P::default(), max: P::new(self.settings.bed_width, self.settings.bed_height) }
+    }
+
+    fn prepare_start(&mut self) {
+        let bb = self.project.output_bbox();
+        if bb.is_empty() {
+            self.error("Nothing to burn (no output layers with objects)");
+            return;
+        }
+        let Some(offset) = self.job_offset() else {
+            self.error("Current position unknown – wait for a status report");
+            return;
+        };
+        // Generated on a worker thread; `confirm_start` runs once it's complete and current.
+        self.spawn_job_gen(self.project.clone(), JobOptions { offset }, JobPurpose::Start { offset });
+    }
+
+    fn confirm_start(&mut self, out: GenOutput, offset: P) {
+        // Generation can take a while: re-check that we can still start.
+        if !self.connected() || self.busy() {
+            self.error("Job not started – the controller disconnected or is busy");
+            return;
+        }
+        let GenOutput { gcode: g, stats, notices, .. } = out;
+        let mut warnings = Vec::new();
+        if let Some(warning) = start_bed_warning(&stats, &self.bed_bbox()) {
+            warnings.push(warning);
+        }
+        if self.machine.is_alarm() {
+            warnings.push("Controller is in ALARM state – home ($H) or unlock ($X) first.".into());
+        }
+        warnings.extend(notices.iter().map(ToString::to_string));
+        let checklist = self.machine.start_checklist(&self.settings.checklist, self.project.air_assist_layer().as_deref());
+        let ticks = vec![false; checklist.len()];
+        self.pending_start = Some(PendingStart { rev: self.rev, offset, gcode: g, stats, warnings, checklist, ticks });
+    }
+
+    fn over_wifi(&self) -> bool {
+        self.machine.over_wifi(&self.settings.port)
+    }
+
+    fn start_job(&mut self, p: PendingStart) {
+        if !self.connected() || self.busy() {
+            self.error("Job not started – the controller disconnected or is busy");
+            return;
+        }
+        if p.rev != self.rev {
+            self.error("Design changed – click Start again to review the updated job.");
+            return;
+        }
+        if self.job_offset() != Some(p.offset) {
+            self.error("Job placement changed or is unknown – click Start again to review the updated job.");
+            return;
+        }
+        let sd = self.over_wifi() && self.settings.sd_upload;
+        self.resume.started(&p.gcode, sd);
+        if sd {
+            self.machine.begin_sd_job(JobRun::new("SD job", 1000, p.stats.seconds, Some(self.job_log_start(p.stats.seconds))));
+            let _ = self.dev.send(DevCmd::UploadAndRun { name: "rigelcut.gcode".into(), gcode: p.gcode, http_port: self.settings.http_port });
+            return;
+        }
+        let lines: Vec<String> = p.gcode.lines().map(str::to_string).collect();
+        self.machine.begin_job(JobRun::new("Job", p.stats.lines, p.stats.seconds, Some(self.job_log_start(p.stats.seconds))));
+        let _ = self.dev.send(DevCmd::StartJob { name: "job".into(), lines });
+    }
+
+    fn job_log_start(&self, estimate: f64) -> JobStart {
+        let conn = self.machine.connection_label(&self.settings.port, self.settings.sd_upload);
+        let file = self.project_path.as_ref().or(self.project.linked_file.as_ref()).and_then(|p| p.file_name()).map(|n| n.to_string_lossy().into_owned()).unwrap_or_else(|| "(unsaved)".into());
+        JobStart::new(&self.project, file, conn, estimate)
+    }
+
+    /// Append the finished job to the history file.
+    fn log_job(&self, job: Option<JobRun>, result: String) {
+        if let (Some(JobRun { log: Some(l), .. }), Some(path)) = (job, &self.job_log_path) {
+            let _ = joblog::append(path, &l.finish(std::time::SystemTime::now(), result));
+        }
+    }
+
+    fn frame(&mut self) {
+        let bb = self.project.output_bbox();
+        if bb.is_empty() {
+            self.error("Nothing to frame");
+            return;
+        }
+        let Some(offset) = self.job_offset() else { return };
+        let opts = JobOptions { offset };
+        let g = match self.settings.frame_shape {
+            FrameShape::Box => gcode::frame(&bb, &self.settings, &opts),
+            FrameShape::Hull => gcode::frame_path(&gcode::frame_outline(&self.project, FrameShape::Hull), &self.settings, &opts),
+        };
+        let lines: Vec<String> = g.lines().map(str::to_string).collect();
+        self.machine.begin_job(JobRun::new("Frame", lines.len(), 0.0, None));
+        let _ = self.dev.send(DevCmd::StartJob { name: "frame".into(), lines });
+    }
+
+    /// 3×3 picker for which point of the job's bounding box sits at the head.
+    fn anchor_picker(&mut self, ui: &mut egui::Ui) {
+        ui.horizontal(|ui| {
+            ui.label("Head at job's").on_hover_text("Which point of the job's bounding box is placed at the current laser position");
+            egui::Grid::new("start_anchor").spacing(Vec2::splat(2.0)).show(ui, |ui| {
+                for (i, a) in StartAnchor::GRID.into_iter().enumerate() {
+                    let on = self.settings.start_anchor == a;
+                    let (rect, resp) = ui.allocate_exact_size(Vec2::splat(16.0), Sense::click());
+                    let v = ui.visuals();
+                    let fill = if on { v.selection.bg_fill } else if resp.hovered() { v.widgets.hovered.bg_fill } else { v.widgets.inactive.bg_fill };
+                    ui.painter().rect_filled(rect, 2.0, fill);
+                    ui.painter().circle_filled(rect.center(), if on { 4.0 } else { 2.0 }, if on { v.selection.stroke.color } else { v.weak_text_color() });
+                    if resp.on_hover_text(a.label()).clicked() {
+                        self.settings.start_anchor = a;
+                    }
+                    if i % 3 == 2 {
+                        ui.end_row();
+                    }
+                }
+            });
+            ui.weak(self.settings.start_anchor.label());
+        });
+        match self.landing_bbox() {
+            None if self.machine.status().is_none() => {
+                ui.weak("Head position unknown – connect to place the job.");
+            }
+            Some(b) if !self.bed_bbox().contains_box(&b) => {
+                ui.colored_label(
+                    Color32::from_rgb(220, 120, 0),
+                    format!(
+                        "⚠ From here the job would leave the bed (machine X {:.1}…{:.1}, Y {:.1}…{:.1}). Move the head or pick another anchor.",
+                        b.min.x, b.max.x, b.min.y, b.max.y
+                    ),
+                );
+            }
+            _ => {}
+        }
+    }
+
+    /// Pick up a finished background port scan.
+    fn poll_ports(&mut self) {
+        if let Some(scanned) = self.port_scan.poll() {
+            self.ports = crate::portscan::merge_ports(scanned, &self.settings.wifi_hosts, &self.settings.port);
+        }
+    }
+
+    fn poll_device(&mut self) {
+        loop {
+            let effect = match self.events.try_recv() {
+                Ok(ev) => {
+                    if let DevEvent::Log(k, line) = &ev {
+                        self.capture_config(*k, line);
+                    }
+                    self.machine.apply_event(ev)
+                }
+                Err(std::sync::mpsc::TryRecvError::Empty) => break,
+                // The worker catches its own panics, so this should never happen; if it
+                // does, never show a live connection that nothing is driving any more.
+                Err(std::sync::mpsc::TryRecvError::Disconnected) => {
+                    let effect = self.machine.worker_disconnected();
+                    self.apply_machine_effect(effect);
+                    break;
+                }
+            };
+            self.apply_machine_effect(effect);
+        }
+    }
+
+    /// React in the GUI to a connection / job transition reported by [`MachineState`].
+    fn apply_machine_effect(&mut self, effect: MachineEffect) {
+        match effect {
+            MachineEffect::None => {}
+            MachineEffect::Connecting { port } => self.push_log(LogKind::Info, format!("Connecting to {port}…")),
+            MachineEffect::Connected { banner, port } => {
+                self.push_log(LogKind::Info, format!("Connected: {banner}"));
+                if port != device::SIMULATOR && self.settings.probe_new_machines && !self.settings.known_machines.contains(&port) {
+                    self.open_setup(false);
+                }
+            }
+            MachineEffect::Disconnected { error, aborted_job } => {
+                self.pending_start = None;
+                self.log_job(aborted_job, "disconnected".into());
+                if let Some(st) = &mut self.setup {
+                    st.disconnected();
+                }
+                match error {
+                    Some(e) => {
+                        self.push_log(LogKind::Error, e.clone());
+                        self.error(e);
+                    }
+                    None => self.push_log(LogKind::Info, "Disconnected".into()),
+                }
+            }
+            MachineEffect::Rehandshaking => {
+                self.pending_start = None;
+            }
+            MachineEffect::Log(k, line) => self.push_log(k, line),
+            MachineEffect::JobFinished(done) => {
+                self.resume.finished(&done.name, done.ok, done.acked, &done.raw_msg, done.last_pos);
+                self.log_job(done.job, done.log_result);
+                self.push_log(if done.ok { LogKind::Info } else { LogKind::Error }, done.message.clone());
+                if done.ok { self.info(done.message) } else { self.error(done.message) }
+            }
+            MachineEffect::WorkerStopped { message, aborted_job } => {
+                self.log_job(aborted_job, "disconnected".into());
+                self.pending_start = None;
+                self.push_log(LogKind::Error, message.into());
+                self.error(message);
+            }
+        }
+    }
+
+    fn push_log(&mut self, k: LogKind, s: String) {
+        self.log.push_back((k, s));
+        while self.log.len() > 2000 {
+            self.log.pop_front();
+        }
+    }
+
+    // ------------------------------------------------------------ preview
+
+    fn ensure_preview(&mut self, ctx: &egui::Context, bed: Rect, viewport: Rect) {
+        if !self.show_preview {
+            return;
+        }
+        if matches!(self.drag, Drag::None)
+            && (self.preview_rev != self.rev || self.preview.is_none())
+            && self.preview_task.as_ref().is_none_or(|t| t.rev != self.rev)
+        {
+            // Replacing an older task drops (cancels) it. The old preview stays up until the new one lands.
+            let c = ctx.clone();
+            self.preview_task = Some(GenTask::spawn(
+                self.rev,
+                self.project.clone(),
+                self.settings.clone(),
+                JobOptions::default(),
+                LIMITS,
+                true,
+                move || c.request_repaint(),
+            ));
+        }
+        let t = self.preview_t;
+        let (bw, bh, smax) = (self.settings.bed_width, self.settings.bed_height, self.settings.s_max.max(1));
+        let Some(pv) = self.preview.as_mut() else { return };
+        let visible = bed.intersect(viewport);
+        if !visible.is_positive() {
+            return;
+        }
+        let to_uv = egui::emath::RectTransform::from_to(bed, preview_raster::FULL_UV);
+        let visible_uv = to_uv.transform_rect(visible);
+        let raster = preview_raster::Raster::new(bw, bh, visible_uv);
+        if pv.texture.as_ref().is_none_or(|tex| !tex.key.covers(&raster, self.zoom, t, smax)) {
+            let t_end = pv.stats.seconds * t as f64;
+            let key = preview_raster::CacheKey::padded(bw, bh, visible_uv, self.zoom, t, smax);
+            let img = key.raster.image(&key.raster.burn(&pv.segs, t_end, smax));
+            pv.texture = Some(PreviewTexture {
+                handle: ctx.load_texture("preview", img, egui::TextureOptions::NEAREST),
+                key,
+            });
+        }
+    }
+
+    fn prune_canvas_textures(&mut self) {
+        if self.textures.is_empty() {
+            return;
+        }
+        // Undo/redo can keep images alive, but only the active project needs their textures.
+        let active_images: HashSet<_> = self
+            .project
+            .objects
+            .iter()
+            .filter_map(|o| match &o.kind {
+                ObjKind::Image(img) => Some(Arc::as_ptr(img) as usize),
+                ObjKind::Vector(_) => None,
+            })
+            .collect();
+        self.textures.retain(|key, _| active_images.contains(key));
+    }
+
+    fn texture_for(&mut self, ctx: &egui::Context, img: &Arc<RasterImage>) -> egui::TextureId {
+        let key = Arc::as_ptr(img) as usize;
+        if let Some((_, t)) = self.textures.get(&key) {
+            return t.id();
+        }
+        let (mut w, mut h) = (img.width as usize, img.height as usize);
+        let mut data = img.luma.clone();
+        if w.max(h) > 4096 {
+            let f = 4096.0 / w.max(h) as f64;
+            let g = image::GrayImage::from_raw(w as u32, h as u32, data).unwrap();
+            let r = image::imageops::resize(&g, (w as f64 * f) as u32, (h as f64 * f) as u32, image::imageops::FilterType::Triangle);
+            (w, h) = (r.width() as usize, r.height() as usize);
+            data = r.into_raw();
+        }
+        let pixels = if let Some(clip) = &img.clip {
+            let pixels = data.into_iter().enumerate().map(|(i, luma)| {
+                let u = (i % w) as f64 + 0.5;
+                let v = (i / w) as f64 + 0.5;
+                let p = P::new(u / w as f64, 1.0 - v / h as f64);
+                if clip.iter().fold(false, |inside, contour| inside ^ point_in_polygon(p, contour)) {
+                    Color32::from_gray(luma)
+                } else {
+                    Color32::TRANSPARENT
+                }
+            }).collect();
+            egui::ColorImage::new([w, h], pixels)
+        } else {
+            egui::ColorImage::from_gray([w, h], &data)
+        };
+        let tex = ctx.load_texture(format!("img{key}"), pixels, egui::TextureOptions::LINEAR);
+        let id = tex.id();
+        self.textures.insert(key, (Arc::downgrade(img), tex));
+        id
+    }
+
+    // ------------------------------------------------------------ hit testing
+
+    fn hit(&self, p: P) -> Option<u64> {
+        let tol = 6.0 / self.zoom as f64;
+        for o in self.project.objects.iter().rev() {
+            if !self.project.layer(o.layer).is_some_and(|l| l.visible) {
+                continue;
+            }
+            let bb = o.bbox();
+            if !(BBox { min: P::new(bb.min.x - tol, bb.min.y - tol), max: P::new(bb.max.x + tol, bb.max.y + tol) }).contains(p) {
+                continue;
+            }
+            match &o.kind {
+                ObjKind::Image(_) => {
+                    if point_in_polygon(p, &o.image_corners()) {
+                        return Some(o.id);
+                    }
+                }
+                ObjKind::Vector(_) => {
+                    let filled = self.project.layer(o.layer).is_some_and(|l| l.mode == LayerMode::Fill);
+                    for path in o.world_paths() {
+                        if path.pts.windows(2).any(|w| dist_point_segment(p, w[0], w[1]) < tol) {
+                            return Some(o.id);
+                        }
+                        if (filled || path.closed) && point_in_polygon(p, &path.pts) {
+                            return Some(o.id);
+                        }
+                    }
+                }
+            }
+        }
+        None
+    }
+
+    fn handle_at(&self, s: Pos2) -> Option<(P, P)> {
+        let bb = self.sel_bbox();
+        if bb.is_empty() {
+            return None;
+        }
+        let corners = [bb.min, P::new(bb.max.x, bb.min.y), bb.max, P::new(bb.min.x, bb.max.y)];
+        for (i, c) in corners.iter().enumerate() {
+            if self.to_screen(*c).distance(s) < 8.0 {
+                return Some((*c, corners[(i + 2) % 4]));
+            }
+        }
+        None
+    }
+
+    // ------------------------------------------------------------ UI sections
+
+    fn port_label(&self, p: &str) -> String {
+        if p.is_empty() {
+            return "Select a port…".into();
+        }
+        if p == device::SIMULATOR {
+            return "🖥 Simulator".into();
+        }
+        if let Some((_, l)) = self.settings.wifi_hosts.iter().find(|(u, _)| u == p) {
+            return format!("📶 {l}");
+        }
+        if discover::parse_telnet_url(p).is_some() {
+            return format!("📶 {}", p.trim_start_matches("telnet://"));
+        }
+        format!("🔌 {}", short_port(p))
+    }
+
+    fn remember_host(&mut self, url: String, label: String) {
+        if let Some(e) = self.settings.wifi_hosts.iter_mut().find(|(u, _)| *u == url) {
+            e.1 = label;
+        } else {
+            self.settings.wifi_hosts.push((url.clone(), label));
+        }
+        if !self.ports.contains(&url) {
+            self.ports.push(url);
+        }
+        self.save_settings();
+    }
+
+    fn start_search(&mut self, ctx: egui::Context) {
+        let (tx, rx) = std::sync::mpsc::channel();
+        self.search = Some(rx);
+        self.search_progress = (0, 0);
+        let done_tx = tx.clone();
+        let spawned = std::thread::Builder::new().name("wifi-search".into()).spawn(move || {
+            let ptx = tx.clone();
+            let pctx = ctx.clone();
+            // Always send Done, even on a panic, so the search spinner never hangs.
+            let found = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                discover::search(move |c, t| {
+                    if c % 8 == 0 || c == t {
+                        let _ = ptx.send(SearchMsg::Progress(c, t));
+                        pctx.request_repaint();
+                    }
+                })
+            }))
+            .unwrap_or_default();
+            let _ = tx.send(SearchMsg::Done(found));
+            ctx.request_repaint();
+        });
+        if spawned.is_err() {
+            let _ = done_tx.send(SearchMsg::Done(Vec::new()));
+        }
+    }
+
+    fn poll_search(&mut self) {
+        let Some(rx) = &self.search else { return };
+        let mut done = None;
+        while let Ok(m) = rx.try_recv() {
+            match m {
+                SearchMsg::Progress(c, t) => self.search_progress = (c, t),
+                SearchMsg::Done(f) => done = Some(f),
+            }
+        }
+        if let Some(found) = done {
+            self.search = None;
+            if found.is_empty() {
+                self.error("No laser controller found on the network (is WiFi configured?)");
+            } else {
+                for f in &found {
+                    self.push_log(LogKind::Info, format!("Found {} at {} {}", f.name, f.url(), f.status));
+                    self.remember_host(f.url(), f.label());
+                }
+                if found.len() == 1 && self.machine.is_disconnected() {
+                    self.settings.port = found[0].url();
+                }
+                self.info(format!("Found {} controller(s) on WiFi", found.len()));
+            }
+        }
+    }
+
+    /// Materials → Export presets…
+    fn export_presets(&mut self) {
+        let n = self.presets.store.presets.len();
+        let json = match self.presets.store.to_json() {
+            Ok(j) => j,
+            Err(e) => return self.error(format!("Could not export presets: {e}")),
+        };
+        let Some(mut path) = self.save_file(|d| {
+            d.add_filter("Material presets", &["json"]).add_filter("All files", &["*"]).set_file_name("material-presets.json")
+        }) else {
+            return;
+        };
+        if path.extension().is_none() {
+            path.set_extension("json");
+        }
+        match std::fs::write(&path, json) {
+            Ok(()) => self.info(format!("Exported {n} preset(s) to {}", path.display())),
+            Err(e) => self.error(format!("Could not save {}: {e}", path.display())),
+        }
+    }
+
+    /// Materials → Load presets…
+    fn load_presets(&mut self) {
+        let Some(path) = self.pick_file(|d| d.add_filter("Material presets", &["json"]).add_filter("All files", &["*"])) else {
+            return;
+        };
+        let name = path.file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_default();
+        let text = match std::fs::read_to_string(&path) {
+            Ok(t) => t,
+            Err(e) => return self.error(format!("Could not read {}: {e}", path.display())),
+        };
+        match MaterialStore::parse_presets(&text) {
+            Ok(presets) => match self.presets.import(presets, &name) {
+                Some(Notice::Info(m)) => self.info(m),
+                Some(Notice::Error(m)) => self.error(m),
+                None => {} // conflicts: the dialog reports when the user has chosen
+            },
+            Err(e) => self.error(format!("Cannot load {name}: {e}")),
+        }
+    }
+
+    fn menu_bar(&mut self, ui: &mut egui::Ui) {
+        egui::MenuBar::new().ui(ui, |ui| {
+            let accent = if ui.visuals().dark_mode { ICE } else { BLUE };
+            let mut wordmark = egui::text::LayoutJob::default();
+            RichText::new("Rigel").color(ui.visuals().text_color()).append_to(&mut wordmark, ui.style(), egui::FontSelection::Default, egui::Align::Center);
+            RichText::new("Cut").color(accent).append_to(&mut wordmark, ui.style(), egui::FontSelection::Default, egui::Align::Center);
+            ui.horizontal(|ui| {
+                ui.spacing_mut().item_spacing.x = 4.0;
+                ui.image((self.brand_icon.id(), Vec2::splat(23.0)));
+                ui.label(wordmark);
+            }).response.on_hover_text("LASER ENGRAVING SOFTWARE\nCompatible with FluidNC and GRBL");
+            ui.separator();
+            ui.menu_button("File", |ui| {
+                if ui.button("New").clicked() {
+                    self.request_transition(ui.ctx(), PendingUnsaved::New);
+                }
+                if ui.button("Open project…  Ctrl+O").clicked() {
+                    self.dialog_open();
+                }
+                let mut open_recent = None;
+                let mut clear_recent = false;
+                ui.add_enabled_ui(!self.settings.recent_files.is_empty(), |ui| {
+                    ui.menu_button("Open recent", |ui| {
+                        for p in &self.settings.recent_files {
+                            let name = p.file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_else(|| p.display().to_string());
+                            let missing = !p.exists();
+                            let label = if missing { egui::RichText::new(name).weak().strikethrough() } else { egui::RichText::new(name) };
+                            let tip = if missing { format!("{} (not found – click to remove)", p.display()) } else { p.parent().map(|d| d.display().to_string()).unwrap_or_default() };
+                            if ui.button(label).on_hover_text(tip).clicked() {
+                                open_recent = Some(p.clone());
+                                ui.close();
+                            }
+                        }
+                        ui.separator();
+                        if ui.button("Clear list").clicked() {
+                            clear_recent = true;
+                            ui.close();
+                        }
+                    });
+                });
+                if let Some(p) = open_recent {
+                    self.open_recent(p);
+                }
+                if clear_recent {
+                    self.settings.recent_files.clear();
+                    self.save_settings();
+                }
+                if ui.button("Import…  Ctrl+I").clicked() {
+                    self.dialog_import();
+                }
+                if ui.button("Edit in Inkscape  Ctrl+E").clicked() {
+                    self.edit_in_inkscape();
+                }
+                if ui.add_enabled(self.project.linked_file.is_some(), egui::Button::new("Unlink SVG file")).clicked() {
+                    self.unlink();
+                }
+                ui.separator();
+                if ui.button("Save project  Ctrl+S").clicked() {
+                    self.save_project(false);
+                }
+                if ui.button("Save project as…").clicked() {
+                    self.save_project(true);
+                }
+                if ui.add_enabled(self.job_gen.is_none(), egui::Button::new("Save G-code…")).clicked() {
+                    self.save_gcode();
+                }
+                ui.separator();
+                if ui.button("Machine settings…").clicked() {
+                    self.show_settings = true;
+                }
+                if ui.add_enabled(self.connected() && self.setup.is_none(), egui::Button::new("Machine setup from controller…")).clicked() {
+                    self.open_setup(true);
+                }
+                if ui.button("Quit").clicked() {
+                    self.request_quit(ui.ctx());
+                }
+            });
+            ui.menu_button("Edit", |ui| {
+                if ui.add_enabled(!self.undo.is_empty(), egui::Button::new("Undo  Ctrl+Z")).clicked() {
+                    self.do_undo();
+                }
+                if ui.add_enabled(!self.redo.is_empty(), egui::Button::new("Redo  Ctrl+Y")).clicked() {
+                    self.do_redo();
+                }
+                ui.separator();
+                if ui.button("Select all  Ctrl+A").clicked() {
+                    self.sel = self.project.objects.iter().map(|o| o.id).collect();
+                }
+                if ui.button("Duplicate  Ctrl+D").clicked() {
+                    self.duplicate_selection();
+                }
+                if ui.button("Delete  Del").clicked() {
+                    self.delete_selection();
+                }
+                ui.separator();
+                if ui
+                    .add_enabled(!self.sel.is_empty(), egui::Button::new("Weld"))
+                    .on_hover_text("Merge the selected overlapping shapes (one layer) into one outline, so shared edges are cut once. Open paths are kept as they are.")
+                    .clicked()
+                {
+                    self.weld_selection();
+                }
+                if ui.add_enabled(!self.sel.is_empty(), egui::Button::new("Array…")).clicked() {
+                    self.open_array();
+                }
+            });
+            ui.menu_button("Arrange", |ui| {
+                if ui.button("Mirror horizontal").clicked() {
+                    self.mirror(true);
+                }
+                if ui.button("Mirror vertical").clicked() {
+                    self.mirror(false);
+                }
+                if ui.button("Rotate 90° CW").clicked() {
+                    self.rotate(-90.0);
+                }
+                if ui.button("Rotate 90° CCW").clicked() {
+                    self.rotate(90.0);
+                }
+                if ui.button("Center on bed").clicked() {
+                    self.center_on_bed();
+                }
+                ui.separator();
+                if ui.button("Fill empty space with SVG…").clicked() {
+                    self.open_fill();
+                }
+                ui.separator();
+                self.align_menu(ui);
+            });
+            ui.menu_button("Materials", |ui| {
+                if ui
+                    .add_enabled(!self.presets.store.presets.is_empty(), egui::Button::new("Export presets…"))
+                    .on_hover_text("Save the material preset library to a JSON file")
+                    .clicked()
+                {
+                    self.export_presets();
+                    ui.close();
+                }
+                if ui
+                    .button("Load presets…")
+                    .on_hover_text("Add presets from a JSON file (e.g. an exported file or materials.json); presets with the same name are replaced")
+                    .clicked()
+                {
+                    self.load_presets();
+                    ui.close();
+                }
+                ui.separator();
+                if ui.button("Manage presets…").clicked() {
+                    self.presets.open_manager();
+                    ui.close();
+                }
+            });
+            ui.menu_button("Tools", |ui| {
+                if ui.button("🧪 Material test generator…").clicked() {
+                    self.show_test = true;
+                }
+                if ui.button("Job history…").clicked() {
+                    self.open_history();
+                }
+            });
+            ui.menu_button("View", |ui| {
+                if ui.button("Zoom to bed").clicked() {
+                    self.fitted = false;
+                }
+                ui.checkbox(&mut self.show_preview, "Preview toolpaths");
+            });
+        });
+    }
+
+    fn toolbar(&mut self, ui: &mut egui::Ui) {
+        ui.horizontal(|ui| {
+            ui.selectable_value(&mut self.tool, Tool::Select, "↖ Select").on_hover_text("Select / move (Esc)");
+            ui.selectable_value(&mut self.tool, Tool::Rect, "▭ Rect").on_hover_text("Draw rectangle");
+            ui.selectable_value(&mut self.tool, Tool::Ellipse, "◯ Ellipse").on_hover_text("Draw ellipse");
+            ui.separator();
+            if ui.button("📂 Import").clicked() {
+                self.dialog_import();
+            }
+            if ui.button("💾 Save").clicked() {
+                self.save_project(false);
+            }
+            if ui.button("🧪 Material test").on_hover_text("Generate engraving / cutting test grids").clicked() {
+                self.show_test = true;
+            }
+            if ui.button("✏ Edit in Inkscape").on_hover_text("Open the linked SVG in Inkscape; saving there reloads it here (Ctrl+E)").clicked() {
+                self.edit_in_inkscape();
+            }
+            ui.separator();
+            let has = !self.sel.is_empty();
+            if ui.add_enabled(has, egui::Button::new("⇔")).on_hover_text("Mirror horizontal").clicked() {
+                self.mirror(true);
+            }
+            if ui.add_enabled(has, egui::Button::new("⇕")).on_hover_text("Mirror vertical").clicked() {
+                self.mirror(false);
+            }
+            if ui.add_enabled(has, egui::Button::new("⟲")).on_hover_text("Rotate 90° CCW").clicked() {
+                self.rotate(90.0);
+            }
+            if ui.add_enabled(has, egui::Button::new("⟳")).on_hover_text("Rotate 90° CW").clicked() {
+                self.rotate(-90.0);
+            }
+            if ui.add_enabled(has, egui::Button::new("⊕")).on_hover_text("Center on bed").clicked() {
+                self.center_on_bed();
+            }
+            if ui.add_enabled(has, egui::Button::new("🗑")).on_hover_text("Delete").clicked() {
+                self.delete_selection();
+            }
+            self.arrange_toolbar(ui);
+            ui.separator();
+            ui.toggle_value(&mut self.show_preview, "👁 Preview");
+            if ui.button("⛶ Fit").on_hover_text("Zoom to bed").clicked() {
+                self.fitted = false;
+            }
+        });
+        // numeric edit bar
+        let bb = self.sel_bbox();
+        if bb.is_empty() {
+            ui.horizontal(|ui| {
+                ui.weak("Nothing selected — click or drag on the canvas, or Import (Ctrl+I) / drop files here.");
+            });
+            return;
+        }
+        ui.add_enabled_ui(true, |ui| {
+            ui.horizontal(|ui| {
+                let (mut x, mut y, mut w, mut h) = if bb.is_empty() { (0.0, 0.0, 0.0, 0.0) } else { (bb.min.x, bb.min.y, bb.width(), bb.height()) };
+                let (ox, oy, ow, oh) = (x, y, w, h);
+                let mut edited = false;
+                ui.label("X");
+                edited |= ui.add(egui::DragValue::new(&mut x).speed(0.1).max_decimals(3).suffix(" mm")).changed();
+                ui.label("Y");
+                edited |= ui.add(egui::DragValue::new(&mut y).speed(0.1).max_decimals(3).suffix(" mm")).changed();
+                ui.separator();
+                ui.label("W");
+                let wc = ui.add(egui::DragValue::new(&mut w).speed(0.1).range(0.01..=10000.0).max_decimals(3).suffix(" mm")).changed();
+                ui.label("H");
+                let hc = ui.add(egui::DragValue::new(&mut h).speed(0.1).range(0.01..=10000.0).max_decimals(3).suffix(" mm")).changed();
+                ui.checkbox(&mut self.lock_ratio, "🔒").on_hover_text("Lock aspect ratio");
+                ui.separator();
+                ui.add(egui::DragValue::new(&mut self.rotate_deg).speed(1.0).range(-360.0..=360.0).suffix("°"));
+                if ui.button("Rotate").clicked() {
+                    self.rotate(self.rotate_deg);
+                }
+                if !bb.is_empty() && (edited || wc || hc) {
+                    if self.undo.last().is_none_or(|_| true) {
+                        self.checkpoint();
+                    }
+                    if edited {
+                        self.transform_selection(Affine::translate(x - ox, y - oy));
+                    }
+                    if (wc || hc) && ow > 1e-9 && oh > 1e-9 {
+                        let (mut sx, mut sy) = (w / ow, h / oh);
+                        if self.lock_ratio {
+                            if wc { sy = sx } else { sx = sy }
+                        }
+                        self.transform_selection(Affine::scale_about(sx, sy, bb.min));
+                    }
+                }
+            });
+        });
+    }
+
+    /// The "Cuts / Layers" section: the scrollable layer list, then the selected layer's settings.
+    /// panel_height is the side panel's height, used to bound the list (see layers_ui.rs).
+    fn layers_panel(&mut self, ui: &mut egui::Ui, panel_height: f32) {
+        ui.heading("Cuts / Layers");
+        if self.project.layers.is_empty() {
+            ui.weak("Import a file or draw a shape to create layers.");
+        }
+        let mut changed = self.layer_list(ui, panel_height);
+        if self.cur_layer.is_none_or(|id| self.project.layer(id).is_none()) {
+            self.cur_layer = self.project.layers.first().map(|l| l.id);
+        }
+        if let Some(id) = self.cur_layer {
+            ui.separator();
+            let has_sel = !self.sel.is_empty();
+            let ids: Vec<u64> = self.project.objects.iter().filter(|o| o.layer == id).map(|o| o.id).collect();
+            let l = self.project.layer_mut(id).unwrap();
+            ui.horizontal(|ui| {
+                ui.label("Name");
+                changed |= ui.text_edit_singleline(&mut l.name).changed();
+            });
+            let mut apply_preset: Option<Preset> = None;
+            ui.horizontal(|ui| {
+                apply_preset = self.presets.apply_combo(ui, l.mode);
+                if ui.button("Save as preset…").on_hover_text("Store these settings in the material library").clicked() {
+                    self.presets.begin_save(Preset::from_layer(String::new(), l));
+                }
+            });
+            if let Some(p) = apply_preset {
+                // Through checkpoint() so Ctrl+Z restores the previous settings.
+                self.checkpoint();
+                if let Some(l) = self.project.layer_mut(id) {
+                    p.apply_to(l);
+                }
+                self.info(format!("Applied preset “{}” – Ctrl+Z to undo", p.name));
+            }
+            let l = self.project.layer_mut(id).unwrap();
+            egui::Grid::new("layer_settings").num_columns(2).show(ui, |ui| {
+                ui.label("Speed");
+                changed |= ui.add(egui::DragValue::new(&mut l.speed).speed(10.0).range(1.0..=MAX_RATE).suffix(" mm/min")).changed();
+                ui.end_row();
+                ui.label("Max power");
+                changed |= ui.add(egui::Slider::new(&mut l.power, 0.0..=100.0).suffix(" %")).changed();
+                ui.end_row();
+                if l.mode == LayerMode::Image && l.dither == Dither::Grayscale {
+                    ui.label("Min power");
+                    changed |= ui.add(egui::Slider::new(&mut l.min_power, 0.0..=100.0).suffix(" %")).changed();
+                    ui.end_row();
+                }
+                ui.label("Passes");
+                changed |= ui.add(egui::DragValue::new(&mut l.passes).range(1..=50)).changed();
+                ui.end_row();
+                ui.label("Air assist");
+                changed |= ui.checkbox(&mut l.air_assist, "M8").changed();
+                ui.end_row();
+                let cut = l.mode == LayerMode::Line;
+                if l.mode.is_path() {
+                    if cut {
+                        ui.label("Kerf offset");
+                        changed |= ui
+                            .add(egui::DragValue::new(&mut l.kerf_offset).speed(0.005).range(-5.0..=5.0).max_decimals(3).suffix(" mm"))
+                            .on_hover_text(
+                                "Kerf compensation. Positive moves outer contours outward and holes inward so parts come out \
+                                 to size (use half the measured cut width); negative does the reverse. Open paths are not \
+                                 changed. Turn on Preview to see the compensated path.",
+                            )
+                            .changed();
+                        ui.end_row();
+                    }
+                    ui.label("Weld");
+                    changed |= ui
+                        .checkbox(&mut l.weld, "Weld before cutting")
+                        .on_hover_text(
+                            "Merge closed shapes whose outlines cross or touch (overlapping letters, circles, ...) into \
+                             one outline at G-code time, so overlaps and shared edges are cut once. Shapes inside \
+                             others without touching them (cut-outs) and open paths are not changed.",
+                        )
+                        .changed();
+                    ui.end_row();
+                    if cut {
+                        ui.label("Tabs");
+                        ui.horizontal(|ui| {
+                            changed |= ui
+                                .add(egui::DragValue::new(&mut l.tab_count).range(0..=20))
+                                .on_hover_text(
+                                    "Holding tabs per closed outer contour (0 = off): short uncut bridges that keep the part in the sheet. \
+                                     Placed evenly along the contour, moved off corners where possible. Holes and open paths \
+                                     never get tabs; contours shorter than 3 × tab width get none, and fewer tabs fit on \
+                                     short ones. Turn on Preview to see the gaps.",
+                                )
+                                .changed();
+                            ui.add_enabled_ui(l.tab_count > 0, |ui| {
+                                ui.label("width");
+                                changed |= ui
+                                    .add(egui::DragValue::new(&mut l.tab_width).speed(0.05).range(0.1..=20.0).max_decimals(2).suffix(" mm"))
+                                    .changed();
+                            });
+                        });
+                        ui.end_row();
+                        if l.tab_count > 0 && l.passes > 1 {
+                            ui.label("");
+                            changed |= ui
+                                .checkbox(&mut l.tabs_on_last_passes_only, "Tabs on last pass only")
+                                .on_hover_text("Earlier passes cut through the tabs, so only the last pass leaves them: thinner, easier-to-break tabs.")
+                                .changed();
+                            ui.end_row();
+                        }
+                    }
+                    ui.label("Seam");
+                    egui::ComboBox::from_id_salt(("seam", l.id)).selected_text(l.seam.label()).show_ui(ui, |ui| {
+                        for m in Seam::ALL {
+                            changed |= ui.selectable_value(&mut l.seam, m, m.label()).changed();
+                        }
+                    })
+                    .response
+                    .on_hover_text(
+                        "Where closed contours start and end. Nearest: the point on the outline closest to the head. \
+                         Lower-left: the point nearest each contour's lower-left corner, moved a little off a sharp \
+                         corner onto the edge, so the seam lands in the same spot on every part.",
+                    );
+                    ui.end_row();
+                    if cut {
+                        ui.label("Lead-in");
+                        ui.horizontal(|ui| {
+                            changed |= ui
+                                .add(egui::DragValue::new(&mut l.lead_in).speed(0.05).range(0.0..=20.0).max_decimals(2).suffix(" mm"))
+                                .on_hover_text(
+                                    "Start burning this far out in the scrap (outside outer contours, inside holes) and run \
+                                     into the contour, so the pierce mark is not on the part (0 = off). Shortened or dropped \
+                                     where it would cross the part or another path. Tabs stay clear of the seam.",
+                                )
+                                .changed();
+                            ui.add_enabled_ui(l.lead_in > 0.0, |ui| {
+                                egui::ComboBox::from_id_salt(("lead_kind", l.id)).width(70.0).selected_text(l.lead_in_kind.label()).show_ui(ui, |ui| {
+                                    for k in LeadKind::ALL {
+                                        changed |= ui.selectable_value(&mut l.lead_in_kind, k, k.label()).changed();
+                                    }
+                                });
+                            });
+                        });
+                        ui.end_row();
+                        ui.label("Overcut");
+                        changed |= ui
+                            .add(egui::DragValue::new(&mut l.overcut).speed(0.05).range(0.0..=10.0).max_decimals(2).suffix(" mm"))
+                            .on_hover_text("Keep cutting this far past the seam after closing a contour so the cut fully closes (0 = off). Never cuts through a tab.")
+                            .changed();
+                        ui.end_row();
+                    }
+                }
+                if !l.mode.is_path() {
+                    ui.label("Interval");
+                    ui.horizontal(|ui| {
+                        changed |= ui.add(egui::DragValue::new(&mut l.interval).speed(0.005).range(0.02..=2.0).max_decimals(3).suffix(" mm")).changed();
+                        ui.weak(format!("{:.0} DPI", 25.4 / l.interval.max(1e-3)));
+                    });
+                    ui.end_row();
+                    ui.label("Overscan");
+                    changed |= ui.add(egui::DragValue::new(&mut l.overscan).speed(0.1).range(0.0..=20.0).suffix(" mm")).changed();
+                    ui.end_row();
+                    ui.label("Bi-directional");
+                    changed |= ui.checkbox(&mut l.bidirectional, "").changed();
+                    ui.end_row();
+                }
+                if l.mode == LayerMode::Fill {
+                    ui.label("Scan angle");
+                    ui.horizontal(|ui| {
+                        changed |= ui
+                            .add(egui::DragValue::new(&mut l.scan_angle).speed(1.0).range(-180.0..=180.0).max_decimals(1).suffix("°"))
+                            .on_hover_text("Direction of the fill lines, counter-clockwise from +X (0 = horizontal rows)")
+                            .changed();
+                        for a in [0.0, 45.0, 90.0] {
+                            if ui.selectable_label(l.scan_angle == a, format!("{a:.0}°")).clicked() {
+                                l.scan_angle = a;
+                                changed = true;
+                            }
+                        }
+                    });
+                    ui.end_row();
+                    ui.label("Crosshatch");
+                    changed |= ui
+                        .checkbox(&mut l.crosshatch, "+90° pass")
+                        .on_hover_text("Run a second full fill pass perpendicular to the first (doubles the fill time)")
+                        .changed();
+                    ui.end_row();
+                    ui.label("Fill shapes");
+                    changed |= ui
+                        .checkbox(&mut l.fill_individually, "Individually")
+                        .on_hover_text("Fill each separate shape completely before moving to the next, instead of crossing empty gaps on every row.")
+                        .changed();
+                    ui.end_row();
+                }
+                if l.mode == LayerMode::Image {
+                    ui.label("Dither");
+                    egui::ComboBox::from_id_salt("dither").selected_text(l.dither.label()).show_ui(ui, |ui| {
+                        for d in Dither::ALL {
+                            changed |= ui.selectable_value(&mut l.dither, d, d.label()).changed();
+                        }
+                    });
+                    ui.end_row();
+                    if l.dither == Dither::Threshold {
+                        ui.label("Threshold");
+                        changed |= ui.add(egui::Slider::new(&mut l.threshold, 0..=255)).changed();
+                        ui.end_row();
+                    }
+                    ui.label("Invert");
+                    changed |= ui.checkbox(&mut l.invert, "").changed();
+                    ui.end_row();
+                }
+            });
+            if layer_selection_controls(ui, has_sel) {
+                self.sel = ids.into_iter().collect();
+            }
+        }
+        if changed {
+            self.changed();
+        }
+    }
+
+    fn laser_tab(&mut self, ui: &mut egui::Ui) {
+        self.poll_search();
+        ui.horizontal(|ui| {
+            let label = self.port_label(&self.settings.port);
+            egui::ComboBox::from_id_salt("port").width(230.0).selected_text(label).show_ui(ui, |ui| {
+                for p in self.ports.clone() {
+                    let l = self.port_label(&p);
+                    ui.selectable_value(&mut self.settings.port, p, l);
+                }
+            });
+            let serial = self.settings.port != device::SIMULATOR && discover::parse_telnet_url(&self.settings.port).is_none();
+            if serial {
+                let detected = self.machine.detected_baud();
+                ui.add_enabled_ui(self.machine.is_disconnected(), |ui| {
+                    baud_combo(ui, "conn_baud", &mut self.settings.baud, detected)
+                        .on_hover_text("Serial baud rate. Auto tries the common rates until the controller answers.");
+                });
+            }
+            let scanning = self.port_scan.is_scanning();
+            if ui.add_enabled(!scanning, egui::Button::new("↻")).on_hover_text("Rescan ports").clicked() {
+                self.port_scan.start(ui.ctx());
+            }
+            if scanning {
+                ui.spinner().on_hover_text("Scanning ports…");
+            }
+            match self.machine.conn() {
+                Conn::Disconnected => {
+                    if ui.add_enabled(!self.settings.port.is_empty(), egui::Button::new("Connect")).clicked() {
+                        self.save_settings();
+                        let _ = self.dev.send(DevCmd::Connect { port: self.settings.port.clone(), baud: self.settings.baud });
+                    }
+                }
+                _ => {
+                    if ui.button("Disconnect").clicked() {
+                        let _ = self.dev.send(DevCmd::Disconnect);
+                    }
+                }
+            }
+        });
+        ui.horizontal(|ui| {
+            if self.search.is_some() {
+                ui.spinner();
+                let (c, t) = self.search_progress;
+                ui.label(format!("Searching WiFi… {c}/{t}"));
+            } else if ui.button("📶 Search WiFi").on_hover_text("Find laser controllers on the network (mDNS + port 23 scan)").clicked() {
+                self.start_search(ui.ctx().clone());
+            }
+            let r = ui.add(egui::TextEdit::singleline(&mut self.manual_host).hint_text("IP or hostname").desired_width(120.0));
+            let enter = r.lost_focus() && ui.input(|i| i.key_pressed(Key::Enter));
+            if (ui.button("Add").clicked() || enter) && !self.manual_host.trim().is_empty() {
+                let h = std::mem::take(&mut self.manual_host);
+                let h = h.trim().trim_start_matches("telnet://").trim_start_matches("http://").trim_end_matches('/');
+                let url = if h.contains(':') { format!("telnet://{h}") } else { discover::telnet_url(h, discover::TELNET_PORT) };
+                self.remember_host(url.clone(), format!("WiFi {h}"));
+                self.settings.port = url;
+            }
+        });
+        if self.over_wifi() {
+            ui.checkbox(&mut self.settings.sd_upload, "Upload job to SD card, then run it (recommended over WiFi)")
+                .on_hover_text("The job keeps running even if WiFi drops. Needs an SD card in the controller. Off = stream line by line over telnet.");
+        }
+        let (state, color) = match (self.machine.conn(), self.machine.status()) {
+            (Conn::Disconnected, _) => ("Disconnected".to_string(), Color32::GRAY),
+            (Conn::Connecting, _) => ("Connecting… (board may reboot)".to_string(), Color32::from_rgb(200, 150, 0)),
+            (Conn::Rehandshaking, _) => ("Waiting for controller after reset…".to_string(), Color32::from_rgb(200, 150, 0)),
+            (Conn::Connected, None) => ("Connected".to_string(), Color32::from_rgb(0, 150, 0)),
+            (Conn::Connected, Some(s)) => {
+                let c = if s.state.starts_with("Alarm") {
+                    Color32::RED
+                } else if s.state.starts_with("Run") || s.state.starts_with("Jog") {
+                    Color32::from_rgb(0, 120, 220)
+                } else if s.state.starts_with("Hold") {
+                    Color32::from_rgb(220, 140, 0)
+                } else {
+                    Color32::from_rgb(0, 150, 0)
+                };
+                (s.state.clone(), c)
+            }
+        };
+        ui.horizontal(|ui| {
+            ui.label(RichText::new(format!("● {state}")).color(color).strong());
+            if let Some(s) = self.machine.status() {
+                let w = s.wpos();
+                ui.monospace(format!("X {:8.2}  Y {:8.2}", w.x, w.y));
+            }
+        });
+        ui.separator();
+        let ok = self.connected();
+        let busy = self.busy();
+        ui.horizontal(|ui| {
+            if ui.add_enabled(ok && !busy, egui::Button::new("🏠 Home")).clicked() {
+                self.send("$H");
+            }
+            if ui.add_enabled(ok && !busy, egui::Button::new("🔓 Unlock")).clicked() {
+                self.send("$X");
+            }
+            if ui.add_enabled(ok && !busy, egui::Button::new("⬚ Frame")).on_hover_text("Trace the job outline").clicked() {
+                self.frame();
+            }
+        });
+        ui.horizontal(|ui| {
+            let start = egui::Button::new(RichText::new("▶ Start").strong()).fill(Color32::from_rgb(40, 140, 60));
+            let generating = self.job_gen.is_some();
+            let r = ui.add_enabled(ok && !busy && !generating, start);
+            let r = if generating { r.on_disabled_hover_text("Generating G-code…") } else { r };
+            if r.clicked() {
+                self.prepare_start();
+            }
+            let held = self.machine.is_held();
+            if held {
+                if ui.add_enabled(ok, egui::Button::new("⏵ Resume")).clicked() {
+                    let _ = self.dev.send(DevCmd::Realtime(b'~'));
+                }
+            } else if ui.add_enabled(ok, egui::Button::new("⏸ Pause")).clicked() {
+                let _ = self.dev.send(DevCmd::Realtime(b'!'));
+            }
+            let stop = egui::Button::new(RichText::new("■ Stop").strong().color(Color32::WHITE)).fill(Color32::from_rgb(190, 30, 30));
+            if ui.add_enabled(ok, stop).clicked() {
+                let _ = self.dev.send(DevCmd::Stop);
+            }
+        });
+        if self.resume.available() && !busy && ui.button("↻ Resume job…").on_hover_text("Continue the interrupted job from a layer or line").clicked() {
+            self.resume.open();
+        }
+        ui.horizontal(|ui| {
+            ui.label("Start from");
+            egui::ComboBox::from_id_salt("startfrom")
+                .selected_text(match self.settings.start_from {
+                    StartFrom::Absolute => "Absolute coords",
+                    StartFrom::CurrentPosition => "Current position",
+                })
+                .show_ui(ui, |ui| {
+                    ui.selectable_value(&mut self.settings.start_from, StartFrom::Absolute, "Absolute coords");
+                    ui.selectable_value(&mut self.settings.start_from, StartFrom::CurrentPosition, "Current position");
+                });
+            ui.label("Frame");
+            egui::ComboBox::from_id_salt("frameshape")
+                .selected_text(match self.settings.frame_shape {
+                    FrameShape::Box => "Box",
+                    FrameShape::Hull => "Hull",
+                })
+                .show_ui(ui, |ui| {
+                    ui.selectable_value(&mut self.settings.frame_shape, FrameShape::Box, "Box")
+                        .on_hover_text("Trace the job's bounding box");
+                    ui.selectable_value(&mut self.settings.frame_shape, FrameShape::Hull, "Hull")
+                        .on_hover_text("Trace the convex hull of all output geometry (tighter for irregular jobs)");
+                });
+        });
+        if self.settings.start_from == StartFrom::CurrentPosition {
+            self.anchor_picker(ui);
+        }
+        if let Some((sent, total)) = self.machine.upload() {
+            ui.add(egui::ProgressBar::new(sent as f32 / total.max(1) as f32).text(format!("Uploading to SD… {} / {} kB", sent / 1024, total / 1024)));
+        } else if let Some(j) = self.machine.job() {
+            let f = j.fraction();
+            let el = j.elapsed_secs();
+            let text = if j.estimate > 0.0 {
+                format!("{} {:.0}% — {} / ~{}", j.name, f * 100.0, gcode::fmt_duration(el), gcode::fmt_duration(j.estimate))
+            } else {
+                format!("{} {:.0}%", j.name, f * 100.0)
+            };
+            ui.add(egui::ProgressBar::new(f).text(text));
+        }
+        if self.machine.can_setup_usb_wifi() {
+            egui::CollapsingHeader::new("📶 WiFi setup (over USB)").show(ui, |ui| {
+                ui.weak("Joins the controller to your WiFi (falls back to its own access point if it can't connect), then restarts it.");
+                egui::Grid::new("wifi").num_columns(2).show(ui, |ui| {
+                    ui.label("Network (SSID)");
+                    ui.text_edit_singleline(&mut self.wifi_ssid);
+                    ui.end_row();
+                    ui.label("Password");
+                    ui.add(egui::TextEdit::singleline(&mut self.wifi_pass).password(true));
+                    ui.end_row();
+                    ui.label("Hostname");
+                    ui.text_edit_singleline(&mut self.wifi_hostname);
+                    ui.end_row();
+                });
+                ui.horizontal(|ui| {
+                    let ok = !self.wifi_ssid.trim().is_empty() && !self.wifi_hostname.trim().is_empty();
+                    if ui.add_enabled(ok, egui::Button::new("Apply & restart controller")).clicked() {
+                        self.send(&format!("$Sta/SSID={}", self.wifi_ssid.trim()));
+                        self.send(&format!("$Sta/Password={}", self.wifi_pass));
+                        self.send(&format!("$Hostname={}", self.wifi_hostname.trim()));
+                        self.send("$WiFi/Mode=STA>AP");
+                        self.send("$Bye");
+                        self.wifi_pass.clear();
+                        self.info("WiFi settings sent; the controller is restarting. Then use 📶 Search WiFi.");
+                    }
+                    if ui.button("Show WiFi status").clicked() {
+                        self.send("[ESP420]");
+                        self.tab = Tab::Console;
+                    }
+                });
+            });
+        }
+        ui.separator();
+        ui.horizontal(|ui| {
+            if ui.add_enabled(self.job_gen.is_none(), egui::Button::new("Save G-code…")).clicked() {
+                self.save_gcode();
+            }
+            if ui.button("Machine settings…").clicked() {
+                self.show_settings = true;
+            }
+        });
+        if self.show_preview
+            && let Some(p) = &self.preview
+        {
+            ui.label(format!(
+                "Preview: est. {} · burn {:.0} mm · travel {:.0} mm · {} lines{}",
+                gcode::fmt_duration(p.stats.seconds),
+                p.stats.cut_mm,
+                p.stats.rapid_mm,
+                p.stats.lines,
+                if self.preview_task.is_some() { " (updating…)" } else { "" }
+            ));
+            ui.add(egui::Slider::new(&mut self.preview_t, 0.0..=1.0).text("progress").show_value(false));
+        }
+    }
+
+    fn move_tab(&mut self, ui: &mut egui::Ui) {
+        let ok = self.connected() && !self.busy();
+        ui.horizontal(|ui| {
+            ui.label("Step");
+            for s in [0.1, 1.0, 10.0, 50.0] {
+                ui.selectable_value(&mut self.settings.jog_step, s, format!("{s}"));
+            }
+            ui.add(egui::DragValue::new(&mut self.settings.jog_step).speed(0.1).range(0.01..=400.0).suffix(" mm"));
+        });
+        ui.horizontal(|ui| {
+            ui.label("Speed");
+            ui.add(egui::DragValue::new(&mut self.settings.jog_feed).speed(10.0).range(10.0..=MAX_RATE).suffix(" mm/min"));
+        });
+        let step = self.settings.jog_step;
+        let feed = self.settings.jog_feed;
+        // arrows are as seen on screen / on the bed (↑ = towards the back); the controller gets
+        // the machine-space move for the configured origin corner
+        let mut jog: Option<(f64, f64)> = None;
+        let mo = self.settings.machine_origin;
+        ui.add_enabled_ui(ok, |ui| {
+            egui::Grid::new("jog").show(ui, |ui| {
+                let b = |ui: &mut egui::Ui, t: &str| ui.add_sized([44.0, 36.0], egui::Button::new(t)).clicked();
+                if b(ui, "↖") { jog = Some(mo.jog_vector(-step, step)); }
+                if b(ui, "↑") { jog = Some(mo.jog_vector(0.0, step)); }
+                if b(ui, "↗") { jog = Some(mo.jog_vector(step, step)); }
+                ui.end_row();
+                if b(ui, "←") { jog = Some(mo.jog_vector(-step, 0.0)); }
+                if ui.add_sized([44.0, 36.0], egui::Button::new("⌂")).on_hover_text("Go to work origin (G0 X0 Y0) – the machine origin corner unless you set another origin").clicked() {
+                    self.send("G0 X0 Y0");
+                }
+                if b(ui, "→") { jog = Some(mo.jog_vector(step, 0.0)); }
+                ui.end_row();
+                if b(ui, "↙") { jog = Some(mo.jog_vector(-step, -step)); }
+                if b(ui, "↓") { jog = Some(mo.jog_vector(0.0, -step)); }
+                if b(ui, "↘") { jog = Some(mo.jog_vector(step, -step)); }
+                ui.end_row();
+            });
+            if let Some((dx, dy)) = jog {
+                self.send(&format!("$J=G91 G21 X{dx:.3} Y{dy:.3} F{feed:.0}"));
+            }
+            ui.horizontal(|ui| {
+                if ui.button("Set origin here").on_hover_text("G10 L20 P1 X0 Y0").clicked() {
+                    self.send("G10 L20 P1 X0 Y0");
+                }
+                if ui.button("Clear origin").on_hover_text("G10 L2 P1 X0 Y0 (work = machine coords)").clicked() {
+                    self.send("G10 L2 P1 X0 Y0");
+                }
+            });
+        });
+        self.pulse_ui(ui);
+        if self.connected() && ui.button("Cancel jog").clicked() {
+            let _ = self.dev.send(DevCmd::Realtime(0x85));
+        }
+        ui.weak(match mo {
+            MachineOrigin::BottomLeft => "↑ = Y+ (towards the back of the machine)",
+            MachineOrigin::TopLeft => "↑ = Y− (towards the back of the machine; origin is back-left)",
+            MachineOrigin::BottomRight => "↑ = Y+ (towards the back), → = X− (origin is front-right)",
+            MachineOrigin::TopRight => "↑ = Y−, → = X− (origin is back-right); arrows follow the canvas",
+        });
+    }
+
+    /// "Pulse" button with power / duration: a short stationary test fire for aligning mirrors and lens.
+    fn pulse_ui(&mut self, ui: &mut egui::Ui) {
+        ui.separator();
+        ui.label(RichText::new("Alignment pulse").strong());
+        ui.horizontal(|ui| {
+            ui.label("Power");
+            ui.add(
+                egui::DragValue::new(&mut self.settings.pulse_power)
+                    .speed(0.1)
+                    .range(pulse::MIN_POWER..=pulse::MAX_POWER)
+                    .max_decimals(1)
+                    .suffix(" %"),
+            )
+            .on_hover_text(format!("{} – {} % of max S ({})", pulse::MIN_POWER, pulse::MAX_POWER, self.settings.s_max));
+            ui.label("Time");
+            ui.add(egui::DragValue::new(&mut self.settings.pulse_ms).speed(1.0).range(pulse::MIN_MS..=pulse::MAX_MS).suffix(" ms"))
+                .on_hover_text(format!("{} – {} ms", pulse::MIN_MS, pulse::MAX_MS));
+        });
+        // keep typed / stale values inside the safe bounds
+        self.settings.pulse_power = pulse::clamp_power(self.settings.pulse_power);
+        self.settings.pulse_ms = pulse::clamp_ms(self.settings.pulse_ms);
+        let state = self.machine.state_str();
+        let mut blocked = pulse::blocked_reason(self.connected(), self.busy(), state);
+        if blocked.is_none() && self.pulse_ready_at.is_some_and(|t| Instant::now() < t) {
+            blocked = Some("The previous pulse is still firing");
+        }
+        let tip = format!(
+            "Fires one short stationary pulse (M3 S{} for {} ms, then M5) at the head's current position, for aligning mirrors and the lens.              Wear laser safety glasses and keep the beam path clear.",
+            pulse::power_s(self.settings.pulse_power, self.settings.s_max),
+            self.settings.pulse_ms
+        );
+        let btn = egui::Button::new(RichText::new("🔴 Pulse").strong());
+        let r = ui.add_enabled(blocked.is_none(), btn).on_hover_text(tip);
+        let r = match blocked {
+            Some(why) => r.on_disabled_hover_text(why),
+            None => r,
+        };
+        if r.clicked() && blocked.is_none() {
+            self.fire_pulse();
+        }
+        ui.weak("Test fire at the current position. Wear laser safety glasses.");
+    }
+
+    /// Send one alignment pulse (M3 S.. / G4 P.. / M5 / S0), if the machine is connected and idle.
+    fn fire_pulse(&mut self) {
+        let state = self.machine.state_str();
+        if let Some(why) = pulse::blocked_reason(self.connected(), self.busy(), state) {
+            self.error(format!("Pulse not fired: {why}"));
+            return;
+        }
+        let (pct, ms) = (pulse::clamp_power(self.settings.pulse_power), pulse::clamp_ms(self.settings.pulse_ms));
+        for l in pulse::pulse_lines(pct, ms, self.settings.s_max) {
+            self.send(&l);
+        }
+        self.pulse_ready_at = Some(Instant::now() + std::time::Duration::from_millis((ms + pulse::COOLDOWN_MS) as u64));
+        self.info(format!("Test pulse: {pct:.1} % (S{}) for {ms} ms", pulse::power_s(pct, self.settings.s_max)));
+    }
+
+    fn console_tab(&mut self, ui: &mut egui::Ui, log_height: f32) {
+        // Virtualised: only the visible rows are laid out (the log holds up to 2000 lines).
+        // Rows are single-line (truncated, full text on hover) so they all have the same height.
+        let row_h = ui.text_style_height(&egui::TextStyle::Monospace);
+        egui::ScrollArea::vertical().id_salt("console_scroll").max_height(log_height).stick_to_bottom(true).auto_shrink([false, false]).show_rows(ui, row_h, self.log.len(), |ui, rows| {
+            for (k, s) in self.log.iter().skip(rows.start).take(rows.len()) {
+                let (prefix, color) = match k {
+                    LogKind::Sent => ("> ", Color32::from_rgb(70, 110, 200)),
+                    LogKind::Recv => ("", ui.visuals().text_color()),
+                    LogKind::Info => ("# ", Color32::from_rgb(0, 140, 70)),
+                    LogKind::Error => ("! ", Color32::from_rgb(210, 40, 40)),
+                };
+                let line = format!("{prefix}{s}");
+                ui.add(egui::Label::new(RichText::new(&line).monospace().color(color)).truncate()).on_hover_text(line);
+            }
+        });
+        let ok = self.connected();
+        ui.horizontal(|ui| {
+            let r = ui.add_enabled(ok, egui::TextEdit::singleline(&mut self.console_in).hint_text("G-code or $ command").desired_width(220.0));
+            let enter = r.lost_focus() && ui.input(|i| i.key_pressed(Key::Enter));
+            if (ui.add_enabled(ok, egui::Button::new("Send")).clicked() || enter) && !self.console_in.trim().is_empty() {
+                let l = std::mem::take(&mut self.console_in);
+                self.send(&l);
+                r.request_focus();
+            }
+        });
+        ui.add_enabled_ui(ok, |ui| {
+            ui.horizontal(|ui| {
+                for c in ["$I", "$$", "$G", "$X", "$H"] {
+                    if ui.small_button(c).clicked() {
+                        self.send(c);
+                    }
+                }
+                if ui.small_button("Clear").clicked() {
+                    self.log.clear();
+                }
+            });
+        });
+    }
+
+    fn palette(&mut self, ui: &mut egui::Ui) {
+        ui.horizontal(|ui| {
+            for c in PALETTE {
+                let (r, resp) = ui.allocate_exact_size(Vec2::new(22.0, 18.0), Sense::click());
+                ui.painter().rect_filled(r, 2.0, c32(c));
+                ui.painter().rect_stroke(r, 2.0, Stroke::new(1.0, Color32::GRAY), StrokeKind::Inside);
+                if resp.hovered() {
+                    ui.painter().rect_stroke(r, 2.0, Stroke::new(2.0, ui.visuals().strong_text_color()), StrokeKind::Outside);
+                }
+                if resp.on_hover_text("Assign selection to this colour/layer").clicked() {
+                    self.assign_color(c);
+                }
+            }
+            ui.separator();
+            if let Some(p) = self.cursor_world {
+                ui.monospace(format!("{:7.2}, {:7.2} mm", p.x, p.y));
+            }
+            ui.separator();
+            ui.label(format!("{} objects, {} selected", self.project.objects.len(), self.sel.len()));
+            if let Some(p) = self.project.linked_file.clone() {
+                ui.separator();
+                let name = p.file_name().map(|f| f.to_string_lossy().into_owned()).unwrap_or_default();
+                ui.label(format!("🔗 {name}")).on_hover_text(format!("{}\nReloads automatically when saved", p.display()));
+                if ui.small_button("Unlink").clicked() {
+                    self.unlink();
+                }
+            }
+            if let Some((m, err, t)) = &self.message
+                && t.elapsed().as_secs() < 8
+            {
+                ui.separator();
+                ui.label(RichText::new(m).color(if *err { Color32::RED } else { ui.visuals().text_color() }));
+            }
+        });
+    }
+
+    fn canvas(&mut self, ui: &mut egui::Ui) {
+        let rect = ui.available_rect_before_wrap();
+        let resp = ui.allocate_rect(rect, Sense::click_and_drag());
+        let painter = ui.painter_at(rect);
+        let ctx = ui.ctx().clone();
+        let (bw, bh) = (self.settings.bed_width, self.settings.bed_height);
+        if !self.fitted && rect.width() > 10.0 {
+            self.zoom = ((rect.width() - 40.0) / bw as f32).min((rect.height() - 40.0) / bh as f32).max(0.05);
+            self.origin = Pos2::new(rect.center().x - bw as f32 * self.zoom / 2.0, rect.center().y + bh as f32 * self.zoom / 2.0);
+            self.fitted = true;
+        }
+
+        // ---- input: zoom & pan
+        let hover = resp.hover_pos();
+        self.cursor_world = hover.map(|h| self.to_world(h));
+        if let Some(h) = hover {
+            let (scroll, zd) = ui.input(|i| (i.smooth_scroll_delta.y, i.zoom_delta()));
+            let factor = (scroll * 0.0025).exp() * zd;
+            if (factor - 1.0).abs() > 1e-4 {
+                let nz = (self.zoom * factor).clamp(0.05, 200.0);
+                let f = nz / self.zoom;
+                self.origin = h + (self.origin - h) * f;
+                self.zoom = nz;
+            }
+        }
+        if resp.dragged_by(egui::PointerButton::Middle) || resp.dragged_by(egui::PointerButton::Secondary) {
+            self.origin += resp.drag_delta();
+        }
+
+        // ---- input: primary tool
+        let press = ui.input(|i| i.pointer.press_origin());
+        let shift = ui.input(|i| i.modifiers.shift);
+        let snap = self.snap_grid(ui.input(|i| i.modifiers.alt));
+        if resp.drag_started_by(egui::PointerButton::Primary) {
+            self.drag_checkpointed = false;
+            let s = press.unwrap_or_default();
+            let w = self.to_world(s);
+            self.drag = match self.tool {
+                Tool::Rect | Tool::Ellipse => Drag::Create { start: w },
+                Tool::Select => {
+                    if let Some((corner, anchor)) = self.handle_at(s) {
+                        Drag::Scale { anchor, start_bb: self.sel_bbox(), corner, orig: self.sel_transforms() }
+                    } else if let Some(id) = self.hit(w) {
+                        if !self.sel.contains(&id) {
+                            if !shift {
+                                self.sel.clear();
+                            }
+                            self.sel.insert(id);
+                        }
+                        Drag::Move { start: w, start_bb: self.sel_bbox(), orig: self.sel_transforms() }
+                    } else {
+                        Drag::Rubber { start: s }
+                    }
+                }
+            };
+        }
+        let cur = resp.interact_pointer_pos().or(hover);
+        if resp.dragged_by(egui::PointerButton::Primary)
+            && let Some(c) = cur
+        {
+            let w = self.to_world(c);
+            match &self.drag {
+                Drag::Move { start, start_bb, orig } => {
+                    let mut d = (w.x - start.x, w.y - start.y);
+                    if let (Some(g), false) = (snap, start_bb.is_empty()) {
+                        d = crate::arrange::snap_move(start_bb.min, d, g);
+                    }
+                    let (dx, dy) = d;
+                    let t = Affine::translate(dx, dy);
+                    let orig = orig.clone();
+                    self.apply_orig(&orig, t);
+                }
+                Drag::Scale { anchor, start_bb, corner, orig } => {
+                    let w = snap.map_or(w, |g| crate::arrange::snap_point(w, g));
+                    let (ow, oh) = ((corner.x - anchor.x), (corner.y - anchor.y));
+                    let (mut sx, mut sy) = (
+                        if ow.abs() > 1e-9 { (w.x - anchor.x) / ow } else { 1.0 },
+                        if oh.abs() > 1e-9 { (w.y - anchor.y) / oh } else { 1.0 },
+                    );
+                    if self.lock_ratio != shift {
+                        let s = sx.abs().max(sy.abs());
+                        sx = s;
+                        sy = s;
+                    }
+                    let _ = start_bb;
+                    let (sx, sy) = (sx.max(0.001), sy.max(0.001));
+                    let t = Affine::scale_about(sx, sy, *anchor);
+                    let orig = orig.clone();
+                    self.apply_orig(&orig, t);
+                }
+                _ => {}
+            }
+        }
+        if resp.drag_stopped_by(egui::PointerButton::Primary) {
+            let end = cur.unwrap_or_default();
+            match std::mem::replace(&mut self.drag, Drag::None) {
+                Drag::Rubber { start } => {
+                    let r = Rect::from_two_pos(start, end);
+                    let wb = BBox::of_points(&[self.to_world(r.min), self.to_world(r.max)]);
+                    if !shift {
+                        self.sel.clear();
+                    }
+                    for o in &self.project.objects {
+                        if self.project.layer(o.layer).is_some_and(|l| l.visible) && wb.contains_box(&o.bbox()) {
+                            self.sel.insert(o.id);
+                        }
+                    }
+                }
+                Drag::Create { start } => {
+                    let e = self.to_world(end);
+                    self.create_shape(start, e, self.tool == Tool::Ellipse);
+                }
+                _ => {}
+            }
+        }
+        if resp.clicked_by(egui::PointerButton::Primary) && self.tool == Tool::Select
+            && let Some(c) = resp.interact_pointer_pos()
+        {
+            match self.hit(self.to_world(c)) {
+                Some(id) => {
+                    if shift {
+                        if !self.sel.remove(&id) {
+                            self.sel.insert(id);
+                        }
+                    } else {
+                        self.sel = [id].into_iter().collect();
+                    }
+                    if let Some(o) = self.project.objects.iter().find(|o| o.id == id) {
+                        self.cur_layer = Some(o.layer);
+                    }
+                }
+                None => {
+                    if !shift {
+                        self.sel.clear();
+                    }
+                }
+            }
+        }
+
+        // ---- drawing
+        self.prune_canvas_textures();
+        self.geom.refresh(&self.project, self.rev);
+        // World-space viewport (with a margin for stroke widths) so off-screen objects are skipped.
+        let view = {
+            let mut v = BBox::of_points(&[self.to_world(rect.min), self.to_world(rect.max)]);
+            let m = 8.0 / self.zoom as f64;
+            v.min = P::new(v.min.x - m, v.min.y - m);
+            v.max = P::new(v.max.x + m, v.max.y + m);
+            v
+        };
+        let dark = ui.visuals().dark_mode;
+        let accent = if dark { ICE } else { BLUE };
+        painter.rect_filled(rect, 0.0, if dark { MIDNIGHT } else { COOL });
+        let bed = Rect::from_two_pos(self.to_screen(P::new(0.0, 0.0)), self.to_screen(P::new(bw, bh)));
+        painter.rect_filled(bed, 0.0, if dark { SLATE } else { PAPER });
+        let minor = if dark { Color32::from_rgb(32, 46, 69) } else { Color32::from_rgb(225, 233, 242) };
+        let major = if dark { Color32::from_rgb(53, 71, 97) } else { Color32::from_rgb(194, 207, 222) };
+        let grid = if self.zoom * 10.0 >= 6.0 { 10.0 } else { 50.0 };
+        // Grid and rulers count from the machine origin corner (machine coordinates, mapped
+        // to bed space for drawing), so they read like the controller's X/Y.
+        let mo = self.settings.machine_origin;
+        let (flip_x, flip_y) = mo.flips();
+        let on_bed = |p: P| self.to_screen(self.settings.to_bed(p));
+        let mut g = 0.0;
+        while g <= bw + 1e-9 {
+            let c = if (g as i64) % 50 == 0 { major } else { minor };
+            painter.line_segment([on_bed(P::new(g, 0.0)), on_bed(P::new(g, bh))], Stroke::new(1.0, c));
+            g += grid;
+        }
+        let mut g = 0.0;
+        while g <= bh + 1e-9 {
+            let c = if (g as i64) % 50 == 0 { major } else { minor };
+            painter.line_segment([on_bed(P::new(0.0, g)), on_bed(P::new(bw, g))], Stroke::new(1.0, c));
+            g += grid;
+        }
+        let label_c = ui.visuals().weak_text_color();
+        // X ruler runs along the origin's bottom/top edge, Y ruler along its left/right edge
+        let (x_dy, x_align) = if flip_y { (-3.0, Align2::CENTER_BOTTOM) } else { (3.0, Align2::CENTER_TOP) };
+        let (y_dx, y_align) = if flip_x { (4.0, Align2::LEFT_CENTER) } else { (-4.0, Align2::RIGHT_CENTER) };
+        let mut g = 0.0;
+        while g <= bw + 1e-9 {
+            painter.text(on_bed(P::new(g, 0.0)) + Vec2::new(0.0, x_dy), x_align, format!("{g:.0}"), FontId::proportional(10.0), label_c);
+            g += 50.0;
+        }
+        let mut g = 50.0;
+        while g <= bh + 1e-9 {
+            painter.text(on_bed(P::new(0.0, g)) + Vec2::new(y_dx, 0.0), y_align, format!("{g:.0}"), FontId::proportional(10.0), label_c);
+            g += 50.0;
+        }
+        painter.rect_stroke(bed, 0.0, Stroke::new(1.0, major), StrokeKind::Middle);
+        // machine origin marker: (0, 0) with the X / Y axes pointing into the bed
+        {
+            let o = on_bed(P::new(0.0, 0.0));
+            let len = 26.0;
+            let (xd, yd) = (Vec2::new(if flip_x { -len } else { len }, 0.0), Vec2::new(0.0, if flip_y { len } else { -len }));
+            let (xc, yc) = (Color32::from_rgb(220, 50, 50), Color32::from_rgb(40, 160, 60));
+            painter.arrow(o, xd, Stroke::new(2.0, xc));
+            painter.arrow(o, yd, Stroke::new(2.0, yc));
+            painter.circle_filled(o, 3.5, if dark { Color32::WHITE } else { Color32::BLACK });
+            painter.text(o + xd * 1.0 + Vec2::new(if flip_x { -3.0 } else { 3.0 }, 0.0), if flip_x { Align2::RIGHT_CENTER } else { Align2::LEFT_CENTER }, "X", FontId::proportional(11.0), xc);
+            painter.text(o + yd * 1.0 + Vec2::new(0.0, if flip_y { 3.0 } else { -3.0 }), if flip_y { Align2::CENTER_TOP } else { Align2::CENTER_BOTTOM }, "Y", FontId::proportional(11.0), yc);
+        }
+
+        // objects
+        let sel_stroke = Stroke::new(3.5, accent.gamma_multiply(0.43));
+        let objects: Vec<(u64, u32, bool)> = self.project.objects.iter().map(|o| (o.id, o.layer, matches!(o.kind, ObjKind::Image(_)))).collect();
+        for (idx, (id, lid, is_img)) in objects.iter().enumerate() {
+            let Some(layer) = self.project.layer(*lid) else { continue };
+            if !layer.visible || !self.geom.object_bbox(idx).is_some_and(|bb| crate::viewcache::bbox_visible(&view, bb)) {
+                continue;
+            }
+            let color = c32(layer.color);
+            let fill_mode = layer.mode == LayerMode::Fill;
+            let selected = self.sel.contains(id);
+            if *is_img {
+                let o = &self.project.objects[idx];
+                let corners = o.image_corners().map(|c| self.to_screen(c));
+                let ObjKind::Image(img) = &o.kind else { continue };
+                let img = img.clone();
+                let tex = self.texture_for(&ctx, &img);
+                let mut mesh = egui::Mesh::with_texture(tex);
+                let uvs = [Pos2::new(0.0, 1.0), Pos2::new(1.0, 1.0), Pos2::new(1.0, 0.0), Pos2::new(0.0, 0.0)];
+                let tint = if self.show_preview { Color32::from_white_alpha(70) } else { Color32::WHITE };
+                for (p, uv) in corners.iter().zip(uvs) {
+                    mesh.vertices.push(egui::epaint::Vertex { pos: *p, uv, color: tint });
+                }
+                mesh.add_triangle(0, 1, 2);
+                mesh.add_triangle(0, 2, 3);
+                painter.add(Shape::mesh(mesh));
+                let mut outline = corners.to_vec();
+                outline.push(corners[0]);
+                if selected {
+                    painter.add(Shape::line(outline.clone(), sel_stroke));
+                }
+                painter.add(Shape::line(outline, Stroke::new(1.0, color)));
+            } else {
+                let o = &self.project.objects[idx];
+                let ObjKind::Vector(paths) = &o.kind else { continue };
+                // object space -> screen in one pass (no intermediate world-space copy)
+                let screen_pts = |p: &PathData| -> Vec<Pos2> { p.pts.iter().map(|q| self.to_screen(o.transform.apply(*q))).collect() };
+                if fill_mode && !self.show_preview {
+                    // light hatch hint for fill layers: translucent polygon outline thicker
+                    for p in paths {
+                        painter.add(Shape::line(screen_pts(p), Stroke::new(2.5, color.gamma_multiply(0.25))));
+                    }
+                }
+                for p in paths {
+                    let pts = screen_pts(p);
+                    if selected {
+                        painter.add(Shape::line(pts.clone(), sel_stroke));
+                    }
+                    painter.add(Shape::line(pts, Stroke::new(1.2, color)));
+                }
+            }
+        }
+
+        self.draw_array_ghost(&painter);
+
+        // preview overlay
+        if self.show_preview {
+            self.ensure_preview(&ctx, bed, painter.clip_rect().expand(1.0 / ctx.pixels_per_point()));
+            if let Some(p) = &self.preview {
+                if let Some(t) = &p.texture {
+                    let from_uv = egui::emath::RectTransform::from_to(preview_raster::FULL_UV, bed);
+                    painter.image(t.handle.id(), from_uv.transform_rect(t.key.raster.window.uv()), preview_raster::FULL_UV, Color32::WHITE);
+                }
+                let t_end = p.stats.seconds * self.preview_t as f64;
+                let prefix = &p.segs[..p.segs.partition_point(|s| s.t_end <= t_end + 1e-9)];
+                // Long travel moves only: per-row raster/fill hops would bury the burn preview.
+                let min_len = 4.0 / self.zoom as f64 + 3.0;
+                let rapid_stroke = Stroke::new(0.8, Color32::from_rgba_unmultiplied(230, 60, 60, 90));
+                for s in prefix.iter().filter(|s| s.s.is_none() && s.a.dist(s.b) > min_len).take(5000) {
+                    painter.line_segment([self.to_screen(s.a), self.to_screen(s.b)], rapid_stroke);
+                }
+                if let Some(head) = prefix.last() {
+                    painter.circle_stroke(self.to_screen(head.b), 5.0, Stroke::new(2.0, Color32::from_rgb(230, 60, 60)));
+                }
+            }
+        }
+
+        // selection box & handles
+        let sb = self.sel_bbox();
+        if !sb.is_empty() {
+            let r = Rect::from_two_pos(self.to_screen(sb.min), self.to_screen(sb.max)).expand(3.0);
+            let pts = [r.left_top(), r.right_top(), r.right_bottom(), r.left_bottom(), r.left_top()];
+            painter.extend(Shape::dashed_line(&pts, Stroke::new(1.0, accent), 5.0, 4.0));
+            if self.tool == Tool::Select {
+                for c in [sb.min, P::new(sb.max.x, sb.min.y), sb.max, P::new(sb.min.x, sb.max.y)] {
+                    let s = self.to_screen(c);
+                    let hr = Rect::from_center_size(s, Vec2::splat(8.0));
+                    painter.rect_filled(hr, 1.0, Color32::WHITE);
+                    painter.rect_stroke(hr, 1.0, Stroke::new(1.0, accent), StrokeKind::Middle);
+                }
+            }
+            painter.text(
+                r.center_top() - Vec2::new(0.0, 4.0),
+                Align2::CENTER_BOTTOM,
+                format!("{:.2} × {:.2} mm", sb.width(), sb.height()),
+                FontId::proportional(11.0),
+                accent,
+            );
+        }
+
+        // rubber band / create preview
+        if let (Some(c), true) = (cur, resp.dragged_by(egui::PointerButton::Primary)) {
+            match &self.drag {
+                Drag::Rubber { start } => {
+                    let r = Rect::from_two_pos(*start, c);
+                    painter.rect_filled(r, 0.0, accent.gamma_multiply(0.12));
+                    painter.rect_stroke(r, 0.0, Stroke::new(1.0, accent), StrokeKind::Middle);
+                }
+                Drag::Create { start } => {
+                    let r = Rect::from_two_pos(self.to_screen(*start), c);
+                    if self.tool == Tool::Ellipse {
+                        painter.add(egui::epaint::EllipseShape::stroke(r.center(), r.size() / 2.0, Stroke::new(1.0, accent)));
+                    } else {
+                        painter.rect_stroke(r, 0.0, Stroke::new(1.0, accent), StrokeKind::Middle);
+                    }
+                }
+                _ => {}
+            }
+        }
+
+        // where the job will land when starting from the current position
+        if self.settings.start_from == StartFrom::CurrentPosition
+            && let Some(st) = self.machine.status()
+            && let ob = self.geom.output_bbox(&self.project)
+            && !ob.is_empty()
+        {
+            // the offset lives in controller coordinates (see gcode::placement_offset)
+            let off = gcode::placement_offset(&ob, self.settings.start_anchor, st.wpos(), &self.settings);
+            // the hull is cached per project state; skip it while dragging to stay responsive
+            let shape = if matches!(self.drag, Drag::None) { self.settings.frame_shape } else { FrameShape::Box };
+            self.geom.ensure_outline(&self.project, shape);
+            let landing = self.settings.machine_origin.bbox_to_machine(&ob, self.settings.bed()).translated(off);
+            let inside = self.bed_bbox().contains_box(&landing);
+            let c = if inside { Color32::from_rgb(230, 140, 0) } else { Color32::from_rgb(220, 30, 30) };
+            let pts: Vec<Pos2> = self.geom.outline(shape).iter().map(|p| self.to_screen(self.job_point_on_bed(*p, off))).collect();
+            painter.extend(Shape::dashed_line(&pts, Stroke::new(1.5, c), 6.0, 4.0));
+        }
+
+        // laser head
+        if let Some(st) = self.machine.status() {
+            let s = self.to_screen(self.settings.to_bed(st.wpos()));
+            let c = Color32::from_rgb(230, 40, 40);
+            painter.circle_stroke(s, 7.0, Stroke::new(2.0, c));
+            painter.line_segment([s - Vec2::new(11.0, 0.0), s + Vec2::new(11.0, 0.0)], Stroke::new(1.0, c));
+            painter.line_segment([s - Vec2::new(0.0, 11.0), s + Vec2::new(0.0, 11.0)], Stroke::new(1.0, c));
+        }
+
+        if matches!(self.tool, Tool::Rect | Tool::Ellipse) && resp.hovered() {
+            ctx.set_cursor_icon(egui::CursorIcon::Crosshair);
+        }
+    }
+
+    fn sel_transforms(&self) -> Vec<(u64, Affine)> {
+        self.project.objects.iter().filter(|o| self.sel.contains(&o.id)).map(|o| (o.id, o.transform)).collect()
+    }
+
+    fn apply_orig(&mut self, orig: &[(u64, Affine)], t: Affine) {
+        let orig: HashMap<u64, &Affine> = orig.iter().map(|(id, tr)| (*id, tr)).collect();
+        let updated_transform = |o: &Object| {
+            orig.get(&o.id).map(|tr| t.then_after(tr)).filter(|next| *next != o.transform)
+        };
+        let first_edit = !self.drag_checkpointed;
+        if first_edit {
+            if !self.project.objects.iter().any(|o| updated_transform(o).is_some()) {
+                return;
+            }
+            self.checkpoint();
+            self.drag_checkpointed = true;
+        }
+        let mut changed = false;
+        for o in &mut self.project.objects {
+            if let Some(next) = updated_transform(o) {
+                o.transform = next;
+                changed = true;
+            }
+        }
+        if changed && !first_edit {
+            self.changed();
+        }
+    }
+
+    fn shortcuts(&mut self, ctx: &egui::Context) {
+        if self.pending_unsaved.is_some() || ctx.egui_wants_keyboard_input() {
+            return;
+        }
+        let cmd = Modifiers::COMMAND;
+        let shift_cmd = Modifiers::COMMAND | Modifiers::SHIFT;
+        if ctx.input_mut(|i| i.consume_key(shift_cmd, Key::Z)) || ctx.input_mut(|i| i.consume_key(cmd, Key::Y)) {
+            self.do_redo();
+        }
+        if ctx.input_mut(|i| i.consume_key(cmd, Key::Z)) {
+            self.do_undo();
+        }
+        if ctx.input_mut(|i| i.consume_key(cmd, Key::A)) {
+            self.sel = self.project.objects.iter().map(|o| o.id).collect();
+        }
+        if ctx.input_mut(|i| i.consume_key(cmd, Key::D)) {
+            self.duplicate_selection();
+        }
+        if ctx.input_mut(|i| i.consume_key(cmd, Key::I)) {
+            self.dialog_import();
+        }
+        if ctx.input_mut(|i| i.consume_key(cmd, Key::O)) {
+            self.dialog_open();
+        }
+        if ctx.input_mut(|i| i.consume_key(cmd, Key::E)) {
+            self.edit_in_inkscape();
+        }
+        if ctx.input_mut(|i| i.consume_key(cmd, Key::S)) {
+            self.save_project(false);
+        }
+        if ctx.input_mut(|i| i.consume_key(Modifiers::NONE, Key::Delete) || i.consume_key(Modifiers::NONE, Key::Backspace)) {
+            self.delete_selection();
+        }
+        if ctx.input_mut(|i| i.consume_key(Modifiers::NONE, Key::Escape)) {
+            self.sel.clear();
+            self.tool = Tool::Select;
+        }
+        let mut nudge = (0.0, 0.0);
+        ctx.input_mut(|i| {
+            let step = if i.modifiers.shift { 10.0 } else { 1.0 };
+            for (k, d) in [(Key::ArrowLeft, (-step, 0.0)), (Key::ArrowRight, (step, 0.0)), (Key::ArrowUp, (0.0, step)), (Key::ArrowDown, (0.0, -step))] {
+                if i.consume_key(Modifiers::NONE, k) || i.consume_key(Modifiers::SHIFT, k) {
+                    nudge = d;
+                }
+            }
+        });
+        if nudge != (0.0, 0.0) && !self.sel.is_empty() {
+            self.checkpoint();
+            self.transform_selection(Affine::translate(nudge.0, nudge.1));
+        }
+        // drag & drop files
+        let dropped: Vec<PathBuf> = ctx.input(|i| i.raw.dropped_files.iter().map(|f| f.path().to_path_buf()).filter(|p| !p.as_os_str().is_empty()).collect());
+        for p in dropped {
+            self.open_any(p);
+            if self.pending_unsaved.is_some() {
+                break;
+            }
+        }
+    }
+
+    fn bed(&self) -> (f64, f64) {
+        (self.settings.bed_width, self.settings.bed_height)
+    }
+
+    /// Build the test in a fresh project (for saving straight to a file).
+    fn test_project(&mut self) -> Option<Project> {
+        let mut p = Project::default();
+        match testgen::generate(&mut p, &self.test, self.bed(), self.settings.curve_tolerance) {
+            Ok(_) => Some(p),
+            Err(e) => {
+                self.error(format!("Material test: {e:#}"));
+                None
+            }
+        }
+    }
+
+    fn add_test_to_design(&mut self) {
+        let before = self.project.clone();
+        let bed = self.bed();
+        let mut replacement = self.test_clear.then(Project::default);
+        let target = replacement.as_mut().unwrap_or(&mut self.project);
+        match testgen::add_test(
+            target,
+            &self.test,
+            bed,
+            self.settings.curve_tolerance,
+            self.test_autoplace,
+        ) {
+            Ok(added) => {
+                if let Some(project) = replacement {
+                    self.project = project;
+                    self.project_path = None;
+                    self.link_seen = None;
+                }
+                self.record_edit(before);
+                self.sel = added.ids.into_iter().collect();
+                self.show_preview = true;
+                self.preview_t = 1.0;
+                let at = if added.moved { format!(" on a free spot at {:.0}, {:.0} mm", added.origin.x, added.origin.y) } else { String::new() };
+                self.info(format!("Material test {} added{at} – estimating time…", added.number));
+                self.spawn_job_gen(self.project.clone(), JobOptions::default(), JobPurpose::TestEstimate);
+            }
+            Err(e) => self.error(format!("Material test: {e:#}")),
+        }
+    }
+
+    fn save_test_file(&mut self, svg: bool) {
+        let Some(p) = self.test_project() else { return };
+        let kind = self.test.kind.slug();
+        let (ext, filter) = if svg { ("svg", "SVG") } else { ("gcode", "G-code") };
+        let Some(mut path) = self.save_file(|d| d.add_filter(filter, &[ext]).set_file_name(format!("material-test-{kind}.{ext}"))) else {
+            return;
+        };
+        if path.extension().is_none() {
+            path.set_extension(ext);
+        }
+        if !svg {
+            self.spawn_job_gen(p, JobOptions::default(), JobPurpose::ExportTest(path));
+            return;
+        }
+        match std::fs::write(&path, crate::svg_export::to_svg(&p, self.bed())) {
+            Ok(()) => self.info(format!("Wrote {}", path.display())),
+            Err(e) => self.error(format!("Write failed: {e}")),
+        }
+    }
+
+    fn open_history(&mut self) {
+        self.reload_history();
+        self.history.open = true;
+    }
+
+    fn reload_history(&mut self) {
+        let h = &mut self.history;
+        h.index_key = None;
+        h.filtered_idx.clear();
+        match self.job_log_path.as_deref().map(joblog::read_all).transpose() {
+            Ok(rows) => {
+                h.rows = rows.unwrap_or_default();
+                h.load_error = None;
+            }
+            Err(e) => {
+                h.rows.clear();
+                h.load_error = Some(format!("Could not read job history: {e}"));
+            }
+        }
+    }
+
+    fn poll_history_file(&mut self) {
+        while let Ok(err) = self.history.open_error_rx.try_recv() {
+            self.error(format!("Could not open job history: {err}"));
+        }
+    }
+
+    fn history_window(&mut self, ctx: &egui::Context) {
+        let mut open = true;
+        let mut copy: Option<String> = None;
+        let mut reload = false;
+        let mut clear = false;
+        let mut open_file = false;
+        let path = self.job_log_path.clone();
+        let blocked = history_file::available_path(path.as_deref()).err();
+        let h = &mut self.history;
+        egui::Window::new("Job history").open(&mut open).default_width(760.0).show(ctx, |ui| {
+            ui.horizontal(|ui| {
+                ui.label("Filter");
+                ui.text_edit_singleline(&mut h.filter);
+                if ui.button("Reload").clicked() {
+                    reload = true;
+                }
+                let button = ui.add_enabled(blocked.is_none(), egui::Button::new("Open file"));
+                open_file = match blocked {
+                    Some(reason) => button.on_disabled_hover_text(reason).clicked(),
+                    None => button.clicked(),
+                };
+                if ui.add_enabled(!h.rows.is_empty(), egui::Button::new("Clear history…")).clicked() {
+                    h.confirm_clear = true;
+                }
+            });
+            if h.confirm_clear {
+                ui.horizontal(|ui| {
+                    ui.colored_label(Color32::LIGHT_RED, "Delete all job history? This cannot be undone.");
+                    if ui.button("Delete").clicked() {
+                        clear = true;
+                        h.confirm_clear = false;
+                    }
+                    if ui.button("Cancel").clicked() {
+                        h.confirm_clear = false;
+                    }
+                });
+            }
+            if let Some(error) = &h.load_error {
+                ui.colored_label(ui.visuals().error_fg_color, error);
+                return;
+            }
+            h.refresh_index();
+            ui.label(format!("{} of {} jobs (times are UTC)", h.filtered_idx.len(), h.rows.len()));
+            ui.separator();
+            let widths = [130.0, 128.0, 95.0, 75.0, 59.0, 108.0, 97.0];
+            let gap = ui.spacing().item_spacing.x;
+            let width = widths.iter().sum::<f32>() + gap * (widths.len() - 1) as f32;
+            let row_height = ui.spacing().interact_size.y.max(
+                ui.text_style_height(&egui::TextStyle::Body) + 2.0 * ui.spacing().button_padding.y,
+            );
+            egui::ScrollArea::both().max_height(380.0)
+                .show_rows(ui, row_height, h.filtered_idx.len() + 1, |ui, visible| {
+                    for row in visible {
+                        let (rect, _) = ui.allocate_exact_size(Vec2::new(width, row_height), Sense::hover());
+                        if row % 2 == 1 {
+                            ui.painter().rect_filled(rect, 0.0, ui.visuals().grid_stripe_fill());
+                        }
+                        let mut x = rect.left();
+                        let cells = widths.map(|w| {
+                            let cell = Rect::from_min_size(Pos2::new(x, rect.top()), Vec2::new(w, row_height));
+                            x += w + gap;
+                            cell
+                        });
+                        let record_idx = row.checked_sub(1).map(|i| h.filtered_idx[i]);
+                        let id = ui.make_persistent_id(record_idx);
+                        let mut ui = ui.new_child(egui::UiBuilder::new().scope_id(id).max_rect(rect));
+                        let Some(record_idx) = record_idx else {
+                            for (i, name) in ["Start", "File", "Connection", "Estimated", "Actual", "Result"].iter().enumerate() {
+                                let arrow = if h.sort_col == i { if h.sort_desc { " ▼" } else { " ▲" } } else { "" };
+                                let button = egui::Button::new(RichText::new(format!("{name}{arrow}")).strong());
+                                if ui.place(cells[i], button).clicked() {
+                                    if h.sort_col == i {
+                                        h.sort_desc = !h.sort_desc;
+                                    } else {
+                                        h.sort_col = i;
+                                        h.sort_desc = i == 0;
+                                    }
+                                    ctx.request_repaint();
+                                }
+                            }
+                            ui.place(cells[6], egui::Label::new(RichText::new("Layers").strong()));
+                            continue;
+                        };
+                        let r = &h.rows[record_idx];
+                        let start = r.start.replace('T', " ");
+                        let estimate = joblog::fmt_duration(r.estimate_s);
+                        let actual = joblog::fmt_duration(r.duration_s);
+                        let texts = [start.trim_end_matches('Z'), &r.file, &r.connection, &estimate, &actual, &r.result];
+                        for (cell, text) in cells.into_iter().zip(texts) {
+                            ui.place(cell, egui::Label::new(text).truncate());
+                        }
+                        if ui.place(cells[6], egui::Button::new("Copy settings").small())
+                            .on_hover_text(joblog::layers_text(r)).clicked()
+                        {
+                            copy = Some(joblog::settings_text(r));
+                        }
+                    }
+                });
+        });
+        if open_file
+            && let Err(err) = history_file::open_in_background(path.as_deref(), ctx.clone(), self.history.open_error_tx.clone())
+        {
+            self.error(format!("Could not open job history: {err}"));
+            ctx.request_repaint();
+        }
+        if let Some(t) = copy {
+            ctx.copy_text(t);
+            self.info("Job settings copied to clipboard");
+        }
+        if clear {
+            if let Some(Err(e)) = path.as_deref().map(joblog::clear) {
+                self.error(format!("Could not clear history: {e}"));
+            }
+            reload = true;
+        }
+        if reload {
+            self.reload_history();
+            ctx.request_repaint();
+        }
+        self.history.open = open;
+    }
+
+    fn test_window(&mut self, ctx: &egui::Context, below_menu: Rect) {
+        let mut open = self.show_test;
+        let mut action = 0;
+        material_test_window(below_menu).open(&mut open).show(ctx, |ui| {
+            let t = &mut self.test;
+            ui.horizontal_wrapped(|ui| {
+                ui.label("Test");
+                for k in TestKind::ALL {
+                    if ui.selectable_label(t.kind == k, k.label()).clicked() && t.kind != k {
+                        let keep = (t.origin, t.labels, t.border, t.air_assist, t.cell_shape);
+                        *t = TestParams::defaults(k);
+                        (t.origin, t.labels, t.border, t.air_assist, t.cell_shape) = keep;
+                    }
+                }
+            });
+            ui.weak(match t.kind {
+                TestKind::Engrave => "Filled squares: find the speed/power for the darkness you want.",
+                TestKind::Score => "Outlines at low power: find settings that mark without cutting.",
+                TestKind::Cut => "Outlines at high power: find the fastest setting that cuts through.",
+                TestKind::Image => "A grayscale tower per cell: find image settings that keep the tones and detail.",
+                TestKind::FillText => "Letters at three sizes and the RigelCut logo per cell: find fill settings for crisp small detail.",
+            });
+            ui.separator();
+            egui::Grid::new("testgrid").num_columns(2).spacing([12.0, 6.0]).show(ui, |ui| {
+                ui.label("Columns: power");
+                ui.horizontal(|ui| {
+                    ui.add(egui::DragValue::new(&mut t.cols).range(1..=10));
+                    ui.label("from");
+                    ui.add(egui::DragValue::new(&mut t.power_min).range(0.0..=100.0).speed(0.5).suffix(" %"));
+                    ui.label("to");
+                    ui.add(egui::DragValue::new(&mut t.power_max).range(0.0..=100.0).speed(0.5).suffix(" %"));
+                });
+                ui.end_row();
+                ui.label("Rows vary");
+                egui::ComboBox::from_id_salt("rowvar").selected_text(t.row_var.label()).show_ui(ui, |ui| {
+                    let before = t.row_var;
+                    ui.selectable_value(&mut t.row_var, RowVar::Speed, RowVar::Speed.label());
+                    ui.selectable_value(&mut t.row_var, RowVar::Passes, RowVar::Passes.label());
+                    if t.kind.uses_interval() {
+                        ui.selectable_value(&mut t.row_var, RowVar::Interval, RowVar::Interval.label());
+                    }
+                    if t.row_var != before {
+                        (t.row_min, t.row_max) = match t.row_var {
+                            RowVar::Speed => {
+                                let d = TestParams::defaults(t.kind);
+                                (d.row_min, d.row_max)
+                            }
+                            RowVar::Passes => (1.0, 4.0),
+                            RowVar::Interval => (0.05, 0.2),
+                        };
+                    }
+                });
+                ui.end_row();
+                ui.label("Rows");
+                ui.horizontal(|ui| {
+                    ui.add(egui::DragValue::new(&mut t.rows).range(1..=10));
+                    ui.label("from");
+                    let (sp, dec) = match t.row_var {
+                        RowVar::Speed => (10.0, 0),
+                        RowVar::Passes => (0.1, 0),
+                        RowVar::Interval => (0.005, 3),
+                    };
+                    ui.add(egui::DragValue::new(&mut t.row_min).speed(sp).max_decimals(dec).range(0.0..=MAX_RATE));
+                    ui.label("to");
+                    ui.add(egui::DragValue::new(&mut t.row_max).speed(sp).max_decimals(dec).range(0.0..=MAX_RATE));
+                });
+                ui.end_row();
+                if t.row_var != RowVar::Speed {
+                    ui.label("Speed");
+                    ui.add(egui::DragValue::new(&mut t.speed).range(1.0..=MAX_RATE).speed(10.0).suffix(" mm/min"));
+                    ui.end_row();
+                }
+                if t.row_var != RowVar::Passes {
+                    ui.label("Passes");
+                    ui.add(egui::DragValue::new(&mut t.passes).range(1..=20));
+                    ui.end_row();
+                }
+                if t.kind.uses_interval() && t.row_var != RowVar::Interval {
+                    ui.label("Line interval");
+                    ui.add(egui::DragValue::new(&mut t.interval).range(0.02..=1.0).speed(0.005).max_decimals(3).suffix(" mm"));
+                    ui.end_row();
+                }
+                if t.kind == TestKind::Image {
+                    ui.label("Dither");
+                    egui::ComboBox::from_id_salt("testdither").selected_text(t.dither.label()).show_ui(ui, |ui| {
+                        for d in Dither::ALL {
+                            ui.selectable_value(&mut t.dither, d, d.label());
+                        }
+                    });
+                    ui.end_row();
+                }
+                if t.kind == TestKind::Score {
+                    ui.label("Cell shape");
+                    ui.horizontal(|ui| {
+                        for shape in [CellShape::Square, CellShape::Spiral] {
+                            let help = match shape {
+                                CellShape::Square => "Square outlines, one per cell (the default).",
+                                CellShape::Spiral => {
+                                    "A little spiral in the middle of each cell instead of a square outline.\n\
+                                     Spirals pack more marked length into the cell and show how the mark looks on curves,\n\
+                                     without the corners of a square."
+                                }
+                            };
+                            ui.selectable_value(&mut t.cell_shape, shape, shape.label()).on_hover_text(help);
+                        }
+                    })
+                    .response
+                    .on_hover_text("Shape drawn in each cell of the Score test.");
+                    ui.end_row();
+                }
+                ui.label(match t.kind {
+                    TestKind::Image => "Tower height / gap",
+                    TestKind::FillText => "Block width / gap",
+                    _ => "Cell size / gap",
+                });
+                ui.horizontal(|ui| {
+                    ui.add(egui::DragValue::new(&mut t.cell).range(2.0..=50.0).speed(0.2).suffix(" mm"));
+                    ui.add(egui::DragValue::new(&mut t.gap).range(0.5..=20.0).speed(0.2).suffix(" mm"));
+                });
+                ui.end_row();
+                ui.label("Position (bottom-left)");
+                ui.horizontal(|ui| {
+                    ui.add(egui::DragValue::new(&mut t.origin.x).range(0.0..=3000.0).suffix(" mm"));
+                    ui.add(egui::DragValue::new(&mut t.origin.y).range(0.0..=3000.0).suffix(" mm"));
+                });
+                ui.end_row();
+                ui.label("Air assist");
+                ui.checkbox(&mut t.air_assist, "");
+                ui.end_row();
+                ui.label("Labels");
+                ui.horizontal(|ui| {
+                    ui.checkbox(&mut t.labels, "");
+                    ui.add_enabled_ui(t.labels, |ui| {
+                        ui.add(egui::DragValue::new(&mut t.label_speed).range(1.0..=MAX_RATE).speed(10.0).suffix(" mm/min"));
+                        ui.add(egui::DragValue::new(&mut t.label_power).range(0.0..=100.0).speed(0.5).suffix(" %"));
+                    });
+                });
+                ui.end_row();
+                ui.label("Cut out border");
+                ui.horizontal(|ui| {
+                    ui.checkbox(&mut t.border, "");
+                    ui.add_enabled_ui(t.border, |ui| {
+                        ui.add(egui::DragValue::new(&mut t.border_speed).range(1.0..=MAX_RATE).speed(10.0).suffix(" mm/min"));
+                        ui.add(egui::DragValue::new(&mut t.border_power).range(0.0..=100.0).speed(0.5).suffix(" %"));
+                        ui.add(egui::DragValue::new(&mut t.border_passes).range(1..=20).prefix("x"));
+                    });
+                });
+                ui.end_row();
+            });
+            let (w, h) = t.size();
+            ui.label(format!("Piece ≈ {w:.0} × {h:.0} mm, {} cells", t.rows * t.cols));
+            ui.horizontal(|ui| {
+                let cell = &mut self.presets.test_cell;
+                ui.label("Best cell: row");
+                ui.add(egui::DragValue::new(&mut cell.0).range(1..=t.rows.max(1)));
+                ui.label("col");
+                ui.add(egui::DragValue::new(&mut cell.1).range(1..=t.cols.max(1)));
+                let (r, c) = ((cell.0.clamp(1, t.rows.max(1))) - 1, (cell.1.clamp(1, t.cols.max(1))) - 1);
+                let l = t.cell_layer(r, c);
+                let hint = format!("Row 1 = top, col 1 = left (lowest power).\n{:.0} mm/min · {}% · x{}", l.speed, l.power, l.passes);
+                if ui.button("Save cell as preset…").on_hover_text(hint).clicked() {
+                    action = 4;
+                }
+            });
+            ui.separator();
+            let n = testgen::test_count(&self.project);
+            ui.checkbox(&mut self.test_autoplace, "Put it on a free spot if that position is taken")
+                .on_hover_text("Lets you add several tests to one job: each new test goes beside what is already on the bed.");
+            ui.checkbox(&mut self.test_clear, "Replace the whole design (clears the canvas, undo-able)")
+                .on_hover_text("Leave this off to add another test to the design. Every test keeps its own layers (T1, T2, ...), so they can be moved, edited and deleted separately.");
+            if n > 0 && !self.test_clear {
+                ui.weak(format!("{n} material test{} in the design – this one will be added as test {}.", if n == 1 { "" } else { "s" }, testgen::next_group(&self.project)));
+            }
+            ui.horizontal(|ui| {
+                if ui.button(RichText::new("Add to design").strong()).clicked() {
+                    action = 1;
+                }
+                if ui.add_enabled(self.job_gen.is_none(), egui::Button::new("Save G-code…")).clicked() {
+                    action = 2;
+                }
+                if ui.button("Save SVG…").on_hover_text("Open in Inkscape or keep for later").clicked() {
+                    action = 3;
+                }
+            });
+        });
+        self.show_test = open;
+        match action {
+            1 => self.add_test_to_design(),
+            2 => self.save_test_file(false),
+            3 => self.save_test_file(true),
+            4 => {
+                let (r, c) = self.presets.test_cell;
+                let (r, c) = (r.clamp(1, self.test.rows.max(1)) - 1, c.clamp(1, self.test.cols.max(1)) - 1);
+                let l = self.test.cell_layer(r, c);
+                let mut name = format!("{} {:.0}mm/min {}%", if l.mode == LayerMode::Fill { "Engrave" } else { "Line" }, l.speed, l.power);
+                if l.passes > 1 {
+                    name += &format!(" x{}", l.passes);
+                }
+                if l.mode == LayerMode::Fill {
+                    name += &format!(" {:.2}mm", l.interval);
+                }
+                self.presets.begin_save(Preset::from_layer(name, &l));
+            }
+            _ => {}
+        }
+    }
+
+    fn windows(&mut self, ctx: &egui::Context, below_menu: Rect) {
+        if self.setup.is_some() {
+            self.setup_window(ctx);
+        }
+        if self.show_test {
+            self.test_window(ctx, below_menu);
+        }
+        self.array_window(ctx);
+        self.fill_window(ctx);
+        if self.history.open {
+            self.history_window(ctx);
+        }
+        match self.presets.windows(ctx) {
+            Some(Notice::Info(m)) => self.info(m),
+            Some(Notice::Error(m)) => self.error(m),
+            None => {}
+        }
+        self.resume_window(ctx);
+        if self.show_settings {
+            let mut open = true;
+            let mut origin_changed = false;
+            let mut probe = false;
+            let mut save_clicked = false;
+            let load_failed = self.settings_load_failed;
+            let can_probe = self.connected() && self.setup.is_none();
+            machine_settings_window(below_menu).open(&mut open).show(ctx, |ui| {
+                if load_failed {
+                    ui.colored_label(
+                        Color32::from_rgb(220, 120, 0),
+                        "Existing settings file could not be loaded; auto-save is paused. Click Save to overwrite it.",
+                    );
+                    ui.separator();
+                }
+                let s = &mut self.settings;
+                egui::Grid::new("settings").num_columns(2).show(ui, |ui| {
+                    ui.label("Bed width");
+                    ui.add(egui::DragValue::new(&mut s.bed_width).range(10.0..=3000.0).suffix(" mm"));
+                    ui.end_row();
+                    ui.label("Bed height");
+                    ui.add(egui::DragValue::new(&mut s.bed_height).range(10.0..=3000.0).suffix(" mm"));
+                    ui.end_row();
+                    ui.label("Machine origin");
+                    origin_changed = origin_picker(ui, &mut s.machine_origin);
+                    ui.end_row();
+                    ui.label("Max S value ($30)");
+                    ui.add(egui::DragValue::new(&mut s.s_max).range(1..=100000));
+                    ui.end_row();
+                    ui.label("Baud rate");
+                    baud_combo(ui, "settings_baud", &mut s.baud, None);
+                    ui.end_row();
+                    ui.label("Frame speed");
+                    ui.add(egui::DragValue::new(&mut s.frame_speed).range(10.0..=MAX_RATE).suffix(" mm/min"));
+                    ui.end_row();
+                    ui.label("Frame laser power");
+                    ui.add(egui::Slider::new(&mut s.frame_power, 0.0..=10.0).suffix(" %")).on_hover_text("0 = laser off while framing");
+                    ui.end_row();
+                    ui.label("Return to origin after job");
+                    ui.checkbox(&mut s.return_to_origin, "");
+                    ui.end_row();
+                    ui.label("Inkscape command");
+                    ui.text_edit_singleline(&mut s.inkscape_cmd);
+                    ui.end_row();
+                    ui.label("Curve tolerance");
+                    ui.add(egui::DragValue::new(&mut s.curve_tolerance).speed(0.001).range(0.001..=1.0).suffix(" mm"));
+                    ui.end_row();
+                    ui.label("Arcs (G2/G3)");
+                    ui.checkbox(&mut s.emit_arcs, "").on_hover_text(
+                        "Line layers: send curves as G2/G3 arcs (within the curve tolerance) instead of many short G1 moves. Smaller G-code, smoother motion.",
+                    );
+                    ui.end_row();
+                    ui.label("Min. gap for rapid jump");
+                    ui.add(egui::DragValue::new(&mut s.rapid_gap_min).speed(0.1).range(0.0..=10000.0).suffix(" mm")).on_hover_text(
+                        "Fill/Image rows: blank gaps are crossed with a fast G0 move (overscan out and back in) \
+                         instead of at engrave speed when that is estimated to be faster. \
+                         0 = automatic; a value here also requires the gap to be at least this wide. \
+                         Set very large to disable.",
+                    );
+                    ui.end_row();
+                    ui.label("Snap to grid");
+                    ui.checkbox(&mut s.snap_grid, "").on_hover_text("Move / scale drags snap to the grid; hold Alt to disable");
+                    ui.end_row();
+                    ui.label("Snap grid size");
+                    ui.add(egui::DragValue::new(&mut s.snap_size).speed(0.1).range(0.01..=100.0).max_decimals(2).suffix(" mm"));
+                    ui.end_row();
+                });
+                ui.separator();
+                let c = &mut s.checklist;
+                ui.collapsing("Pre-start checklist", |ui| {
+                    ui.checkbox(&mut c.enabled, "Require checklist before starting a job");
+                    ui.add_enabled_ui(c.enabled, |ui| {
+                        ui.checkbox(&mut c.air_assist, "Air assist on");
+                        ui.checkbox(&mut c.extraction, "Extraction running");
+                        ui.checkbox(&mut c.focus, "Focus set");
+                        ui.checkbox(&mut c.lid, "Lid closed");
+                        ui.label("Custom items:");
+                        let n = c.custom.len();
+                        let (mut del, mut swap) = (None, None);
+                        for (i, t) in c.custom.iter_mut().enumerate() {
+                            ui.horizontal(|ui| {
+                                ui.add(egui::TextEdit::singleline(t).desired_width(200.0));
+                                if ui.add_enabled(i > 0, egui::Button::new("⬆")).clicked() {
+                                    swap = Some((i - 1, i));
+                                }
+                                if ui.add_enabled(i + 1 < n, egui::Button::new("⬇")).clicked() {
+                                    swap = Some((i, i + 1));
+                                }
+                                if ui.button("🗑").clicked() {
+                                    del = Some(i);
+                                }
+                            });
+                        }
+                        if let Some((a, b)) = swap {
+                            c.custom.swap(a, b);
+                        }
+                        if let Some(i) = del {
+                            c.custom.remove(i);
+                        }
+                        if ui.button("+ Add item").clicked() {
+                            c.custom.push(String::new());
+                        }
+                    });
+                });
+                ui.horizontal(|ui| {
+                    if ui.button("Save").clicked() {
+                        save_clicked = true;
+                        self.fitted = false;
+                        self.invalidate_preview();
+                    }
+                    if ui
+                        .add_enabled(can_probe, egui::Button::new("Probe machine…"))
+                        .on_hover_text("Read the bed size, max S and max rate from the connected controller and offer to apply them")
+                        .on_disabled_hover_text("Connect to the controller first")
+                        .clicked()
+                    {
+                        probe = true;
+                    }
+                });
+            });
+            if origin_changed {
+                // the G-code preview is in controller coordinates mapped to the bed: redo it
+                self.invalidate_preview();
+            }
+            if save_clicked {
+                self.save_settings_explicit();
+            }
+            if probe {
+                self.open_setup(true);
+            }
+            if !open {
+                self.save_settings();
+                self.fitted = false;
+                self.invalidate_preview();
+                self.show_settings = false;
+            }
+        }
+
+        if self.pending_start.is_some() {
+            let mut action: Option<bool> = None;
+            egui::Modal::new(egui::Id::unique("confirm_start")).show(ctx, |ui| {
+                let p = self.pending_start.as_mut().unwrap();
+                ui.heading("Start job?");
+                ui.label(format!("Estimated time: {}", gcode::fmt_duration(p.stats.seconds)));
+                if let Some(bbox) = p.stats.motion_bbox {
+                    ui.label(format!(
+                        "Area: X {:.1}–{:.1}, Y {:.1}–{:.1} mm ({:.1} × {:.1})",
+                        bbox.min.x, bbox.max.x, bbox.min.y, bbox.max.y, bbox.width(), bbox.height()
+                    ));
+                }
+                ui.label(format!("{} G-code lines", p.stats.lines));
+                for w in &p.warnings {
+                    ui.label(RichText::new(format!("⚠ {w}")).color(Color32::from_rgb(220, 120, 0)));
+                }
+                if !p.checklist.is_empty() {
+                    ui.separator();
+                    ui.label(RichText::new("Before you start:").strong());
+                    for (e, t) in p.checklist.iter().zip(p.ticks.iter_mut()) {
+                        ui.horizontal(|ui| {
+                            ui.checkbox(t, &e.label);
+                            if let Some(h) = &e.hint {
+                                ui.label(RichText::new(format!("({h})")).weak());
+                            }
+                        });
+                    }
+                    ui.separator();
+                }
+                let ready = Checklist::can_start(&p.checklist, &p.ticks);
+                ui.horizontal(|ui| {
+                    if ui.add_enabled(ready, egui::Button::new(RichText::new("▶ Start").strong())).clicked() {
+                        action = Some(true);
+                    }
+                    if ui.button("Cancel").clicked() {
+                        action = Some(false);
+                    }
+                });
+            });
+            match action {
+                Some(true) => {
+                    let p = self.pending_start.take().unwrap();
+                    self.start_job(p);
+                }
+                Some(false) => self.pending_start = None,
+                None => {}
+            }
+        }
+
+        if self.pending_unsaved.is_some() {
+            self.unsaved_window(ctx, below_menu);
+        }
+    }
+
+    fn unsaved_window(&mut self, ctx: &egui::Context, below_menu: Rect) {
+        let id = egui::Id::unique("unsaved_changes");
+        if ctx.input_mut(|i| i.consume_key(Modifiers::NONE, Key::Escape)) {
+            self.resolve_unsaved_cancel();
+            return;
+        }
+        let offset = below_menu.center() - ctx.content_rect().center();
+        let area = egui::Modal::default_area(id).anchor(Align2::CENTER_CENTER, offset);
+        let mut save = false;
+        let mut discard = false;
+        let mut cancel = false;
+        egui::Modal::new(id).area(area).show(ctx, |ui| {
+            let margin = 2.0 * ui.spacing().window_margin.sum().y;
+            egui::ScrollArea::vertical()
+                .max_height((below_menu.height() - margin).max(0.0))
+                .show(ui, |ui| {
+                    ui.heading("Unsaved changes");
+                    ui.label("Save changes to the current project?");
+                    ui.horizontal(|ui| {
+                        save = ui.button("Save").clicked();
+                        discard = ui.button("Discard").clicked();
+                        cancel = ui.button("Cancel").clicked();
+                    });
+                });
+        });
+        if save {
+            let saved = self.save_project(false);
+            self.resolve_unsaved_save_with(ctx, saved);
+        } else if discard {
+            self.resolve_unsaved_discard(ctx);
+        } else if cancel {
+            self.resolve_unsaved_cancel();
+        }
+    }
+}
+
+/// Baud-rate picker: Auto plus the common rates (and a custom saved value, if any).
+/// Pick which bed corner the controller's (0, 0) is at: four buttons laid out like the bed
+/// seen from above (back row on top). True when the choice changed.
+fn origin_picker(ui: &mut egui::Ui, origin: &mut MachineOrigin) -> bool {
+    let before = *origin;
+    ui.vertical(|ui| {
+        let (w, h) = (96.0, 22.0);
+        let mut cell = |ui: &mut egui::Ui, o: MachineOrigin| {
+            let text = format!("{} {}", if *origin == o { "◉" } else { "○" }, o.label());
+            if ui.add_sized([w, h], egui::Button::new(text).selected(*origin == o)).on_hover_text("(0, 0) is at this corner of the bed").clicked() {
+                *origin = o;
+            }
+        };
+        ui.weak("back of the machine");
+        egui::Grid::new("origin_picker").spacing(Vec2::splat(3.0)).show(ui, |ui| {
+            cell(ui, MachineOrigin::TopLeft);
+            cell(ui, MachineOrigin::TopRight);
+            ui.end_row();
+            cell(ui, MachineOrigin::BottomLeft);
+            cell(ui, MachineOrigin::BottomRight);
+            ui.end_row();
+        });
+        ui.weak("front of the machine");
+        ui.weak("(0, 0) is at this corner;");
+        ui.weak("X / Y grow into the bed.");
+    });
+    *origin != before
+}
+
+fn baud_combo(ui: &mut egui::Ui, id: &str, baud: &mut u32, detected: Option<u32>) -> egui::Response {
+    let label = |b: u32| if b == device::BAUD_AUTO { "Auto".to_string() } else { b.to_string() };
+    let shown = match (*baud, detected) {
+        (device::BAUD_AUTO, Some(d)) => format!("Auto ({d})"),
+        (b, _) => label(b),
+    };
+    egui::ComboBox::from_id_salt(id)
+        .width(90.0)
+        .selected_text(shown)
+        .show_ui(ui, |ui| {
+            ui.selectable_value(baud, device::BAUD_AUTO, "Auto");
+            let custom = (*baud != device::BAUD_AUTO && !device::BAUD_RATES.contains(baud)).then_some(*baud);
+            for b in device::BAUD_RATES.iter().copied().chain(custom) {
+                ui.selectable_value(baud, b, label(b));
+            }
+        })
+        .response
+}
+
+fn short_port(p: &str) -> String {
+    p.rsplit('/').next().unwrap_or(p).to_string()
+}
+
+fn layer_selection_controls(ui: &mut egui::Ui, has_selection: bool) -> bool {
+    ui.horizontal(|ui| {
+        let clicked = ui.button("Select layer objects").clicked();
+        if !has_selection {
+            let hint = RichText::new("(select objects, then click a palette colour to move them)").weak();
+            ui.add(egui::Label::new(hint).truncate());
+        }
+        clicked
+    })
+    .inner
+}
+
+fn machine_settings_window(below_menu: Rect) -> egui::Window<'static> {
+    egui::Window::new("Machine settings").resizable(false).constrain_to(below_menu).vscroll(true)
+}
+
+fn material_test_window(below_menu: Rect) -> egui::Window<'static> {
+    egui::Window::new("🧪 Material test generator")
+        .resizable(false)
+        .default_width(380.0)
+        .constrain_to(below_menu)
+        .vscroll(true)
+}
+
+fn finish_job_on_exit(job: Option<JobRun>, events: &Receiver<DevEvent>, job_log_path: Option<&Path>, dev: &Sender<DevCmd>) {
+    let mut result = "disconnected".to_string();
+    while let Ok(ev) = events.try_recv() {
+        if let DevEvent::JobFinished { ok, msg } = ev {
+            result = joblog::map_result(ok, &msg);
+        }
+    }
+    if let (Some(JobRun { log: Some(l), .. }), Some(path)) = (job, job_log_path) {
+        let _ = joblog::append(path, &l.finish(std::time::SystemTime::now(), result));
+    }
+    let _ = dev.send(DevCmd::Disconnect);
+}
+
+impl eframe::App for App {
+    fn logic(&mut self, ctx: &egui::Context, _frame: &mut eframe::Frame) {
+        self.handle_close_request(ctx, ctx.input(|i| i.viewport().close_requested()));
+    }
+
+    fn ui(&mut self, ui: &mut egui::Ui, _frame: &mut eframe::Frame) {
+        let ctx = ui.ctx().clone();
+        self.poll_device();
+        self.poll_ports();
+        self.poll_gen(&ctx);
+        self.poll_history_file();
+        let msgs: Vec<ipc::Msg> = self.ipc.as_ref().map(|rx| rx.try_iter().collect()).unwrap_or_default();
+        #[cfg(target_os = "macos")]
+        let msgs = {
+            let mut msgs = msgs;
+            msgs.extend(crate::macos_urls::take_requests(&ctx));
+            msgs
+        };
+        if !msgs.is_empty() {
+            for m in msgs {
+                self.handle_msg(m);
+            }
+            ctx.send_viewport_cmd(egui::ViewportCommand::Focus);
+        }
+        self.watch_link(&ctx);
+        self.shortcuts(&ctx);
+
+        egui::Panel::top("menu").show(ui, |ui| {
+            self.menu_bar(ui);
+            self.toolbar(ui);
+        });
+        let below_menu = ui.available_rect_before_wrap();
+        egui::Panel::bottom("palette").show(ui, |ui| {
+            self.palette(ui);
+        });
+        egui::Panel::right("side").default_size(400.0).min_size(320.0).show(ui, |ui| {
+            let panel_h = ui.available_height();
+            // One scroll area for the whole panel: the layer list scrolls on its own inside it, and
+            // when the window is short (or the layer settings are tall) the rest stays reachable.
+            egui::ScrollArea::vertical().id_salt("side_scroll").auto_shrink([false, false]).show(ui, |ui| {
+                self.layers_panel(ui, panel_h);
+                ui.separator();
+                ui.horizontal(|ui| {
+                    ui.selectable_value(&mut self.tab, Tab::Laser, "Laser");
+                    ui.selectable_value(&mut self.tab, Tab::Move, "Move");
+                    ui.selectable_value(&mut self.tab, Tab::Console, "Console");
+                });
+                ui.separator();
+                match self.tab {
+                    Tab::Laser => self.laser_tab(ui),
+                    Tab::Move => self.move_tab(ui),
+                    Tab::Console => self.console_tab(ui, (panel_h * 0.5).clamp(160.0, 420.0)),
+                }
+            });
+        });
+        egui::CentralPanel::no_frame().show(ui, |ui| {
+            self.canvas(ui);
+        });
+        self.windows(&ctx, below_menu);
+        crate::uiutil::set_title_if_changed(&ctx, &self.window_title());
+        self.gen_progress_window(&ctx);
+        if self.machine.is_busy() || self.machine.is_connecting() || self.setup.is_some() {
+            ctx.request_repaint_after(std::time::Duration::from_millis(250));
+        }
+    }
+
+    fn on_exit(&mut self) {
+        self.poll_device();
+        let job = self.machine.take_job();
+        finish_job_on_exit(job, &self.events, self.job_log_path.as_deref(), &self.dev);
+        self.save_settings();
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn headless_app() -> App {
+        let (dev, _) = std::sync::mpsc::channel();
+        let (_, events) = std::sync::mpsc::channel();
+        App::with_device(
+            egui::Context::default(),
+            Settings::default(),
+            MaterialStore::default(),
+            dev,
+            events,
+        )
+    }
+
+    fn history_record(i: usize) -> joblog::JobRecord {
+        let start = std::time::UNIX_EPOCH + std::time::Duration::from_secs(1_700_000_000 + i as u64);
+        JobStart {
+            started_at: start,
+            file: format!("job-{i:05}.svg"),
+            connection: "Simulator".into(),
+            estimate_s: 61.0,
+            layers: vec![joblog::LayerSummary {
+                name: "Cut".into(),
+                mode: "Cut".into(),
+                speed: 600.0,
+                power: 80.0,
+                passes: 2,
+            }],
+        }
+        .finish(start + std::time::Duration::from_secs(75), "completed".into())
+    }
+
+    fn history_frame(app: &mut App, ctx: &egui::Context) -> egui::FullOutput {
+        history_frame_with_events(app, ctx, Vec::new())
+    }
+
+    fn history_frame_with_events(app: &mut App, ctx: &egui::Context, events: Vec<egui::Event>) -> egui::FullOutput {
+        let input = egui::RawInput {
+            screen_rect: Some(Rect::from_min_size(Pos2::ZERO, Vec2::new(1120.0, 720.0))),
+            events,
+            ..Default::default()
+        };
+        ctx.run_pass(input, |ctx| app.history_window(ctx))
+    }
+
+    fn history_text(output: &egui::FullOutput) -> impl Iterator<Item = &egui::epaint::TextShape> {
+        output.shapes.iter().filter_map(|clipped| match &clipped.shape {
+            Shape::Text(text) => Some(text),
+            _ => None,
+        })
+    }
+
+    fn history_test_dir(name: &str) -> PathBuf {
+        let dir = std::env::temp_dir().join(format!("rigelcut-history-{}-{name}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        dir
+    }
+
+    #[test]
+    fn unreadable_job_history_is_shown_and_recovers_on_reload() {
+        let dir = history_test_dir("read-error");
+        let path = joblog::path_in(&dir);
+        let mut app = headless_app();
+        app.job_log_path = Some(path.clone());
+        joblog::append(&path, &history_record(0)).unwrap();
+        app.open_history();
+        let ctx = egui::Context::default();
+        history_frame(&mut app, &ctx).drop_without_applying_deltas();
+        assert_eq!(app.history.filtered_idx, [0]);
+
+        joblog::clear(&path).unwrap();
+        std::fs::create_dir(&path).unwrap();
+        app.reload_history();
+        assert!(app.history.rows.is_empty());
+        assert!(app.history.filtered_idx.is_empty());
+        let error = app.history.load_error.clone().unwrap();
+        assert!(error.starts_with("Could not read job history: "));
+        let output = history_frame(&mut app, &ctx);
+        assert!(history_text(&output).any(|text| text.galley.text() == error));
+        assert!(!history_text(&output).any(|text| text.galley.text().contains("0 of 0 jobs")));
+        output.drop_without_applying_deltas();
+
+        std::fs::remove_dir(&path).unwrap();
+        app.reload_history();
+        assert!(app.history.load_error.is_none());
+        let output = history_frame(&mut app, &ctx);
+        assert!(history_text(&output).any(|text| text.galley.text().contains("0 of 0 jobs")));
+        output.drop_without_applying_deltas();
+
+        joblog::append(&path, &history_record(1)).unwrap();
+        app.reload_history();
+        let output = history_frame(&mut app, &ctx);
+        assert!(history_text(&output).any(|text| text.galley.text() == "job-00001.svg"));
+        output.drop_without_applying_deltas();
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    fn history_index_is_reused_until_filter_sort_or_rows_change() {
+        let dir = history_test_dir("index");
+        let path = joblog::path_in(&dir);
+        let mut records = [history_record(2), history_record(0), history_record(1)];
+        records[0].file = "aaa.svg".into();
+        records[2].result = "stopped".into();
+        for record in &records {
+            joblog::append(&path, record).unwrap();
+        }
+        let mut app = headless_app();
+        app.job_log_path = Some(path.clone());
+        app.open_history();
+        let ctx = egui::Context::default();
+        history_frame(&mut app, &ctx).drop_without_applying_deltas();
+        assert_eq!(app.history.filtered_idx, [0, 2, 1]);
+
+        app.history.filter = "COMPLETED".into();
+        history_frame(&mut app, &ctx).drop_without_applying_deltas();
+        assert_eq!(app.history.filtered_idx, [0, 1]);
+
+        app.history.sort_col = 1;
+        history_frame(&mut app, &ctx).drop_without_applying_deltas();
+        assert_eq!(app.history.filtered_idx, [1, 0]);
+        app.history.sort_desc = false;
+        history_frame(&mut app, &ctx).drop_without_applying_deltas();
+        assert_eq!(app.history.filtered_idx, [0, 1]);
+
+        let cached = app.history.filtered_idx.as_ptr();
+        history_frame(&mut app, &ctx).drop_without_applying_deltas();
+        assert_eq!(app.history.filtered_idx.as_ptr(), cached);
+
+        joblog::append(&path, &history_record(3)).unwrap();
+        app.reload_history();
+        history_frame(&mut app, &ctx).drop_without_applying_deltas();
+        assert_eq!(app.history.filtered_idx, [0, 1, 3]);
+
+        app.history.filter = "no matching job".into();
+        history_frame(&mut app, &ctx).drop_without_applying_deltas();
+        assert!(app.history.filtered_idx.is_empty());
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    fn history_window_scrolls_to_the_end_of_a_large_history() {
+        let mut app = headless_app();
+        app.history.rows = (0..10_000).map(history_record).collect();
+        let ctx = egui::Context::default();
+        history_frame(&mut app, &ctx).drop_without_applying_deltas();
+        let output = history_frame(&mut app, &ctx);
+        assert!(history_text(&output).any(|text| text.galley.text().contains("10000 of 10000 jobs")));
+        let first = history_text(&output).find(|text| text.galley.text() == "job-09999.svg").unwrap();
+        let pointer = first.pos + first.galley.size() * 0.5;
+        assert!(!history_text(&output).any(|text| text.galley.text() == "job-00000.svg"));
+        output.drop_without_applying_deltas();
+
+        let scroll = vec![
+            egui::Event::PointerMoved(pointer),
+            egui::Event::MouseWheel {
+                unit: egui::MouseWheelUnit::Point,
+                delta: Vec2::new(0.0, -1_000_000.0),
+                phase: egui::TouchPhase::Move,
+                source: egui::MouseWheelSource::Wheel,
+                modifiers: Modifiers::NONE,
+            },
+        ];
+        history_frame_with_events(&mut app, &ctx, scroll).drop_without_applying_deltas();
+        let output = history_frame(&mut app, &ctx);
+        assert!(history_text(&output).any(|text| text.galley.text() == "job-00000.svg"));
+        assert!(!history_text(&output).any(|text| text.galley.text() == "job-09999.svg"));
+        output.drop_without_applying_deltas();
+    }
+
+    #[test]
+    #[ignore = "release-mode redraw benchmark"]
+    fn bench_history_window_large_redraw() {
+        let mut app = headless_app();
+        app.history.rows = (0..10_000).map(history_record).collect();
+        app.history.filter = "simulator".into();
+        let ctx = egui::Context::default();
+        for _ in 0..10 {
+            history_frame(&mut app, &ctx).drop_without_applying_deltas();
+        }
+        let mut samples = [0.0; 50];
+        for sample in &mut samples {
+            let start = Instant::now();
+            history_frame(&mut app, &ctx).drop_without_applying_deltas();
+            *sample = start.elapsed().as_secs_f64() * 1000.0;
+        }
+        samples.sort_by(f64::total_cmp);
+        let median = (samples[24] + samples[25]) / 2.0;
+        let p95 = samples[47];
+        println!("10,000 history rows, 50 frames: median {median:.3} ms/frame, p95 {p95:.3} ms/frame");
+    }
+
+    fn fixture(name: &str) -> PathBuf {
+        PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("tests/fixtures").join(name)
+    }
+
+    struct CanvasFrame {
+        free: Vec<egui::TextureId>,
+        uploads: HashMap<egui::TextureId, egui::ImageData>,
+    }
+
+    fn draw_canvas(app: &mut App) -> CanvasFrame {
+        let input = egui::RawInput {
+            screen_rect: Some(Rect::from_min_size(Pos2::ZERO, Vec2::new(640.0, 480.0))),
+            ..Default::default()
+        };
+        let mut delta = app.egui_ctx.clone().run_ui(input, |ui| app.canvas(ui)).textures_delta;
+        CanvasFrame {
+            free: delta.free.drain().collect(),
+            uploads: delta.set.drain().map(|(id, uploads)| (id, uploads[0].image.clone())).collect(),
+        }
+    }
+
+    fn image_texture(app: &mut App) -> egui::TextureId {
+        let ObjKind::Image(image) = app.project.objects[0].kind.clone() else { panic!("expected a canvas image") };
+        app.texture_for(&app.egui_ctx.clone(), &image)
+    }
+
+    #[test]
+    fn canvas_texture_freed_on_delete_even_with_undo_history() {
+        let mut app = headless_app();
+        assert!(app.import_unlinked(&fixture("gradient_image.png"), "png"));
+        let texture = image_texture(&mut app);
+        draw_canvas(&mut app);
+
+        app.duplicate_selection();
+        app.delete_selection();
+        assert!(!draw_canvas(&mut app).free.contains(&texture), "another object still uses the texture");
+
+        app.sel.insert(app.project.objects[0].id);
+        app.delete_selection();
+        assert!(draw_canvas(&mut app).free.contains(&texture), "deleted image texture was not freed");
+        assert!(app.textures.is_empty());
+
+        app.do_undo();
+        let delta = draw_canvas(&mut app);
+        let restored = image_texture(&mut app);
+        assert_ne!(restored, texture);
+        assert!(delta.uploads.contains_key(&restored));
+    }
+
+    #[test]
+    fn canvas_texture_freed_on_replacement_at_same_object_id() {
+        let mut app = headless_app();
+        assert!(app.import_unlinked(&fixture("gradient_image.png"), "png"));
+        let old = image_texture(&mut app);
+        draw_canvas(&mut app);
+
+        let ObjKind::Image(image) = &mut app.project.objects[0].kind else { panic!("expected a canvas image") };
+        *Arc::make_mut(image) = RasterImage::new(1, 1, vec![123]);
+        let delta = draw_canvas(&mut app);
+        assert!(delta.free.contains(&old), "replaced image texture was not freed");
+        let new = image_texture(&mut app);
+        assert_ne!(new, old);
+        assert_eq!(app.textures.len(), 1);
+        let egui::ImageData::Color(image) = &delta.uploads[&new];
+        assert_eq!(image.pixels(), [Color32::from_gray(123)]);
+    }
+
+    #[test]
+    fn canvas_texture_cache_stays_bounded_on_svg_reload() {
+        let mut app = headless_app();
+        let svg = fixture("linked_image.svg");
+        app.project.linked_file = Some(svg.clone());
+        app.reload_link(&svg);
+        draw_canvas(&mut app);
+
+        for _ in 0..3 {
+            let old = image_texture(&mut app);
+            app.reload_link(&svg);
+            let delta = draw_canvas(&mut app);
+            assert!(delta.free.contains(&old), "reloaded SVG image texture was not freed");
+            assert_ne!(image_texture(&mut app), old);
+            assert_eq!(app.textures.len(), 1);
+        }
+    }
+
+    #[test]
+    fn canvas_texture_freed_when_opening_another_project() {
+        let mut app = headless_app();
+        app.settings_load_failed = true;
+        assert!(app.import_unlinked(&fixture("gradient_image.png"), "png"));
+        let texture = image_texture(&mut app);
+        draw_canvas(&mut app);
+
+        app.mark_clean();
+        app.open_any(fixture("circles_line_kerf.rcut"));
+        assert!(app.project_path.is_some());
+        assert!(draw_canvas(&mut app).free.contains(&texture), "previous document texture was not freed");
+        assert!(app.textures.is_empty());
+    }
+
+    fn linked_pair(app: &mut App, name: &str, shapes: &str) -> PathBuf {
+        let path = std::env::temp_dir().join(format!("rigelcut-link-{name}-{}.svg", std::process::id()));
+        write_linked_pair(&path, shapes);
+        app.link_file(path.clone(), path.clone());
+        assert_eq!(app.project.objects.len(), 2);
+        path
+    }
+
+    fn write_linked_pair(path: &Path, shapes: &str) {
+        let svg = format!(r#"<svg xmlns="http://www.w3.org/2000/svg" width="160" height="100">{shapes}</svg>"#);
+        std::fs::write(path, svg).unwrap();
+    }
+
+    #[test]
+    fn reload_keeps_second_linked_object_transform_without_source_ids() {
+        let mut app = headless_app();
+        let path = linked_pair(
+            &mut app,
+            "anonymous",
+            r#"<rect x="10" y="20" width="15" height="15"/><rect x="60" y="20" width="15" height="15"/>"#,
+        );
+        let moved = Affine::translate(12.0, 7.0);
+        app.sel = BTreeSet::from([app.project.objects[1].id]);
+        app.transform_selection(moved);
+        app.reload_link(&path);
+        std::fs::remove_file(path).unwrap();
+
+        assert_eq!(app.project.objects.len(), 2);
+        assert_eq!(app.project.objects[0].transform, Affine::IDENTITY);
+        assert_eq!(app.project.objects[1].transform, moved);
+    }
+
+    #[test]
+    fn reload_keeps_second_linked_object_transform_when_source_ids_reorder() {
+        let mut app = headless_app();
+        let path = linked_pair(
+            &mut app,
+            "reordered",
+            r#"<rect id="first" x="10" y="20" width="15" height="15"/><rect id="second" x="60" y="20" width="15" height="15"/>"#,
+        );
+        let moved = Affine::translate(12.0, 7.0);
+        app.sel = BTreeSet::from([app.project.objects[1].id]);
+        app.transform_selection(moved);
+        let first_bounds = app.project.objects[0].bbox();
+        let second_bounds = app.project.objects[1].bbox();
+        app.project = serde_json::from_str(&serde_json::to_string(&app.project).unwrap()).unwrap();
+        write_linked_pair(
+            &path,
+            r#"<rect id="second" x="60" y="20" width="15" height="15"/><rect id="new" x="95" y="20" width="15" height="15"/><rect id="first" x="10" y="20" width="15" height="15"/>"#,
+        );
+        app.reload_link(&path);
+        std::fs::remove_file(path).unwrap();
+
+        assert_eq!(app.project.objects.len(), 3);
+        assert_eq!(app.project.objects[0].transform, moved);
+        assert_eq!(app.project.objects[0].bbox(), second_bounds);
+        assert_eq!(app.project.objects[1].transform, Affine::IDENTITY);
+        assert_eq!(app.project.objects[2].transform, Affine::IDENTITY);
+        assert_eq!(app.project.objects[2].bbox(), first_bounds);
+    }
+
+    #[test]
+    fn reload_keeps_placement_when_a_linked_source_id_gains_parts() {
+        let mut app = headless_app();
+        let path = linked_pair(
+            &mut app,
+            "split",
+            r#"<rect x="10" y="20" width="15" height="15"/><g id="second"><rect x="60" y="20" width="15" height="15"/></g>"#,
+        );
+        let moved = Affine::translate(12.0, 7.0);
+        app.sel = BTreeSet::from([app.project.objects[1].id]);
+        app.transform_selection(moved);
+        write_linked_pair(
+            &path,
+            r#"<rect x="10" y="20" width="15" height="15"/><g id="second"><rect x="60" y="20" width="15" height="15"/><rect x="90" y="20" width="15" height="15"/></g>"#,
+        );
+        app.reload_link(&path);
+        std::fs::remove_file(path).unwrap();
+
+        assert_eq!(app.project.objects.len(), 3);
+        assert_eq!(app.project.objects[0].transform, Affine::IDENTITY);
+        assert_eq!(app.project.objects[1].transform, moved);
+        assert_eq!(app.project.objects[2].transform, moved);
+    }
+
+    #[test]
+    fn reload_leaves_new_group_part_unmoved_when_placements_differ() {
+        let mut app = headless_app();
+        let path = linked_pair(
+            &mut app,
+            "mixed-group",
+            r#"<g id="group"><rect x="10" y="20" width="15" height="15"/><rect x="60" y="20" width="15" height="15"/></g>"#,
+        );
+        let first_move = Affine::translate(12.0, 7.0);
+        let second_move = Affine::translate(20.0, 10.0);
+        for (index, placement) in [first_move, second_move].into_iter().enumerate() {
+            app.sel = BTreeSet::from([app.project.objects[index].id]);
+            app.transform_selection(placement);
+        }
+        write_linked_pair(
+            &path,
+            r#"<g id="group"><rect x="10" y="20" width="15" height="15"/><rect x="60" y="20" width="15" height="15"/><rect x="90" y="20" width="15" height="15"/></g>"#,
+        );
+        app.reload_link(&path);
+        std::fs::remove_file(path).unwrap();
+
+        assert_eq!(app.project.objects.len(), 3);
+        assert_eq!(app.project.objects[0].transform, first_move);
+        assert_eq!(app.project.objects[1].transform, second_move);
+        assert_eq!(app.project.objects[2].transform, Affine::IDENTITY);
+    }
+
+    #[test]
+    fn reload_applies_shared_placement_to_new_part_after_bitmap_roundoff() {
+        use base64::Engine;
+
+        let mut app = headless_app();
+        let data = base64::engine::general_purpose::STANDARD.encode(std::fs::read(fixture("gradient_image.png")).unwrap());
+        let group = format!(
+            r#"<g id="group"><rect x="10" y="20" width="15" height="15"/><image x="57.3" y="21.7" width="31.5" height="26.7" preserveAspectRatio="none" href="data:image/png;base64,{data}"/>"#
+        );
+        let path = linked_pair(&mut app, "bitmap-group", &format!("{group}</g>"));
+        assert!(matches!(app.project.objects[1].kind, ObjKind::Image(_)));
+        let moved = Affine::translate(12.25, 7.5);
+        app.transform_selection(moved);
+        let bitmap_transform = app.project.objects[1].transform;
+        write_linked_pair(&path, &format!(r#"{group}<rect x="95" y="20" width="15" height="15"/></g>"#));
+        app.reload_link(&path);
+        std::fs::remove_file(path).unwrap();
+
+        assert_eq!(app.project.objects.len(), 3);
+        assert_eq!(app.project.objects[0].transform, moved);
+        let bitmap_origin = P::new(0.0, 0.0);
+        assert!(app.project.objects[1].transform.apply(bitmap_origin).dist(bitmap_transform.apply(bitmap_origin)) < 1e-9);
+        assert_eq!(app.project.objects[2].transform, moved);
+    }
+
+    fn unsaved_test_dir(name: &str) -> PathBuf {
+        let dir = std::env::temp_dir().join(format!("rigelcut-unsaved-{name}-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        dir
+    }
+
+    #[test]
+    fn project_title_tracks_edits_and_successful_saves() {
+        let mut app = headless_app();
+        app.settings_load_failed = true;
+        assert_eq!(app.window_title(), "RigelCut — untitled");
+        app.invalidate_preview();
+        assert!(!app.is_dirty(), "machine settings are not part of the project");
+        app.create_shape(P::new(2.0, 2.0), P::new(5.0, 7.0), false);
+        assert_eq!(app.window_title(), "RigelCut — *untitled");
+
+        let dir = unsaved_test_dir("title");
+        let path = dir.join("design.rcut");
+        assert!(app.save_project_to(path.clone()));
+        assert_eq!(app.window_title(), "RigelCut — design.rcut");
+        assert!(app.import_unlinked(&fixture("gradient_image.png"), "png"));
+        app.invalidate_preview();
+        assert_eq!(app.window_title(), "RigelCut — *design.rcut");
+
+        let bad_path = dir.join("directory.rcut");
+        std::fs::create_dir(&bad_path).unwrap();
+        assert!(!app.save_project_to(bad_path));
+        assert!(app.is_dirty());
+        assert_eq!(app.project_path.as_ref(), Some(&path));
+        assert_eq!(app.window_title(), "RigelCut — *design.rcut");
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    fn unlinking_marks_a_linked_project_dirty() {
+        let mut app = headless_app();
+        app.unlink();
+        assert!(!app.is_dirty());
+        app.project.linked_file = Some(fixture("circles_line.svg"));
+        app.unlink();
+        assert!(app.is_dirty());
+    }
+
+    #[derive(Debug)]
+    struct DroppedFile(PathBuf);
+
+    impl egui::DroppedFile for DroppedFile {
+        fn path(&self) -> &Path {
+            &self.0
+        }
+
+        fn bytes(&self) -> Result<Vec<u8>, String> {
+            std::fs::read(&self.0).map_err(|e| e.to_string())
+        }
+    }
+
+    #[test]
+    fn destructive_open_routes_keep_the_edited_project_until_confirmed() {
+        let mut app = headless_app();
+        app.settings_load_failed = true;
+        let ctx = app.egui_ctx.clone();
+        let dir = unsaved_test_dir("open");
+        let path = dir.join("other.RCUT");
+        Project::default().save(&path).unwrap();
+        app.handle_msg(ipc::Msg::Open(path.clone()));
+        assert!(app.pending_unsaved.is_none());
+        assert!(!app.is_dirty());
+        app.open_any(fixture("gradient_image.png"));
+        assert!(app.pending_unsaved.is_none());
+        assert!(app.is_dirty());
+
+        app.open_any(path.clone());
+        assert_eq!(app.pending_unsaved, Some(PendingUnsaved::OpenFile(path.clone())));
+        assert_eq!(app.project.objects.len(), 1);
+        app.resolve_unsaved_cancel();
+        assert!(app.pending_unsaved.is_none());
+
+        app.open_recent(path.clone());
+        assert_eq!(app.pending_unsaved, Some(PendingUnsaved::OpenFile(path.clone())));
+        assert_eq!(app.project.objects.len(), 1);
+        app.resolve_unsaved_cancel();
+
+        ctx.run_ui(
+            egui::RawInput { dropped_files: vec![Arc::new(DroppedFile(path.clone()))], ..Default::default() },
+            |ui| app.shortcuts(ui.ctx()),
+        ).drop_without_applying_deltas();
+        assert_eq!(app.pending_unsaved, Some(PendingUnsaved::OpenFile(path.clone())));
+        assert_eq!(app.project.objects.len(), 1);
+        app.resolve_unsaved_cancel();
+
+        app.handle_msg(ipc::Msg::Open(path.clone()));
+        assert_eq!(app.pending_unsaved, Some(PendingUnsaved::OpenFile(path.clone())));
+        assert_eq!(app.project.objects.len(), 1);
+        let bad_path = dir.join("missing.rcut");
+        app.open_any(bad_path.clone());
+        assert_eq!(app.pending_unsaved, Some(PendingUnsaved::OpenFile(path.clone())));
+        app.resolve_unsaved_cancel();
+        app.open_any(bad_path);
+        app.resolve_unsaved_discard(&ctx);
+        assert!(app.is_dirty());
+        assert_eq!(app.project.objects.len(), 1);
+        assert!(matches!(app.message, Some((_, true, _))));
+
+        app.handle_msg(ipc::Msg::Open(path.clone()));
+        app.resolve_unsaved_discard(&ctx);
+        assert!(app.pending_unsaved.is_none());
+        assert!(!app.is_dirty());
+        assert!(app.project.objects.is_empty());
+        assert_eq!(app.project_path, Some(path));
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    fn mixed_drop_stops_after_a_project_triggers_the_unsaved_gate() {
+        let mut app = headless_app();
+        app.settings_load_failed = true;
+        let ctx = app.egui_ctx.clone();
+        app.create_shape(P::new(2.0, 2.0), P::new(5.0, 7.0), false);
+        let path = PathBuf::from("other.rcut");
+        let input = egui::RawInput {
+            dropped_files: vec![Arc::new(DroppedFile(path.clone())), Arc::new(DroppedFile(fixture("gradient_image.png")))],
+            ..Default::default()
+        };
+        ctx.run_ui(input, |ui| app.shortcuts(ui.ctx())).drop_without_applying_deltas();
+        assert_eq!(app.pending_unsaved, Some(PendingUnsaved::OpenFile(path)));
+        assert_eq!(app.project.objects.len(), 1);
+    }
+
+    #[test]
+    fn new_project_waits_for_a_decision_and_starts_clean() {
+        let mut app = headless_app();
+        let ctx = app.egui_ctx.clone();
+        app.request_transition(&ctx, PendingUnsaved::New);
+        assert!(app.pending_unsaved.is_none());
+        assert!(!app.is_dirty());
+        app.create_shape(P::new(2.0, 2.0), P::new(5.0, 7.0), false);
+        app.request_transition(&ctx, PendingUnsaved::New);
+        assert_eq!(app.pending_unsaved, Some(PendingUnsaved::New));
+        assert_eq!(app.project.objects.len(), 1);
+        let input = egui::RawInput {
+            events: vec![egui::Event::Key {
+                key: Key::Escape,
+                physical_key: None,
+                pressed: true,
+                repeat: false,
+                modifiers: Modifiers::NONE,
+            }],
+            ..Default::default()
+        };
+        ctx.run_ui(input, |ui| app.unsaved_window(ui.ctx(), ui.available_rect_before_wrap())).drop_without_applying_deltas();
+        assert!(app.pending_unsaved.is_none());
+        assert!(app.is_dirty());
+        assert_eq!(app.project.objects.len(), 1);
+        app.request_transition(&ctx, PendingUnsaved::New);
+        app.resolve_unsaved_discard(&ctx);
+        assert_eq!(app.window_title(), "RigelCut — untitled");
+        assert!(app.project.objects.is_empty());
+        assert!(app.sel.is_empty());
+    }
+
+    #[test]
+    fn unsaved_modal_blocks_clicks_on_the_workspace() {
+        let mut app = headless_app();
+        let ctx = app.egui_ctx.clone();
+        let screen = Rect::from_min_size(Pos2::ZERO, Vec2::new(640.0, 320.0));
+        let button_rect = Rect::from_min_size(Pos2::new(20.0, 20.0), Vec2::new(100.0, 30.0));
+        let pos = button_rect.center();
+        let frame = |app: &mut App, events| {
+            let mut clicked = false;
+            let input = egui::RawInput { screen_rect: Some(screen), events, ..Default::default() };
+            ctx.run_ui(input, |ui| {
+                clicked = ui.put(button_rect, egui::Button::new("Workspace")).clicked();
+                if app.pending_unsaved.is_some() {
+                    app.unsaved_window(ui.ctx(), screen);
+                }
+            }).drop_without_applying_deltas();
+            clicked
+        };
+        let click = |pressed| vec![egui::Event::PointerMoved(pos), egui::Event::PointerButton {
+            pos, button: egui::PointerButton::Primary, pressed, modifiers: Modifiers::NONE,
+        }];
+        frame(&mut app, vec![]);
+        frame(&mut app, click(true));
+        assert!(frame(&mut app, click(false)));
+
+        app.pending_unsaved = Some(PendingUnsaved::New);
+        frame(&mut app, vec![]);
+        frame(&mut app, vec![]);
+        frame(&mut app, click(true));
+        assert!(!frame(&mut app, click(false)));
+        assert_eq!(app.pending_unsaved, Some(PendingUnsaved::New));
+    }
+
+    #[test]
+    fn dirty_os_close_waits_for_save_discard_or_cancel() {
+        let dir = unsaved_test_dir("close");
+        let mut app = headless_app();
+        app.settings_load_failed = true;
+        let ctx = app.egui_ctx.clone();
+        assert!(!app.handle_close_request(&ctx, true));
+        app.create_shape(P::new(2.0, 2.0), P::new(5.0, 7.0), false);
+        assert!(!app.handle_close_request(&ctx, false));
+        let mut input = egui::RawInput::default();
+        input.viewports.get_mut(&egui::ViewportId::ROOT).unwrap().events.push(egui::ViewportEvent::Close);
+        let output = ctx.run_logic(&input, |ctx| {
+            eframe::App::logic(&mut app, ctx, &mut eframe::Frame::_new_kittest());
+        });
+        assert!(output.viewport_commands[&egui::ViewportId::ROOT].contains(&egui::ViewportCommand::CancelClose));
+        assert_eq!(app.pending_unsaved, Some(PendingUnsaved::Quit));
+        assert!(!app.allow_close);
+        app.resolve_unsaved_cancel();
+        assert!(app.pending_unsaved.is_none());
+        assert!(!app.allow_close);
+
+        assert!(app.handle_close_request(&ctx, true));
+        app.resolve_unsaved_save_with(&ctx, false);
+        assert!(app.pending_unsaved.is_none());
+        assert!(app.is_dirty());
+        assert!(!app.allow_close);
+
+        assert!(app.handle_close_request(&ctx, true));
+        let saved = app.save_project_to(dir.join("saved.rcut"));
+        assert!(saved);
+        let output = ctx.run_ui(egui::RawInput::default(), |ui| app.resolve_unsaved_save_with(ui.ctx(), saved));
+        assert!(output.viewport_output[&egui::ViewportId::ROOT].commands.contains(&egui::ViewportCommand::Close));
+        output.drop_without_applying_deltas();
+        assert!(app.pending_unsaved.is_none());
+        assert!(!app.is_dirty());
+        assert!(app.allow_close);
+
+        let mut app = headless_app();
+        app.create_shape(P::new(2.0, 2.0), P::new(5.0, 7.0), false);
+        assert!(app.handle_close_request(&ctx, true));
+        app.resolve_unsaved_discard(&ctx);
+        assert!(app.pending_unsaved.is_none());
+        assert!(app.is_dirty());
+        assert!(app.allow_close);
+        assert!(!app.handle_close_request(&ctx, true));
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    fn undo_and_redo_to_the_saved_revision_do_not_prompt_on_quit() {
+        let mut app = headless_app();
+        let ctx = app.egui_ctx.clone();
+        app.create_shape(P::new(2.0, 2.0), P::new(5.0, 7.0), false);
+        assert!(app.is_dirty());
+        app.do_undo();
+        assert!(!app.is_dirty());
+        app.request_quit(&ctx);
+        assert!(app.pending_unsaved.is_none());
+        assert!(app.allow_close);
+
+        let dir = unsaved_test_dir("undo-redo");
+        let mut app = headless_app();
+        app.settings_load_failed = true;
+        let ctx = app.egui_ctx.clone();
+        app.create_shape(P::new(2.0, 2.0), P::new(5.0, 7.0), false);
+        assert!(app.save_project_to(dir.join("saved.rcut")));
+        app.do_undo();
+        assert!(app.is_dirty());
+        app.do_redo();
+        assert!(!app.is_dirty());
+        assert!(!app.handle_close_request(&ctx, true));
+        app.request_quit(&ctx);
+        assert!(app.pending_unsaved.is_none());
+        assert!(app.allow_close);
+
+        app.do_undo();
+        app.create_shape(P::new(10.0, 10.0), P::new(15.0, 17.0), false);
+        assert!(app.is_dirty(), "a divergent edit must not reuse the saved revision");
+        assert!(app.redo.is_empty());
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    fn undo_history_caps_repeated_bitmap_imports() {
+        let mut app = headless_app();
+        let png = fixture("gradient_image.png");
+        for _ in 0..105 {
+            assert!(app.import_unlinked(&png, "png"));
+        }
+        assert_eq!(app.project.objects.len(), 105);
+        assert_eq!(app.undo.len(), 100, "undo snapshots after 105 bitmap imports");
+        for remaining in (5..105).rev() {
+            app.do_undo();
+            assert_eq!(app.project.objects.len(), remaining);
+        }
+        app.do_undo();
+        assert_eq!(app.project.objects.len(), 5);
+        for _ in 0..100 {
+            app.do_redo();
+        }
+        assert_eq!(app.project.objects.len(), 105);
+        assert_eq!(app.undo.len(), 100);
+    }
+
+    #[test]
+    fn undo_history_caps_repeated_inkscape_reloads() {
+        let mut app = headless_app();
+        let svg = fixture("circles_line.svg");
+        app.project.linked_file = Some(svg.clone());
+        for _ in 0..105 {
+            app.reload_link(&svg);
+            assert!(matches!(app.message, Some((_, false, _))));
+        }
+        assert!(app.project.objects.iter().all(|o| o.link_base.is_some()));
+        assert_eq!(app.undo.len(), 100, "undo snapshots after 105 linked SVG loads");
+        for _ in 0..100 {
+            app.do_undo();
+        }
+        app.do_undo();
+        assert!(!app.project.objects.is_empty());
+    }
+
+    #[test]
+    fn undo_history_survives_failed_import_and_reload() {
+        let mut app = headless_app();
+        let svg = fixture("circles_line.svg");
+        app.project.linked_file = Some(svg.clone());
+        app.reload_link(&svg);
+        for _ in 0..100 {
+            app.checkpoint();
+        }
+        app.do_undo();
+        assert!(!app.project.objects.is_empty());
+        let history_state = |app: &App| {
+            (serde_json::to_string(&(&app.project, &app.undo, &app.redo)).unwrap(), app.rev, app.sel.clone())
+        };
+        let before = history_state(&app);
+        assert!(!app.import_unlinked(&svg, "png"));
+        assert!(matches!(app.message, Some((_, true, _))));
+        assert_eq!(history_state(&app), before);
+
+        app.reload_link(&fixture("gradient_image.png"));
+        assert!(matches!(app.message, Some((_, true, _))));
+        assert_eq!(history_state(&app), before);
+    }
+
+    #[test]
+    fn malformed_svg_switch_preserves_previous_live_link() {
+        let mut app = headless_app();
+        app.settings_load_failed = true; // Do not save recent files to disk.
+        let svg = fixture("circles_line.svg");
+        app.handle_msg(ipc::Msg::Link { watch: svg.clone(), from: svg.clone() });
+        assert_eq!(app.project.linked_file.as_ref(), Some(&svg));
+        assert!(!app.project.objects.is_empty());
+        assert!(app.project.objects.iter().all(|o| o.link_base.is_some()));
+        assert!(app.link_seen.is_some());
+        assert!(app.is_dirty());
+
+        app.checkpoint();
+        app.do_undo();
+        app.mark_clean();
+        app.link_pending = app.link_seen.map(|(mtime, size)| ((mtime, size + 1), Instant::now()));
+        let state = |app: &App| {
+            (
+                serde_json::to_string(&(&app.project, &app.undo, &app.redo)).unwrap(),
+                app.link_seen,
+                app.link_pending,
+                app.link_checked,
+                app.rev,
+                app.sel.clone(),
+                app.settings.recent_files.clone(),
+                app.settings.last_open_dir.clone(),
+            )
+        };
+        let before = state(&app);
+        let malformed = fixture("malformed_link.svg");
+        app.handle_msg(ipc::Msg::Link { watch: malformed.clone(), from: malformed });
+
+        assert!(matches!(&app.message, Some((message, true, _)) if message.contains("parsing SVG")));
+        assert_eq!(app.project.linked_file.as_ref(), Some(&svg));
+        assert_eq!(state(&app), before);
+        assert!(!app.is_dirty());
+    }
+
+    fn prepared_start(start_from: StartFrom) -> (App, Receiver<DevCmd>) {
+        let (dev, commands) = std::sync::mpsc::channel();
+        let (_, events) = std::sync::mpsc::channel();
+        let settings = Settings { start_from, ..Settings::default() };
+        let mut app = App::with_device(egui::Context::default(), settings, MaterialStore::default(), dev, events);
+        app.machine.apply_event(DevEvent::Connecting(device::SIMULATOR.into()));
+        app.machine.apply_event(DevEvent::Connected("Grbl 1.1f".into()));
+        app.machine.apply_event(DevEvent::Status(device::Status { mpos: [10.0, 10.0, 0.0], ..device::Status::default() }));
+        app.create_shape(P::new(2.0, 2.0), P::new(5.0, 7.0), false);
+        app.prepare_start();
+        let generation = app.job_gen.take().unwrap();
+        let result = generation.task.wait(app.rev);
+        app.finish_job_gen(generation.purpose, result);
+        assert!(app.pending_start.is_some());
+        (app, commands)
+    }
+
+    fn canvas_frame(app: &mut App, events: Vec<egui::Event>) {
+        let ctx = app.egui_ctx.clone();
+        ctx.run_ui(egui::RawInput {
+            screen_rect: Some(Rect::from_min_size(Pos2::ZERO, Vec2::new(640.0, 480.0))),
+            events,
+            ..Default::default()
+        }, |ui| app.canvas(ui)).drop_without_applying_deltas();
+    }
+
+    fn setup_canvas(app: &mut App) {
+        app.fitted = true;
+        app.zoom = 20.0;
+        app.origin = Pos2::new(100.0, 400.0);
+        canvas_frame(app, vec![]);
+    }
+
+    fn canvas_button(app: &mut App, pos: Pos2, pressed: bool) {
+        canvas_frame(app, vec![
+            egui::Event::PointerMoved(pos),
+            egui::Event::PointerButton {
+                pos,
+                button: egui::PointerButton::Primary,
+                pressed,
+                modifiers: Modifiers::NONE,
+            },
+        ]);
+    }
+
+    #[test]
+    fn canvas_marquee_keeps_the_pending_job_and_preview_revision() {
+        let (mut app, commands) = prepared_start(StartFrom::Absolute);
+        let id = app.project.objects[0].id;
+        app.sel.clear();
+        app.show_preview = true;
+        setup_canvas(&mut app);
+        let rev = app.rev;
+        let undo_len = app.undo.len();
+        let start = app.to_screen(P::new(0.0, 0.0));
+        let end = app.to_screen(P::new(8.0, 10.0));
+        canvas_button(&mut app, start, true);
+        canvas_frame(&mut app, vec![egui::Event::PointerMoved(end)]);
+        assert!(matches!(app.drag, Drag::Rubber { .. }));
+        canvas_button(&mut app, end, false);
+
+        assert_eq!(app.sel, BTreeSet::from([id]));
+        assert_eq!(app.undo.len(), undo_len);
+        assert_eq!(app.rev, rev, "marquee selection is not a document change");
+        let preview = app.preview_task.take().unwrap();
+        assert_eq!(preview.rev, rev);
+        assert!(matches!(preview.wait(app.rev), Poll::Done(_)));
+        let pending = app.pending_start.take().unwrap();
+        app.start_job(pending);
+        assert!(matches!(commands.try_recv(), Ok(DevCmd::StartJob { .. })));
+    }
+
+    #[test]
+    fn canvas_move_and_scale_invalidate_pending_jobs() {
+        for (from, to, scale) in [
+            (P::new(3.5, 4.5), P::new(6.5, 7.5), false),
+            (P::new(5.0, 7.0), P::new(8.0, 12.0), true),
+        ] {
+            let (mut app, commands) = prepared_start(StartFrom::Absolute);
+            app.mark_clean();
+            setup_canvas(&mut app);
+            let rev = app.rev;
+            let undo_len = app.undo.len();
+            let start = app.to_screen(from);
+            let middle = app.to_screen(P::new((from.x + to.x) * 0.5, (from.y + to.y) * 0.5));
+            let end = app.to_screen(to);
+            canvas_button(&mut app, start, true);
+            canvas_frame(&mut app, vec![egui::Event::PointerMoved(middle)]);
+            if scale {
+                assert!(matches!(app.drag, Drag::Scale { .. }));
+            } else {
+                assert!(matches!(app.drag, Drag::Move { .. }));
+            }
+            let intermediate = app.project.objects[0].transform;
+            assert_ne!(intermediate, Affine::IDENTITY);
+            assert!(app.rev > rev, "geometry edits must invalidate jobs while dragging");
+            assert!(app.is_dirty());
+            let drag_rev = app.rev;
+            canvas_frame(&mut app, vec![egui::Event::PointerMoved(end)]);
+            assert_ne!(app.project.objects[0].transform, intermediate);
+            assert!(app.rev > drag_rev, "each actual geometry edit invalidates older jobs");
+            let edited_rev = app.rev;
+            canvas_frame(&mut app, vec![]);
+            assert_eq!(app.rev, edited_rev, "a stationary pointer does not edit the transform");
+            canvas_button(&mut app, end, false);
+            assert_eq!(app.rev, edited_rev, "releasing the pointer does not edit the transform");
+            assert_eq!(app.undo.len(), undo_len + 1);
+            let pending = app.pending_start.take().unwrap();
+            app.start_job(pending);
+            assert!(commands.try_recv().is_err(), "sent G-code for the old geometry");
+            app.do_undo();
+            assert_eq!(app.project.objects[0].transform, Affine::IDENTITY);
+            assert!(!app.is_dirty());
+        }
+    }
+
+    #[test]
+    fn canvas_snapped_move_that_keeps_the_transform_does_not_change_revision() {
+        let (mut app, _) = prepared_start(StartFrom::Absolute);
+        app.mark_clean();
+        app.settings.snap_grid = true;
+        setup_canvas(&mut app);
+        let rev = app.rev;
+        let undo_len = app.undo.len();
+        let start = app.to_screen(P::new(3.5, 4.5));
+        let end = start + Vec2::new(8.0, 0.0);
+        canvas_button(&mut app, start, true);
+        canvas_frame(&mut app, vec![egui::Event::PointerMoved(end)]);
+        assert!(matches!(app.drag, Drag::Move { .. }));
+        canvas_button(&mut app, end, false);
+
+        assert_eq!(app.project.objects[0].transform, Affine::IDENTITY);
+        assert_eq!(app.rev, rev);
+        assert_eq!(app.undo.len(), undo_len);
+        assert!(!app.is_dirty());
+    }
+
+    #[test]
+    fn canvas_shape_drag_changes_revision_only_if_it_creates_a_shape() {
+        let mut app = headless_app();
+        app.tool = Tool::Rect;
+        setup_canvas(&mut app);
+        let rev = app.rev;
+        let start = app.to_screen(P::new(2.0, 2.0));
+        for (width, expected_shapes) in [(0.0, 0), (4.0, 1)] {
+            let end = app.to_screen(P::new(2.0 + width, 6.0));
+            canvas_button(&mut app, start, true);
+            canvas_frame(&mut app, vec![egui::Event::PointerMoved(end)]);
+            assert!(matches!(app.drag, Drag::Create { .. }));
+            canvas_button(&mut app, end, false);
+            assert_eq!(app.project.objects.len(), expected_shapes);
+            assert_eq!(app.rev, rev + expected_shapes as u64);
+        }
+    }
+
+    #[test]
+    fn start_confirmation_shows_large_cut_layer_planner_notice() {
+        let (mut app, _commands) = prepared_start(StartFrom::Absolute);
+        let object = &mut app.project.objects[0];
+        let layer_id = object.layer;
+        let ObjKind::Vector(paths) = &mut object.kind else { unreachable!() };
+        let template = paths.pop().unwrap();
+        paths.extend((0..4_001).map(|i| {
+            let dx = (i % 64) as f64 * 5.0;
+            let dy = (i / 64) as f64 * 6.0;
+            PathData { pts: template.pts.iter().map(|p| P::new(p.x + dx, p.y + dy)).collect(), closed: true }
+        }));
+        let layer = app.project.layer_mut(layer_id).unwrap();
+        layer.name = "Large cut".into();
+        layer.lead_in = 0.5;
+        app.changed();
+        app.prepare_start();
+        let generation = app.job_gen.take().unwrap();
+        let result = generation.task.wait(app.rev);
+        app.finish_job_gen(generation.purpose, result);
+
+        let pending = app.pending_start.unwrap();
+        assert_eq!(pending.warnings, ["Layer \"Large cut\": skipped lead-in (4001 prepared paths; limit 4000)."]);
+    }
+
+    #[test]
+    fn start_confirmation_rejects_a_design_updated_by_ipc() {
+        let (mut app, commands) = prepared_start(StartFrom::Absolute);
+        let from = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("tests/fixtures/circles_line.svg");
+        app.handle_msg(ipc::Msg::Link { watch: from.with_extension("unsaved.svg"), from });
+        assert!(app.project.objects.len() > 1);
+
+        let pending = app.pending_start.take().unwrap();
+        app.start_job(pending);
+        assert!(commands.try_recv().is_err(), "sent stale G-code after IPC changed the design");
+        assert!(!app.busy());
+    }
+
+    #[test]
+    fn start_confirmation_revalidates_current_position_but_not_absolute_head_position() {
+        for (start_from, status, anchor, should_start) in [
+            (StartFrom::CurrentPosition, Some([11.0, 10.0, 0.0]), StartAnchor::BottomLeft, false),
+            (StartFrom::CurrentPosition, None, StartAnchor::BottomLeft, false),
+            (StartFrom::CurrentPosition, Some([10.0, 10.0, 0.0]), StartAnchor::TopRight, false),
+            (StartFrom::CurrentPosition, Some([10.0, 10.0, 0.0]), StartAnchor::BottomLeft, true),
+            (StartFrom::Absolute, Some([11.0, 10.0, 0.0]), StartAnchor::BottomLeft, true),
+        ] {
+            let (mut app, commands) = prepared_start(start_from);
+            match status {
+                Some(mpos) => {
+                    app.machine.apply_event(DevEvent::Status(device::Status { mpos, ..device::Status::default() }));
+                }
+                None => {
+                    app.machine.apply_event(DevEvent::Rehandshaking);
+                    app.machine.apply_event(DevEvent::Connected("Grbl 1.1f".into()));
+                }
+            }
+            app.settings.start_anchor = anchor;
+
+            let pending = app.pending_start.take().unwrap();
+            app.start_job(pending);
+            assert_eq!(matches!(commands.try_recv(), Ok(DevCmd::StartJob { .. })), should_start, "position={status:?}, anchor={}", anchor.label());
+            assert_eq!(app.busy(), should_start);
+        }
+    }
+
+    #[test]
+    fn start_bounds_include_kerf_and_job_offset() {
+        let mut project = Project::default();
+        let layer = shape_layer(&mut project, None);
+        let pts = vec![P::new(0.5, 5.0), P::new(10.5, 5.0), P::new(10.5, 15.0), P::new(0.5, 15.0), P::new(0.5, 5.0)];
+        project.objects.push(Object { id: 1, layer, transform: Affine::IDENTITY, kind: ObjKind::Vector(vec![PathData { pts, closed: true }]), link_base: None });
+        let bed = BBox { min: P::default(), max: P::new(20.0, 20.0) };
+        for (kerf, offset, mode, output, power, within_bed) in [
+            (1.0, P::default(), LayerMode::Line, true, 50.0, Some(false)),
+            (1.0, P::new(1.0, 0.0), LayerMode::Line, true, 50.0, Some(true)),
+            (-1.0, P::new(-1.0, 0.0), LayerMode::Line, true, 50.0, Some(true)),
+            (1.0, P::default(), LayerMode::Line, true, 0.0, Some(false)),
+            (1.0, P::default(), LayerMode::Mark, true, 50.0, Some(true)),
+            (1.0, P::default(), LayerMode::Line, false, 50.0, None),
+        ] {
+            project.layers[0].kerf_offset = kerf;
+            project.layers[0].mode = mode;
+            project.layers[0].output = output;
+            project.layers[0].power = power;
+            let task = GenTask::spawn(0, project.clone(), Settings::default(), JobOptions { offset }, LIMITS, false, || {});
+            let Poll::Done(out) = task.wait(0) else { panic!("expected generated G-code") };
+            let in_bed = out.stats.motion_bbox.map(|_| start_bed_warning(&out.stats, &bed).is_none());
+            assert_eq!(in_bed, within_bed, "kerf={kerf}, offset={offset:?}, output={output}, power={power}");
+        }
+    }
+
+    #[test]
+    fn layer_selection_hint_does_not_resize_right_panel() {
+        let panel_rect = |has_selection| {
+            let ctx = egui::Context::default();
+            let mut rect = Rect::NOTHING;
+            ctx.run_ui(egui::RawInput::default(), |ui| {
+                rect = egui::Panel::right("side").default_size(320.0).min_size(320.0).show(ui, |ui| {
+                    egui::ScrollArea::vertical().show(ui, |ui| layer_selection_controls(ui, has_selection));
+                }).response.rect;
+            }).drop_without_applying_deltas();
+            rect
+        };
+
+        let selected = panel_rect(true);
+        assert!(selected.is_positive());
+        assert_eq!(selected, panel_rect(false));
+    }
+
+    #[test]
+    fn machine_settings_opens_below_top_panel() {
+        let ctx = egui::Context::default();
+        for _ in 0..2 {
+            let input = egui::RawInput {
+                screen_rect: Some(Rect::from_min_size(Pos2::ZERO, Vec2::new(640.0, 320.0))),
+                ..Default::default()
+            };
+            ctx.run_ui(input, |ui| {
+                let menu = egui::Panel::top("menu").show(ui, |ui| ui.set_min_height(64.0));
+                let below_menu = ui.available_rect_before_wrap();
+                let settings = machine_settings_window(below_menu)
+                    .show(ui.ctx(), |ui| {
+                        ui.add_space(400.0);
+                        ui.label("Save");
+                    })
+                    .unwrap();
+                assert!(settings.response.rect.top() >= menu.response.rect.bottom());
+                assert!(settings.response.rect.bottom() <= below_menu.bottom());
+            }).drop_without_applying_deltas();
+        }
+    }
+
+    #[test]
+    fn oversized_material_test_replacement_preserves_saved_linked_design() {
+        let mut app = headless_app();
+        app.settings_load_failed = true; // Keep recent-file updates out of the user config.
+        let svg = fixture("circles_line.svg");
+        app.link_file(svg.clone(), svg);
+        assert!(!app.project.objects.is_empty());
+
+        let path = std::env::temp_dir().join(format!(
+            "rigelcut-material-test-replace-{}.{}",
+            std::process::id(),
+            Project::EXTENSION
+        ));
+        app.project.save(&path).unwrap();
+        app.mark_clean();
+        app.open_any(path.clone());
+        let link_seen = app.link_seen;
+        assert!(link_seen.is_some());
+        assert_eq!(app.project_path.as_ref(), Some(&path));
+        let before = serde_json::to_vec(&app.project).unwrap();
+
+        app.test_clear = true;
+        app.test_autoplace = false;
+        app.settings.bed_width = app.test.size().0 / 2.0;
+        app.add_test_to_design();
+        std::fs::remove_file(&path).unwrap();
+
+        let (message, is_error, _) = app.message.as_ref().unwrap();
+        assert!(*is_error && message.contains("does not fit"), "{message}");
+        assert_eq!((&app.project_path, app.link_seen), (&Some(path), link_seen));
+        assert_eq!(serde_json::to_vec(&app.project).unwrap(), before);
+        assert!(!app.is_dirty());
+    }
+
+    #[test]
+    fn material_test_opens_below_top_panel() {
+        let ctx = egui::Context::default();
+        for _ in 0..2 {
+            let input = egui::RawInput {
+                screen_rect: Some(Rect::from_min_size(Pos2::ZERO, Vec2::new(640.0, 320.0))),
+                ..Default::default()
+            };
+            ctx.run_ui(input, |ui| {
+                let menu = egui::Panel::top("menu").show(ui, |ui| ui.set_min_height(64.0));
+                let below_menu = ui.available_rect_before_wrap();
+                let material_test = material_test_window(below_menu)
+                    .show(ui.ctx(), |ui| {
+                        ui.add_space(400.0);
+                        ui.label("Add to design");
+                    })
+                    .unwrap();
+                assert!(material_test.response.rect.top() >= menu.response.rect.bottom());
+                assert!(material_test.response.rect.bottom() <= below_menu.bottom());
+            })
+            .drop_without_applying_deltas();
+        }
+    }
+
+    #[test]
+    fn svg_fill_does_not_reuse_a_drawn_line_layer() {
+        let mut project = Project::default();
+        let line = shape_layer(&mut project, None);
+        let json = serde_json::to_string(&project).unwrap();
+        let mut project = serde_json::from_str::<Project>(&json).unwrap();
+        let svg = r#"<svg xmlns="http://www.w3.org/2000/svg" width="50" height="50">
+            <rect width="10" height="10" fill="black"/>
+        </svg>"#;
+        import::import_svg_str(&mut project, svg, 0.01).unwrap();
+
+        let fill = project.objects[0].layer;
+        assert_ne!(fill, line);
+        assert_eq!(project.layer(fill).unwrap().mode, LayerMode::Fill);
+    }
+
+    #[test]
+    fn drawn_shape_uses_active_fill_layer() {
+        let mut project = Project::default();
+        let color = [255, 0, 0];
+        project.layer_for_color(color, LayerMode::Line);
+        let fill = project.layer_for_color(color, LayerMode::Fill);
+
+        assert_eq!(shape_layer(&mut project, Some(fill)), fill);
+        assert_eq!(project.layers.len(), 2);
+    }
+
+    #[test]
+    fn exit_during_job_logs_disconnected_not_stopped() {
+        let dir = std::env::temp_dir().join(format!("fluidfire-exit-log-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        let log_path = dir.join("jobs.jsonl");
+        let (tx, rx) = std::sync::mpsc::channel();
+        let (_ev_tx, ev_rx) = std::sync::mpsc::channel();
+        let job = JobRun {
+            name: "Job".into(),
+            done: 10,
+            total: 100,
+            started: Instant::now(),
+            estimate: 30.0,
+            log: Some(JobStart::new(&Project::default(), "box.svg".into(), "USB", 30.0)),
+        };
+
+        finish_job_on_exit(Some(job), &ev_rx, Some(&log_path), &tx);
+
+        assert!(matches!(rx.try_recv(), Ok(DevCmd::Disconnect)));
+        let rows = joblog::read_all(&log_path).unwrap();
+        assert_eq!(rows.len(), 1);
+        assert_eq!(rows[0].result, "disconnected");
+
+        // Exiting after a confirmed stop (no active job) writes no second record.
+        finish_job_on_exit(None, &ev_rx, Some(&log_path), &tx);
+        assert!(matches!(rx.try_recv(), Ok(DevCmd::Disconnect)));
+        assert_eq!(joblog::read_all(&log_path).unwrap().len(), 1);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn exit_preserves_queued_confirmed_stop() {
+        let dir = std::env::temp_dir().join(format!("fluidfire-exit-stop-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        let log_path = dir.join("jobs.jsonl");
+        let (tx, rx) = std::sync::mpsc::channel();
+        let (ev_tx, ev_rx) = std::sync::mpsc::channel();
+        ev_tx.send(DevEvent::JobFinished { ok: false, msg: "Job stopped".into() }).unwrap();
+        let job = JobRun {
+            name: "Job".into(),
+            done: 10,
+            total: 100,
+            started: Instant::now(),
+            estimate: 30.0,
+            log: Some(JobStart::new(&Project::default(), "box.svg".into(), "USB", 30.0)),
+        };
+
+        finish_job_on_exit(Some(job), &ev_rx, Some(&log_path), &tx);
+
+        assert!(matches!(rx.try_recv(), Ok(DevCmd::Disconnect)));
+        let rows = joblog::read_all(&log_path).unwrap();
+        assert_eq!(rows.len(), 1);
+        assert_eq!(rows[0].result, "stopped");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+}

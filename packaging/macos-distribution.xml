@@ -1,0 +1,15 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<installer-gui-script minSpecVersion="2">
+    <title>RigelCut</title>
+    <welcome file="macos-welcome.html"/>
+    <conclusion file="macos-conclusion.html"/>
+    <options customize="never" hostArchitectures="@HOST_ARCHITECTURES@"/>
+    <domains enable_anywhere="false" enable_currentUserHome="true" enable_localSystem="false"/>
+    <choices-outline>
+        <line choice="rigelcut"/>
+    </choices-outline>
+    <choice id="rigelcut" visible="false">
+        <pkg-ref id="io.github.elektron2s.rigelcut"/>
+    </choice>
+    <pkg-ref id="io.github.elektron2s.rigelcut">rigelcut-component.pkg</pkg-ref>
+</installer-gui-script>

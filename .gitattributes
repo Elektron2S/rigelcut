@@ -1,0 +1,2 @@
+tests/golden/*.gcode text eol=lf
+tests/fixtures/*.rcut text eol=lf

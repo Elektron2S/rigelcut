@@ -1,0 +1,11 @@
+<svg xmlns="http://www.w3.org/2000/svg" width="90mm" height="60mm" viewBox="0 0 90 60">
+  <!-- stroked circles of different radii (concentric and separate) -->
+  <g fill="none" stroke="#0000ff" stroke-width="0.2">
+    <circle cx="30" cy="30" r="25"/>
+    <circle cx="30" cy="30" r="15"/>
+    <circle cx="30" cy="30" r="5"/>
+    <circle cx="72" cy="15" r="10"/>
+    <circle cx="72" cy="45" r="3"/>
+    <circle cx="82" cy="45" r="1.5"/>
+  </g>
+</svg>

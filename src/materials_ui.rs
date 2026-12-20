@@ -1,0 +1,372 @@
+//! egui widgets for the material library: the "Apply preset" combo, the
+//! "Save as preset" name prompt (with overwrite confirmation) and the
+//! "Manage presets" window. Kept apart from `app.rs` so the main window only
+//! needs a few call sites.
+
+use eframe::egui::{self, RichText};
+
+use crate::materials::{ImportPlan, MaterialStore, Preset};
+use crate::model::LayerMode;
+
+/// What the caller should show in the status bar.
+pub enum Notice {
+    Info(String),
+    Error(String),
+}
+
+struct SaveDialog {
+    preset: Preset,
+    name: String,
+    /// Set when the name is taken: ask before replacing.
+    confirm_overwrite: bool,
+    focus: bool,
+}
+
+/// An import with conflicts, waiting for the user's choices.
+struct PendingImport {
+    source: String,
+    plan: ImportPlan,
+    /// Per conflict: replace the existing preset (true) or keep it.
+    replace: Vec<bool>,
+}
+
+pub struct PresetsUi {
+    pending: Option<PendingImport>,
+    pub store: MaterialStore,
+    save: Option<SaveDialog>,
+    manage_open: bool,
+    /// (preset being renamed, edit buffer)
+    renaming: Option<(String, String)>,
+    confirm_delete: Option<String>,
+    /// Cell picked in the material test dialog (row, column), 1-based.
+    pub test_cell: (usize, usize),
+}
+
+impl PresetsUi {
+    pub fn new(store: MaterialStore) -> Self {
+        PresetsUi { store, pending: None, save: None, manage_open: false, renaming: None, confirm_delete: None, test_cell: (1, 1) }
+    }
+
+    /// Open the name prompt for saving `preset` (its name is the suggestion).
+    pub fn begin_save(&mut self, preset: Preset) {
+        let name = preset.name.clone();
+        self.save = Some(SaveDialog { preset, name, confirm_overwrite: false, focus: true });
+    }
+
+    /// "Apply preset" combo for a layer of `mode`. Presets of that mode are listed
+    /// first. Returns the preset the user picked.
+    pub fn apply_combo(&mut self, ui: &mut egui::Ui, mode: LayerMode) -> Option<Preset> {
+        let mut picked = None;
+        let mut manage = false;
+        egui::ComboBox::from_id_salt("apply_preset").selected_text("Apply preset").width(130.0).show_ui(ui, |ui| {
+            ui.set_min_width(260.0);
+            let list = self.store.ordered_for(mode);
+            if list.is_empty() {
+                ui.weak("No presets yet – use “Save as preset…”");
+            }
+            let mut others_header = false;
+            for p in list {
+                if p.mode != mode && !others_header {
+                    others_header = true;
+                    ui.separator();
+                    ui.weak("Other modes (switches the layer mode)");
+                }
+                if ui.selectable_label(false, &p.name).on_hover_text(p.summary()).clicked() {
+                    picked = Some(p.clone());
+                }
+            }
+            ui.separator();
+            if ui.selectable_label(false, "Manage presets…").clicked() {
+                manage = true;
+            }
+        });
+        if manage {
+            self.manage_open = true;
+        }
+        picked
+    }
+
+    /// Open the "Manage presets" window.
+    pub fn open_manager(&mut self) {
+        self.manage_open = true;
+    }
+
+    /// Merge presets read from `source` into the library. Without conflicts
+    /// (same name, different settings) this happens now and the notice is
+    /// returned; otherwise a dialog asks first and the notice comes later from
+    /// [`PresetsUi::windows`].
+    pub fn import(&mut self, presets: Vec<Preset>, source: &str) -> Option<Notice> {
+        let plan = self.store.plan_import(presets);
+        if plan.conflicts.is_empty() {
+            return Some(self.finish_import(plan, &[], source));
+        }
+        let replace = vec![false; plan.conflicts.len()];
+        self.pending = Some(PendingImport { source: source.to_string(), plan, replace });
+        None
+    }
+
+    fn finish_import(&mut self, plan: ImportPlan, replace: &[bool], source: &str) -> Notice {
+        let r = self.store.apply_import(plan, replace);
+        let mut parts = Vec::new();
+        for (n, what) in [(r.added, "added"), (r.replaced, "replaced"), (r.kept, "kept"), (r.unchanged, "unchanged")] {
+            if n > 0 {
+                parts.push(format!("{n} {what}"));
+            }
+        }
+        if r.added + r.replaced == 0 {
+            return Notice::Info(format!("No changes from {source}: {}", parts.join(", ")));
+        }
+        self.persist(format!("Loaded presets from {source}: {}", parts.join(", ")))
+    }
+
+    fn import_window(&mut self, ctx: &egui::Context) -> Option<Notice> {
+        let p = self.pending.as_mut()?;
+        let (mut apply, mut cancel) = (false, false);
+        let modal = egui::Modal::new(egui::Id::unique("import_conflicts")).show(ctx, |ui| {
+            ui.set_width(520.0);
+            ui.heading("Presets already in your library");
+            let n = p.plan.conflicts.len();
+            ui.label(format!("{n} preset(s) in {} have the same name as one of yours but different settings. Choose what to do with each.", p.source));
+            let mut extra = Vec::new();
+            if !p.plan.added.is_empty() {
+                extra.push(format!("{} new preset(s) will be added", p.plan.added.len()));
+            }
+            if p.plan.unchanged > 0 {
+                extra.push(format!("{} identical preset(s) need nothing", p.plan.unchanged));
+            }
+            if !extra.is_empty() {
+                ui.weak(extra.join("; "));
+            }
+            ui.horizontal(|ui| {
+                if ui.button("Keep all").clicked() {
+                    p.replace.iter_mut().for_each(|r| *r = false);
+                }
+                if ui.button("Replace all").clicked() {
+                    p.replace.iter_mut().for_each(|r| *r = true);
+                }
+            });
+            ui.separator();
+            egui::ScrollArea::vertical().max_height(340.0).auto_shrink([false, true]).show(ui, |ui| {
+                for (i, c) in p.plan.conflicts.iter().enumerate() {
+                    ui.group(|ui| {
+                        ui.set_width(ui.available_width());
+                        ui.label(RichText::new(&c.existing.name).strong());
+                        for d in &c.diffs {
+                            ui.label(format!("{}: {} → {}", d.field, d.from, d.to));
+                        }
+                        ui.horizontal(|ui| {
+                            ui.radio_value(&mut p.replace[i], false, "Keep existing");
+                            ui.radio_value(&mut p.replace[i], true, "Replace with imported");
+                        });
+                    });
+                }
+            });
+            ui.separator();
+            ui.horizontal(|ui| {
+                if ui.button(RichText::new("Apply").strong()).clicked() {
+                    apply = true;
+                }
+                if ui.button("Cancel").clicked() {
+                    cancel = true;
+                }
+            });
+        });
+        if modal.should_close() {
+            cancel = true;
+        }
+        if apply && let Some(p) = self.pending.take() {
+            return Some(self.finish_import(p.plan, &p.replace, &p.source));
+        }
+        if cancel {
+            self.pending = None;
+            return Some(Notice::Info("Preset import cancelled".into()));
+        }
+        None
+    }
+
+    fn persist(&self, ok: String) -> Notice {
+        match self.store.save() {
+            Ok(()) => Notice::Info(ok),
+            Err(e) => Notice::Error(format!("Could not save material library: {e}")),
+        }
+    }
+
+    /// Draw the save prompt and manager windows if open.
+    pub fn windows(&mut self, ctx: &egui::Context) -> Option<Notice> {
+        let mut notice = None;
+        if self.save.is_some() {
+            notice = self.save_window(ctx);
+        }
+        if self.manage_open {
+            notice = self.manage_window(ctx).or(notice);
+        }
+        if self.pending.is_some() {
+            notice = self.import_window(ctx).or(notice);
+        }
+        notice
+    }
+
+    fn save_window(&mut self, ctx: &egui::Context) -> Option<Notice> {
+        let mut commit = false;
+        let mut cancel = false;
+        let d = self.save.as_mut()?;
+        let modal = egui::Modal::new(egui::Id::unique("save_preset")).show(ctx, |ui| {
+            ui.heading("Save as preset");
+            ui.label(RichText::new(d.preset.summary()).weak());
+            let r = ui.horizontal(|ui| {
+                ui.label("Name");
+                ui.add(egui::TextEdit::singleline(&mut d.name).hint_text("e.g. 3 mm plywood – cut").desired_width(260.0))
+            });
+            let edit = r.inner;
+            if d.focus {
+                edit.request_focus();
+                d.focus = false;
+            }
+            if edit.changed() {
+                d.confirm_overwrite = false;
+            }
+            let name = d.name.trim().to_string();
+            let taken = self.store.find(&name).map(|i| self.store.presets[i].name.clone());
+            let enter = edit.lost_focus() && ui.input(|i| i.key_pressed(egui::Key::Enter));
+            if d.confirm_overwrite {
+                ui.label(
+                    RichText::new(format!("A preset named “{}” already exists. Replace it?", taken.as_deref().unwrap_or(&name)))
+                        .color(egui::Color32::from_rgb(220, 120, 0)),
+                );
+                ui.horizontal(|ui| {
+                    if ui.button(RichText::new("Replace").strong()).clicked() || enter {
+                        commit = true;
+                    }
+                    if ui.button("Cancel").clicked() {
+                        cancel = true;
+                    }
+                });
+            } else {
+                ui.horizontal(|ui| {
+                    let ok = ui.add_enabled(!name.is_empty(), egui::Button::new(RichText::new("Save").strong())).clicked()
+                        || (enter && !name.is_empty());
+                    if ok {
+                        if taken.is_some() { d.confirm_overwrite = true } else { commit = true }
+                    }
+                    if ui.button("Cancel").clicked() {
+                        cancel = true;
+                    }
+                });
+            }
+        });
+        if cancel || (modal.should_close() && !commit) {
+            self.save = None;
+            return None;
+        }
+        if commit {
+            let d = self.save.take()?;
+            let mut p = d.preset;
+            p.name = d.name.trim().to_string();
+            let name = p.name.clone();
+            let replaced = self.store.upsert(p);
+            return Some(self.persist(if replaced { format!("Preset “{name}” replaced") } else { format!("Preset “{name}” saved") }));
+        }
+        None
+    }
+
+    fn manage_window(&mut self, ctx: &egui::Context) -> Option<Notice> {
+        let mut open = true;
+        let mut notice = None;
+        let mut start_rename: Option<String> = None;
+        let mut finish_rename = false;
+        let mut cancel_rename = false;
+        let mut ask_delete: Option<String> = None;
+        let mut do_delete = false;
+        let mut cancel_delete = false;
+        egui::Window::new("Material presets").resizable(true).default_width(420.0).open(&mut open).show(ctx, |ui| {
+            if let Some(path) = &self.store.path {
+                ui.weak(format!("Stored in {}", path.display()));
+            }
+            if self.store.presets.is_empty() {
+                ui.label("No presets yet. Use “Save as preset…” in the layer settings or the material test generator.");
+            }
+            egui::ScrollArea::vertical().max_height(360.0).show(ui, |ui| {
+                egui::Grid::new("presets_grid").striped(true).num_columns(3).show(ui, |ui| {
+                    let mut names: Vec<String> = self.store.presets.iter().map(|p| p.name.clone()).collect();
+                    names.sort_by_key(|n| n.to_lowercase());
+                    for name in names {
+                        let Some(i) = self.store.find(&name) else { continue };
+                        let p = &self.store.presets[i];
+                        match &mut self.renaming {
+                            Some((old, buf)) if *old == name => {
+                                let r = ui.text_edit_singleline(buf);
+                                if r.lost_focus() && ui.input(|i| i.key_pressed(egui::Key::Enter)) {
+                                    finish_rename = true;
+                                }
+                                ui.weak(p.summary());
+                                ui.horizontal(|ui| {
+                                    if ui.small_button("OK").clicked() {
+                                        finish_rename = true;
+                                    }
+                                    if ui.small_button("Cancel").clicked() {
+                                        cancel_rename = true;
+                                    }
+                                });
+                            }
+                            _ => {
+                                ui.label(&p.name);
+                                ui.weak(p.summary());
+                                ui.horizontal(|ui| {
+                                    if self.confirm_delete.as_deref() == Some(name.as_str()) {
+                                        if ui.small_button(RichText::new("Delete!").color(egui::Color32::from_rgb(220, 60, 60))).clicked() {
+                                            do_delete = true;
+                                        }
+                                        if ui.small_button("Keep").clicked() {
+                                            cancel_delete = true;
+                                        }
+                                    } else {
+                                        if ui.small_button("Rename").clicked() {
+                                            start_rename = Some(name.clone());
+                                        }
+                                        if ui.small_button("Delete").clicked() {
+                                            ask_delete = Some(name.clone());
+                                        }
+                                    }
+                                });
+                            }
+                        }
+                        ui.end_row();
+                    }
+                });
+            });
+        });
+        if let Some(n) = start_rename {
+            self.renaming = Some((n.clone(), n));
+            self.confirm_delete = None;
+        }
+        if cancel_rename {
+            self.renaming = None;
+        }
+        if finish_rename && let Some((old, new)) = self.renaming.clone() {
+            match self.store.rename(&old, &new) {
+                Ok(()) => {
+                    self.renaming = None;
+                    notice = Some(self.persist(format!("Renamed “{old}” to “{}”", new.trim())));
+                }
+                Err(e) => notice = Some(Notice::Error(format!("Cannot rename: {e}"))),
+            }
+        }
+        if let Some(n) = ask_delete {
+            self.confirm_delete = Some(n);
+            self.renaming = None;
+        }
+        if cancel_delete {
+            self.confirm_delete = None;
+        }
+        if do_delete && let Some(n) = self.confirm_delete.take() {
+            self.store.delete(&n);
+            notice = Some(self.persist(format!("Deleted preset “{n}”")));
+        }
+        if !open {
+            self.manage_open = false;
+            self.renaming = None;
+            self.confirm_delete = None;
+        }
+        notice
+    }
+}

@@ -1,0 +1,5 @@
+<svg xmlns="http://www.w3.org/2000/svg" width="120mm" height="30mm" viewBox="0 0 120 30">
+  <!-- two filled shapes far apart on the same scan rows -->
+  <rect x="5" y="5" width="20" height="20" fill="#000000"/>
+  <circle cx="105" cy="15" r="10" fill="#000000"/>
+</svg>

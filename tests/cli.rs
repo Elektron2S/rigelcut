@@ -1,0 +1,147 @@
+use std::fs;
+use std::path::Path;
+use std::process::Command;
+
+use rigelcut::geom::{Affine, P};
+use rigelcut::model::{Layer, LayerMode, ObjKind, Object, PathData, Project};
+
+#[test]
+fn help_flags_print_usage_to_stdout_and_succeed() {
+    for flag in ["--help", "-h"] {
+        let output = Command::new(env!("CARGO_BIN_EXE_rigelcut"))
+            .arg(flag)
+            .output()
+            .expect("run rigelcut");
+        assert_eq!(output.status.code(), Some(0), "{flag}");
+        assert!(output.stdout.starts_with(b"usage: rigelcut"), "{flag}");
+        assert!(String::from_utf8_lossy(&output.stdout).contains("compatible with FluidNC and GRBL"), "{flag}");
+        assert!(output.stderr.is_empty(), "{flag}");
+    }
+}
+
+#[test]
+fn malformed_export_prints_usage_to_stderr_and_exits_with_code_2() {
+    let output = Command::new(env!("CARGO_BIN_EXE_rigelcut"))
+        .arg("--export")
+        .output()
+        .expect("run rigelcut");
+    assert_eq!(output.status.code(), Some(2));
+    assert!(output.stdout.is_empty());
+    assert!(output.stderr.starts_with(b"usage: rigelcut"));
+}
+
+#[cfg(target_os = "linux")]
+#[test]
+fn corrupt_settings_fails_export_instead_of_resetting_to_defaults() {
+    let dir = std::env::temp_dir().join(format!("fluidfire-cli-corrupt-settings-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&dir);
+    let cfg_dir = dir.join("config");
+    let settings_dir = cfg_dir.join("rigelcut");
+    std::fs::create_dir_all(&settings_dir).unwrap();
+
+    let settings_path = settings_dir.join("settings.json");
+    let corrupt = "{ corrupt settings";
+    std::fs::write(&settings_path, corrupt).unwrap();
+
+    let svg = dir.join("box.svg");
+    std::fs::write(
+        &svg,
+        r#"<svg xmlns="http://www.w3.org/2000/svg" width="10mm" height="10mm"><rect x="1" y="1" width="8" height="8" fill="none" stroke="black"/></svg>"#,
+    )
+    .unwrap();
+    let out = dir.join("out.gcode");
+
+    let fail = Command::new(env!("CARGO_BIN_EXE_rigelcut"))
+        .env("XDG_CONFIG_HOME", &cfg_dir)
+        .args(["--export", out.to_str().unwrap(), svg.to_str().unwrap()])
+        .output()
+        .expect("run rigelcut --export");
+    assert_eq!(fail.status.code(), Some(1));
+    let stderr = String::from_utf8_lossy(&fail.stderr);
+    assert!(stderr.contains("parsing settings"), "stderr was: {stderr}");
+    assert!(!out.exists(), "export must not write output when settings fail to load");
+    assert_eq!(std::fs::read_to_string(&settings_path).unwrap(), corrupt, "corrupt settings must stay untouched");
+
+    // --default-settings bypasses the corrupt file and still leaves it untouched
+    let ok = Command::new(env!("CARGO_BIN_EXE_rigelcut"))
+        .env("XDG_CONFIG_HOME", &cfg_dir)
+        .args(["--export", out.to_str().unwrap(), "--default-settings", svg.to_str().unwrap()])
+        .output()
+        .expect("run rigelcut --export --default-settings");
+    assert_eq!(ok.status.code(), Some(0), "stderr: {}", String::from_utf8_lossy(&ok.stderr));
+    assert!(out.exists());
+    assert_eq!(std::fs::read_to_string(&settings_path).unwrap(), corrupt);
+
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn headless_export_writes_gcode_from_svg() {
+    let dir = std::env::temp_dir().join(format!("fluidfire-cli-export-{}", std::process::id()));
+    fs::create_dir(&dir).expect("create export directory");
+    let output_path = dir.join("job.gcode");
+    let fixture =
+        Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/fixtures/nested_squares_line.svg");
+    let output = Command::new(env!("CARGO_BIN_EXE_rigelcut"))
+        .arg("--export")
+        .arg(&output_path)
+        .arg("--default-settings")
+        .arg(fixture)
+        .output()
+        .expect("run rigelcut");
+    assert_eq!(
+        output.status.code(),
+        Some(0),
+        "{}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+
+    let gcode = fs::read_to_string(&output_path).expect("read exported G-code");
+    fs::remove_dir_all(&dir).expect("remove export directory");
+    assert!(gcode.starts_with("; RigelCut job\nG21\nG90\n"));
+    assert!(gcode.lines().any(|line| line.starts_with("G1 X")));
+    assert!(gcode.lines().any(|line| line == "M5"));
+}
+
+#[test]
+fn headless_export_warns_when_large_cut_layer_skips_lead_in_and_overcut() {
+    let dir = std::env::temp_dir().join(format!("rigelcut-cli-large-cut-{}", std::process::id()));
+    fs::create_dir_all(&dir).expect("create export directory");
+    let input = dir.join("large-cut.rcut");
+    let output_path = dir.join("job.gcode");
+    let mut layer = Layer::with_mode(0, [0, 0, 0], LayerMode::Line);
+    layer.name = "Large cut".into();
+    layer.lead_in = 0.5;
+    layer.overcut = 0.5;
+    let paths = (0..4_001)
+        .map(|i| {
+            let x = (i % 64) as f64 * 3.0;
+            let y = (i / 64) as f64 * 3.0;
+            PathData {
+                pts: vec![P::new(x, y), P::new(x + 1.0, y), P::new(x + 1.0, y + 1.0), P::new(x, y + 1.0), P::new(x, y)],
+                closed: true,
+            }
+        })
+        .collect();
+    Project {
+        layers: vec![layer],
+        objects: vec![Object { id: 1, layer: 0, transform: Affine::IDENTITY, kind: ObjKind::Vector(paths), link_base: None }],
+        next_id: 1,
+        ..Project::default()
+    }
+    .save(&input)
+    .expect("save large cut fixture");
+    let output = Command::new(env!("CARGO_BIN_EXE_rigelcut"))
+        .arg("--export")
+        .arg(&output_path)
+        .arg("--default-settings")
+        .arg(&input)
+        .output()
+        .expect("run rigelcut");
+    let stderr = String::from_utf8_lossy(&output.stderr);
+    let wrote_gcode = output_path.is_file();
+    fs::remove_dir_all(&dir).expect("remove export directory");
+    assert_eq!(output.status.code(), Some(0), "{stderr}");
+    assert!(wrote_gcode);
+    assert!(stderr.contains("warning: Layer \"Large cut\": skipped lead-in and overcut (4001 prepared paths; limit 4000)."), "{stderr}");
+}

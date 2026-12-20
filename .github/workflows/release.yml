@@ -1,0 +1,215 @@
+name: Release
+
+# Push a tag like v0.3.0 (matching the version in Cargo.toml) to build the
+# Linux, Windows and macOS installers, then publish them together.
+# Run manually to build packages without publishing.
+on:
+  push:
+    tags: ['v*']
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+env:
+  CARGO_TERM_COLOR: always
+  # Oldest glibc the installer must run on (Debian 10 / RHEL 8 and newer)
+  MAX_GLIBC: '2.28'
+
+jobs:
+  linux:
+    name: Build Linux installer
+    runs-on: ubuntu-latest
+    # Build on an old distro so the program links against its old glibc and
+    # libudev. Linking a new runner's libudev pulls in newer glibc symbols,
+    # which an old-glibc cross build can't satisfy.
+    container: debian:10
+    steps:
+      - name: Install build tools
+        run: |
+          # Debian 10 is archived: point apt at archive.debian.org
+          printf '%s\n' \
+            'deb http://archive.debian.org/debian buster main' \
+            'deb http://archive.debian.org/debian-security buster/updates main' \
+            > /etc/apt/sources.list
+          apt-get -o Acquire::Check-Valid-Until=false update
+          apt-get install -y --no-install-recommends \
+            ca-certificates curl git build-essential pkg-config libudev-dev
+
+      - uses: actions/checkout@v4
+
+      - name: Check tag matches Cargo.toml version
+        if: github.event_name == 'push' && github.ref_type == 'tag'
+        run: |
+          version=$(sed -n 's/^version *= *"\(.*\)"/\1/p' Cargo.toml | head -1)
+          if [ "${GITHUB_REF_NAME#v}" != "$version" ]; then
+            echo "::error::Tag $GITHUB_REF_NAME does not match Cargo.toml version $version"
+            exit 1
+          fi
+
+      - uses: dtolnay/rust-toolchain@stable
+
+      - uses: Swatinem/rust-cache@v2
+
+      - name: Test
+        run: cargo test --locked
+
+      - name: Build installer
+        env:
+          NO_ZIG: '1' # native build: this container already has the old glibc
+        run: packaging/make-installer.sh
+
+      - name: Check minimum glibc
+        run: |
+          need=$(objdump -T target/release/rigelcut | grep -o 'GLIBC_[0-9.]*' | sort -uV | tail -1 | cut -d_ -f2)
+          echo "needs glibc $need"
+          if [ "$(printf '%s\n%s\n' "$need" "$MAX_GLIBC" | sort -V | tail -1)" != "$MAX_GLIBC" ]; then
+            echo "::error::binary needs glibc $need, newer than $MAX_GLIBC"
+            exit 1
+          fi
+
+      - name: Test Linux installer
+        run: bash tests/check_linux_installer.sh dist/*.run
+
+      - uses: actions/upload-artifact@v4
+        with:
+          name: linux-x86_64
+          path: dist/*.run
+          if-no-files-found: error
+
+  native:
+    name: Package ${{ matrix.platform }}
+    runs-on: ${{ matrix.os }}
+    env:
+      PACKAGE_REF: ${{ github.ref_type == 'tag' && github.ref_name || 'preview' }}
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - os: windows-latest
+            platform: windows-x86_64
+          - os: macos-latest
+            platform: macos-arm64
+          - os: macos-15-intel
+            platform: macos-x86_64
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+      - uses: Swatinem/rust-cache@v2
+
+      - name: Test
+        run: cargo test --locked
+
+      - name: Build release binary
+        run: cargo build --locked --release
+
+      - name: Stage Windows installer files
+        if: runner.os == 'Windows'
+        shell: pwsh
+        run: |
+          New-Item -ItemType Directory -Force -Path dist, stage/inkscape | Out-Null
+          Copy-Item target/release/rigelcut.exe stage/
+          Copy-Item LICENSE, LICENSING.md, THIRD_PARTY_NOTICES.md stage/
+          Copy-Item inkscape/rigelcut_send.inx, inkscape/rigelcut_send.py stage/inkscape/
+
+      - name: Build Windows setup wizard
+        if: runner.os == 'Windows'
+        shell: pwsh
+        run: |
+          choco install innosetup --version 6.5.4 --yes --no-progress
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          $version = (Select-String -Path Cargo.toml -Pattern '^version\s*=\s*"([^"]+)"' | Select-Object -First 1).Matches[0].Groups[1].Value
+          $name = "RigelCut-$($env:PACKAGE_REF.TrimStart('v'))-${{ matrix.platform }}-setup"
+          & "${env:ProgramFiles(x86)}\Inno Setup 6\ISCC.exe" "/DVersion=$version" "/DPackageName=$name" packaging/windows.iss
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+
+      - name: Test Windows setup wizard payload
+        if: runner.os == 'Windows'
+        shell: pwsh
+        run: |
+          $setup = Get-Item dist/*-setup.exe
+          $install = Start-Process -FilePath $setup.FullName -ArgumentList '/VERYSILENT', '/SUPPRESSMSGBOXES', '/NORESTART' -PassThru -Wait
+          if ($install.ExitCode -ne 0) { throw "Installer exited with $($install.ExitCode)" }
+          $exe = Join-Path $env:LOCALAPPDATA 'RigelCut\rigelcut.exe'
+          $ext = Join-Path $env:APPDATA 'inkscape\extensions\rigelcut'
+          foreach ($file in $exe, "$ext\rigelcut_send.inx", "$ext\rigelcut_send.py") {
+            if (-not (Test-Path -LiteralPath $file -PathType Leaf)) { throw "Installer did not create $file" }
+          }
+          foreach ($file in 'LICENSE', 'LICENSING.md', 'THIRD_PARTY_NOTICES.md') {
+            $installed = Join-Path (Split-Path $exe) $file
+            if ((Get-FileHash $file).Hash -ne (Get-FileHash $installed).Hash) { throw "Installer did not preserve $file" }
+          }
+          $command = (Get-Item 'HKCU:\Software\Classes\rigelcut\shell\open\command').GetValue('')
+          if ($command -ne ('"{0}" "%1"' -f $exe)) { throw "Installer did not register the correct URL handler" }
+
+      - name: Stage macOS app bundle
+        if: runner.os == 'macOS'
+        shell: bash
+        run: |
+          cargo install --locked cargo-bundle --version 0.12.0
+          cargo bundle --release --format osx --binary-path target/release/rigelcut
+          app=target/release/bundle/osx/RigelCut.app
+          plutil -lint "$app/Contents/Info.plist"
+          lipo "$app/Contents/MacOS/rigelcut" -verify_arch "$(uname -m)"
+          mkdir -p dist stage/inkscape
+          ditto "$app" stage/RigelCut.app
+          mkdir -p stage/RigelCut.app/Contents/Resources
+          cp LICENSE LICENSING.md THIRD_PARTY_NOTICES.md stage/RigelCut.app/Contents/Resources/
+          cp inkscape/rigelcut_send.{inx,py} stage/inkscape/
+
+      - name: Build macOS setup wizard
+        if: runner.os == 'macOS'
+        shell: bash
+        run: |
+          version=$(sed -n 's/^version *= *"\(.*\)"/\1/p' Cargo.toml | head -1)
+          pkg="dist/RigelCut-${PACKAGE_REF#v}-${{ matrix.platform }}.pkg"
+          bash packaging/make-macos-installer.sh stage "$version" "$pkg"
+          pkgutil --expand-full "$pkg" expanded
+          xmllint --noout expanded/Distribution
+          payload=expanded/rigelcut-component.pkg/Payload
+          ext="$payload/Library/Application Support/org.inkscape.Inkscape/config/inkscape/extensions/rigelcut"
+          test -x "$payload/Applications/RigelCut.app/Contents/MacOS/rigelcut"
+          archs=$(lipo -archs "$payload/Applications/RigelCut.app/Contents/MacOS/rigelcut")
+          test "$(xmllint --xpath 'string(/installer-gui-script/options/@hostArchitectures)' expanded/Distribution)" = "${archs// /,}"
+          cmp inkscape/rigelcut_send.inx "$ext/rigelcut_send.inx"
+          cmp inkscape/rigelcut_send.py "$ext/rigelcut_send.py"
+          for file in LICENSE LICENSING.md THIRD_PARTY_NOTICES.md; do
+            cmp "$file" "$payload/Applications/RigelCut.app/Contents/Resources/$file"
+          done
+
+      - uses: actions/upload-artifact@v4
+        with:
+          name: ${{ matrix.platform }}
+          path: |
+            dist/*-setup.exe
+            dist/*.pkg
+          if-no-files-found: error
+
+  publish:
+    name: Publish release
+    if: github.event_name == 'push' && github.ref_type == 'tag'
+    needs: [linux, native]
+    runs-on: ubuntu-latest
+    permissions:
+      contents: write
+    steps:
+      - uses: actions/download-artifact@v4
+        with:
+          path: dist
+          merge-multiple: true
+
+      - name: Generate installer checksums
+        working-directory: dist
+        run: sha256sum -- *.run *-setup.exe *.pkg > SHA256SUMS
+
+      - name: Publish GitHub release
+        uses: softprops/action-gh-release@v2
+        with:
+          generate_release_notes: true
+          prerelease: ${{ contains(github.ref_name, '-') }}
+          files: |
+            dist/*.run
+            dist/*-setup.exe
+            dist/*.pkg
+            dist/SHA256SUMS
+          fail_on_unmatched_files: true
