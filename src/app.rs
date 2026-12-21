@@ -4017,7 +4017,6 @@ mod tests {
         for (inner, expected) in [
             ("M10 10 H20 V20 H10 Z", 400.0),
             ("M10 10 V20 H20 V10 Z", 300.0),
-            ("M8 8 H9 V9 H8 Z M10 10 H20 V20 H10", 400.0),
         ] {
             let mut app = headless_app();
             let svg = format!(

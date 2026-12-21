@@ -16,7 +16,7 @@
 //!   oriented (solid CCW, hole CW) and all regions are combined with the
 //!   non-zero rule, i.e. a point is inside the weld when it is inside at
 //!   least one object region.
-//! * **Open paths** are kept as-is unless implicitly closed by a nonzero fill.
+//! * **Open paths** are never changed.
 
 use i_overlay::core::fill_rule::FillRule;
 use i_overlay::float::simplify::SimplifyShape;
@@ -110,17 +110,15 @@ pub fn weld_with_fill_rules<'a>(objects: impl IntoIterator<Item = (&'a [PathData
     let mut oriented = Vec::new();
     let mut open = Vec::new();
     for (paths, nonzero_fill) in objects {
+        let loops: Vec<Vec<P>> = paths.iter().filter(|p| p.closed).filter_map(|p| clean_loop(&p.pts)).collect();
         if nonzero_fill {
             // Normalize this region before mixing it with others, so their
             // original winding directions cannot cancel one another.
-            let loops = paths.iter().filter(|p| p.pts.len() >= 3).map(|p| p.pts.clone()).collect();
             oriented.extend(union_oriented(loops));
-            open.extend(paths.iter().filter(|p| !p.closed && p.pts.len() < 3).cloned());
         } else {
-            let loops: Vec<Vec<P>> = paths.iter().filter(|p| p.closed).filter_map(|p| clean_loop(&p.pts)).collect();
             oriented.extend(orient_object(&loops));
-            open.extend(paths.iter().filter(|p| !p.closed).cloned());
         }
+        open.extend(paths.iter().filter(|p| !p.closed).cloned());
     }
     let mut out: Vec<PathData> = union_oriented(oriented)
         .into_iter()
@@ -391,6 +389,23 @@ mod tests {
         assert_eq!(out.len(), 2);
         assert_eq!(out[1].pts, line.pts);
         assert!(!out[1].closed);
+    }
+
+    #[test]
+    fn fill_rules_leave_overlapping_and_collinear_open_paths_alone() {
+        let nonzero = [
+            PathData { pts: vec![P::new(0.0, 0.0), P::new(10.0, 0.0), P::new(10.0, 10.0)], closed: false },
+            PathData { pts: vec![P::new(0.0, 1.0), P::new(5.0, 1.0), P::new(10.0, 1.0)], closed: false },
+        ];
+        let evenodd = [
+            PathData { pts: vec![P::new(5.0, 0.0), P::new(15.0, 0.0), P::new(15.0, 10.0)], closed: false },
+        ];
+        let out = weld_with_fill_rules([(&nonzero[..], true), (&evenodd[..], false)]);
+        assert_eq!(out.len(), 3, "{out:?}");
+        for (actual, original) in out.iter().zip(nonzero.iter().chain(&evenodd)) {
+            assert!(!actual.closed);
+            assert_eq!(actual.pts, original.pts);
+        }
     }
 
     #[test]
