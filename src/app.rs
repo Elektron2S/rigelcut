@@ -1436,6 +1436,11 @@ impl App {
         }
     }
 
+    fn set_work_origin(&mut self, at_head: bool) {
+        self.cancel_frame_preflight();
+        self.send(if at_head { "G10 L20 P1 X0 Y0" } else { "G10 L2 P1 X0 Y0" });
+    }
+
     fn confirm_start(&mut self, out: GenOutput, placement: JobPlacement, warning: Option<&str>) {
         let GenOutput { gcode: g, stats, notices, .. } = out;
         let mut warnings = Vec::new();
@@ -2633,10 +2638,10 @@ impl App {
             }
             ui.horizontal(|ui| {
                 if ui.button("Set origin here").on_hover_text("G10 L20 P1 X0 Y0").clicked() {
-                    self.send("G10 L20 P1 X0 Y0");
+                    self.set_work_origin(true);
                 }
                 if ui.button("Clear origin").on_hover_text("G10 L2 P1 X0 Y0 (work = machine coords)").clicked() {
-                    self.send("G10 L2 P1 X0 Y0");
+                    self.set_work_origin(false);
                 }
             });
         });
@@ -5248,6 +5253,23 @@ mod tests {
         assert!(app.job_gen.is_none());
         assert!(commands.try_recv().is_err());
         assert!(matches!(&app.message, Some((message, false, _)) if message == "Preparing frame cancelled"));
+    }
+
+    #[test]
+    fn work_origin_commands_cancel_frame_preflight_before_status_changes() {
+        for (at_head, command) in [(true, "G10 L20 P1 X0 Y0"), (false, "G10 L2 P1 X0 Y0")] {
+            let (mut app, commands) = prepared_start(StartFrom::Absolute);
+            app.pending_start = None;
+            app.prepare_motion(MotionAction::Frame);
+            app.set_work_origin(at_head);
+
+            let generation = app.job_gen.take().unwrap();
+            let result = generation.task.wait(app.rev);
+            assert!(matches!(result, Poll::Cancelled));
+            app.finish_job_gen(generation.purpose, result);
+            assert!(matches!(commands.try_recv(), Ok(DevCmd::Line(line)) if line == command));
+            assert!(matches!(commands.try_recv(), Err(std::sync::mpsc::TryRecvError::Empty)));
+        }
     }
 
     #[test]
