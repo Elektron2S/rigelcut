@@ -44,6 +44,9 @@ check_installed() {
   for file in README.md docs/README.md assets/rigelcut.svg CONTRIBUTING.md CLA.md LICENSE LICENSING.md THIRD_PARTY_NOTICES.md; do
     cmp "$file" "$HOME/.local/share/rigelcut/$file"
   done
+  for screenshot in workspace.png toolpath-preview.png; do
+    cmp "docs/screenshots/$screenshot" "$HOME/.local/share/rigelcut/docs/screenshots/$screenshot"
+  done
   cmp inkscape/rigelcut_send.inx "$HOME/.config/inkscape/extensions/rigelcut/rigelcut_send.inx"
   cmp inkscape/rigelcut_send.py "$HOME/.config/inkscape/extensions/rigelcut/rigelcut_send.py"
 }
@@ -93,3 +96,4 @@ printf 'Linux installer: Back, Cancel, unset USER, non-interactive install, Inks
 printf 'Linux installer: warns only when neither file picker is available\n'
 printf 'Linux installer: only explicit purge removes RigelCut settings\n'
 printf 'Linux installer: rebuilds a stale per-user icon cache on install and uninstall\n'
+printf 'Linux installer: includes both README screenshots\n'
