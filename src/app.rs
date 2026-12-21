@@ -1057,7 +1057,7 @@ impl App {
     }
 
     /// Collect finished background runs. Called once per frame.
-    fn poll_gen(&mut self, ctx: &egui::Context) {
+    fn poll_preview(&mut self) {
         if !self.show_preview {
             self.preview_task = None; // dropping cancels it
         }
@@ -1078,6 +1078,9 @@ impl App {
                 }
             }
         }
+    }
+
+    fn poll_gen(&mut self, ctx: &egui::Context) {
         if let Some(jg) = &self.job_gen {
             // A material-test file doesn't depend on the canvas, so edits never make it stale.
             let rev = if matches!(jg.purpose, JobPurpose::ExportTest(_)) { jg.task.rev } else { self.rev };
@@ -1085,6 +1088,7 @@ impl App {
             if !matches!(r, Poll::Pending) {
                 let purpose = self.job_gen.take().unwrap().purpose;
                 self.finish_job_gen(purpose, r);
+                ctx.request_repaint();
             }
         }
         if self.preview_task.is_some() || self.job_gen.is_some() {
@@ -1181,6 +1185,11 @@ impl App {
             }
             _ => {}
         }
+    }
+
+    fn update_generation(&mut self, ctx: &egui::Context) {
+        self.gen_progress_window(ctx);
+        self.poll_gen(ctx);
     }
 
     // ------------------------------------------------------------ editing
@@ -3983,7 +3992,7 @@ impl eframe::App for App {
         let ctx = ui.ctx().clone();
         self.poll_device();
         self.poll_ports();
-        self.poll_gen(&ctx);
+        self.poll_preview();
         self.poll_history_file();
         let msgs: Vec<ipc::Msg> = self.ipc.as_ref().map(|rx| rx.try_iter().collect()).unwrap_or_default();
         #[cfg(target_os = "macos")]
@@ -4034,7 +4043,7 @@ impl eframe::App for App {
         });
         self.windows(&ctx, below_menu);
         crate::uiutil::set_title_if_changed(&ctx, &self.window_title());
-        self.gen_progress_window(&ctx);
+        self.update_generation(&ctx);
         if self.machine.is_busy() || self.machine.is_connecting() || self.setup.is_some() {
             ctx.request_repaint_after(std::time::Duration::from_millis(250));
         }
@@ -5200,6 +5209,40 @@ mod tests {
             assert_eq!(app.pending_start.unwrap().warnings.is_empty(), fits);
             assert_eq!(matches!(commands.try_recv(), Ok(DevCmd::StartJob { .. })), fits);
         }
+    }
+
+    #[test]
+    fn cancel_click_wins_over_a_ready_frame() {
+        let (mut app, commands) = prepared_start(StartFrom::Absolute);
+        app.pending_start = None;
+        let placement = app.job_placement(app.project.output_bbox()).unwrap();
+        let (completed, ready) = std::sync::mpsc::channel();
+        let mut task = GenTask::spawn(app.rev, app.project.clone(), app.settings.clone(), JobOptions::default(), LIMITS, false, move || {
+            let _ = completed.send(());
+        });
+        ready.recv_timeout(std::time::Duration::from_secs(5)).unwrap();
+        task.started = Instant::now() - GEN_BAR_DELAY - std::time::Duration::from_millis(1);
+        app.job_gen = Some(JobGen { task, purpose: JobPurpose::Motion { action: MotionAction::Frame, placement } });
+
+        let ctx = app.egui_ctx.clone();
+        let input = |events| egui::RawInput {
+            screen_rect: Some(Rect::from_min_size(Pos2::ZERO, Vec2::new(1120.0, 720.0))),
+            events,
+            ..Default::default()
+        };
+        ctx.run_pass(input(vec![]), |ctx| app.gen_progress_window(ctx)).drop_without_applying_deltas();
+        let output = ctx.run_pass(input(vec![]), |ctx| app.gen_progress_window(ctx));
+        let pos = history_text(&output).find(|text| text.galley.text() == "Cancel").unwrap().visual_bounding_rect().center();
+        output.drop_without_applying_deltas();
+        let pointer = |pressed| egui::Event::PointerButton {
+            pos, button: egui::PointerButton::Primary, pressed, modifiers: Modifiers::NONE,
+        };
+        ctx.run_pass(input(vec![egui::Event::PointerMoved(pos), pointer(true)]), |ctx| app.gen_progress_window(ctx))
+            .drop_without_applying_deltas();
+        ctx.run_pass(input(vec![pointer(false)]), |ctx| app.update_generation(ctx)).drop_without_applying_deltas();
+        assert!(app.job_gen.is_none());
+        assert!(commands.try_recv().is_err());
+        assert!(matches!(&app.message, Some((message, false, _)) if message == "Preparing frame cancelled"));
     }
 
     #[test]
