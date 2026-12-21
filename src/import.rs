@@ -10,6 +10,7 @@ use i_overlay::float::clip::FloatClip;
 use i_overlay::float::simplify::SimplifyShape;
 use i_overlay::float::single::SingleFloatOverlay;
 use i_overlay::string::clip::ClipRule;
+use usvg::tiny_skia_path::StrokeDash;
 
 use crate::geom::{Affine, P};
 use crate::model::{LayerMode, ObjKind, Object, PathData, Project, RasterImage, Settings};
@@ -168,14 +169,47 @@ type Region = Vec<Vec<[f64; 2]>>;
 
 fn flatten_world(p: &usvg::Path, transform: &Affine, tol: f64, clipped: bool) -> Vec<PathData> {
     let m = transform.then_after(&ts_to_affine(p.abs_transform()));
-    let scale = (if clipped {
+    let dash = p.stroke().and_then(|stroke| {
+        let array = stroke.dasharray()?;
+        array
+            .iter()
+            .skip(1)
+            .step_by(2)
+            .any(|&gap| gap > 0.0)
+            .then_some((array, stroke.dashoffset()))
+    });
+    let scale = (if clipped || dash.is_some() {
         m.a.hypot(m.b).max(m.c.hypot(m.d))
     } else {
         (m.a * m.d - m.b * m.c).abs().sqrt()
-    }).max(1e-9);
-    flatten(p.data(), tol / scale)
+    })
+    .max(1e-9);
+    let local_tol = tol / scale;
+    let dashed = if let Some((array, offset)) = dash {
+        // Dash lengths are measured in SVG user units, before applying the transform.
+        let Some(path) = StrokeDash::new(array.to_vec(), offset)
+            .and_then(|dash| p.data().dash(&dash, (0.5 / local_tol) as f32))
+        else {
+            return Vec::new();
+        };
+        Some(path)
+    } else {
+        None
+    };
+    flatten(dashed.as_ref().unwrap_or_else(|| p.data()), local_tol)
         .into_iter()
-        .map(|pd| PathData { pts: pd.pts.into_iter().map(|q| m.apply(q)).collect(), closed: pd.closed })
+        .filter_map(|mut pd| {
+            if dashed.is_some() {
+                pd.pts.dedup();
+                if pd.pts.len() < 2 {
+                    return None;
+                }
+            }
+            Some(PathData {
+                pts: pd.pts.into_iter().map(|q| m.apply(q)).collect(),
+                closed: pd.closed,
+            })
+        })
         .collect()
 }
 
@@ -460,6 +494,144 @@ mod tests {
 
     fn page(body: &str) -> String {
         format!(r#"<svg xmlns="http://www.w3.org/2000/svg" width="100mm" height="100mm" viewBox="0 0 100 100">{body}</svg>"#)
+    }
+
+    #[test]
+    fn svg_dashed_stroke_limits_exported_burn() {
+        let mut project = Project::default();
+        let settings = crate::model::Settings::default();
+        import_svg_str(
+            &mut project,
+            include_str!("../tests/fixtures/dashed_stroke.svg"),
+            settings.curve_tolerance,
+        )
+        .unwrap();
+        let gcode =
+            crate::gcode::generate(&project, &settings, &crate::gcode::JobOptions::default());
+        let (segments, stats) = crate::gcode::interpret(&gcode, &settings, 18000.0, 2000.0);
+        assert!(
+            (stats.cut_mm - 10.0).abs() < 1e-6,
+            "expected 10 mm burn, got {}",
+            stats.cut_mm
+        );
+        assert_eq!(segments.iter().filter(|s| s.s.is_some()).count(), 5);
+    }
+
+    #[test]
+    fn svg_dashes_use_local_units_and_restart_on_each_subpath() {
+        let mut project = Project::default();
+        import_svg_str(
+            &mut project,
+            &page(
+                r#"<path d="M10 10h10 M10 20v10" transform="scale(2 3)" fill="none"
+                     stroke="black" stroke-dasharray="3" stroke-dashoffset="-1"/>"#,
+            ),
+            0.02,
+        )
+        .unwrap();
+        let dashes = paths(&project.objects[0]);
+        let expected = [
+            [P::new(22.0, 70.0), P::new(28.0, 70.0)],
+            [P::new(34.0, 70.0), P::new(40.0, 70.0)],
+            [P::new(20.0, 37.0), P::new(20.0, 28.0)],
+            [P::new(20.0, 19.0), P::new(20.0, 10.0)],
+        ];
+        assert_eq!(dashes.len(), expected.len());
+        for (dash, [start, end]) in dashes.iter().zip(expected) {
+            assert!(!dash.closed);
+            assert!(dash.pts[0].dist(start) < 1e-4, "{dash:?}");
+            assert!(dash.pts.last().unwrap().dist(end) < 1e-4, "{dash:?}");
+        }
+    }
+
+    #[test]
+    fn svg_dashes_follow_and_join_across_the_closing_edge() {
+        let mut project = Project::default();
+        import_svg_str(
+            &mut project,
+            &page(
+                r#"<path d="M10 10h4v3h-4z" fill="none" stroke="black"
+                     stroke-dasharray="4 2" stroke-dashoffset="1"/>
+                   <path d="M20 10h4v3h-4z" fill="none" stroke="black" stroke-dasharray="5 0"/>
+                   <path d="M30 10h4" fill="none" stroke="black" stroke-dasharray="0 2"/>"#,
+            ),
+            0.02,
+        )
+        .unwrap();
+        assert_eq!(project.objects.len(), 2);
+        let dashes = paths(&project.objects[0]);
+        assert_eq!(dashes.len(), 2);
+        assert!(dashes.iter().all(|dash| !dash.closed));
+        let seam = [P::new(10.0, 87.0), P::new(10.0, 90.0), P::new(13.0, 90.0)];
+        assert!(
+            dashes.iter().any(|dash| {
+                dash.pts.len() == seam.len()
+                    && dash
+                        .pts
+                        .iter()
+                        .zip(seam)
+                        .all(|(point, expected)| point.dist(expected) < 1e-4)
+            }),
+            "{dashes:?}"
+        );
+        let unbroken = paths(&project.objects[1]);
+        assert_eq!(unbroken.len(), 1);
+        assert!(unbroken[0].closed);
+    }
+
+    #[test]
+    fn svg_dashes_follow_curve_lengths() {
+        let mut project = Project::default();
+        import_svg_str(
+            &mut project,
+            &page(
+                r#"<path d="M20 10 A10 10 0 0 1 30 20" fill="none" stroke="black"
+                     stroke-dasharray="4 4"/>"#,
+            ),
+            0.02,
+        )
+        .unwrap();
+        let dashes = paths(&project.objects[0]);
+        assert_eq!(dashes.len(), 2);
+        for dash in dashes {
+            assert!(dash.pts.len() > 2);
+            let length = dash
+                .pts
+                .windows(2)
+                .map(|edge| edge[0].dist(edge[1]))
+                .sum::<f64>();
+            assert!((length - 4.0).abs() < 0.05, "{length}");
+        }
+    }
+
+    #[test]
+    fn svg_dashes_keep_their_phase_when_clipped() {
+        let mut project = Project::default();
+        import_svg_str(
+            &mut project,
+            &page(
+                r#"<clipPath id="window"><rect x="11" y="5" width="8" height="10"/></clipPath>
+                   <path d="M10 10h10" fill="none" stroke="black" stroke-dasharray="3 2"
+                     clip-path="url(#window)"/>"#,
+            ),
+            0.02,
+        )
+        .unwrap();
+        let mut spans: Vec<_> = paths(&project.objects[0])
+            .iter()
+            .map(|dash| {
+                let bounds = crate::geom::BBox::of_points(&dash.pts);
+                (bounds.min.x, bounds.max.x)
+            })
+            .collect();
+        spans.sort_by(|a, b| a.0.total_cmp(&b.0));
+        assert_eq!(spans.len(), 2);
+        for ((start, end), (expected_start, expected_end)) in
+            spans.into_iter().zip([(11.0, 13.0), (15.0, 18.0)])
+        {
+            assert!((start - expected_start).abs() < 1e-4, "{start}");
+            assert!((end - expected_end).abs() < 1e-4, "{end}");
+        }
     }
 
     #[test]
