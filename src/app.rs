@@ -2145,18 +2145,18 @@ impl App {
         let l = self.project.layer_mut(id).unwrap();
         egui::Grid::new("layer_settings").num_columns(2).show(ui, |ui| {
             ui.label("Speed");
-            tracker.track(ui.add(egui::DragValue::new(&mut l.speed).speed(10.0).range(1.0..=MAX_RATE).suffix(" mm/min")));
+            tracker.track(ui.add(egui::DragValue::new(&mut l.speed).speed(10.0).range(1.0..=MAX_RATE).clamp_existing_to_range(false).suffix(" mm/min")));
             ui.end_row();
             ui.label("Max power");
-            tracker.track(ui.add(egui::Slider::new(&mut l.power, 0.0..=100.0).suffix(" %")));
+            tracker.track(ui.add(egui::Slider::new(&mut l.power, 0.0..=100.0).clamping(egui::SliderClamping::Edits).suffix(" %")));
             ui.end_row();
             if l.mode == LayerMode::Image && l.dither == Dither::Grayscale {
                 ui.label("Min power");
-                tracker.track(ui.add(egui::Slider::new(&mut l.min_power, 0.0..=100.0).suffix(" %")));
+                tracker.track(ui.add(egui::Slider::new(&mut l.min_power, 0.0..=100.0).clamping(egui::SliderClamping::Edits).suffix(" %")));
                 ui.end_row();
             }
             ui.label("Passes");
-            tracker.track(ui.add(egui::DragValue::new(&mut l.passes).range(1..=50)));
+            tracker.track(ui.add(egui::DragValue::new(&mut l.passes).range(1..=50).clamp_existing_to_range(false)));
             ui.end_row();
             ui.label("Air assist");
             tracker.discrete(ui.checkbox(&mut l.air_assist, "M8").changed());
@@ -2166,7 +2166,7 @@ impl App {
                 if cut {
                     ui.label("Kerf offset");
                     tracker.track(
-                        ui.add(egui::DragValue::new(&mut l.kerf_offset).speed(0.005).range(-5.0..=5.0).max_decimals(3).suffix(" mm")).on_hover_text(
+                        ui.add(egui::DragValue::new(&mut l.kerf_offset).speed(0.005).range(-5.0..=5.0).clamp_existing_to_range(false).max_decimals(3).suffix(" mm")).on_hover_text(
                             "Kerf compensation. Positive moves outer contours outward and holes inward so parts come out \
                              to size (use half the measured cut width); negative does the reverse. Open paths are not \
                              changed. Turn on Preview to see the compensated path.",
@@ -2188,7 +2188,7 @@ impl App {
                 if cut {
                     ui.label("Tabs");
                     ui.horizontal(|ui| {
-                        tracker.track(ui.add(egui::DragValue::new(&mut l.tab_count).range(0..=20)).on_hover_text(
+                        tracker.track(ui.add(egui::DragValue::new(&mut l.tab_count).range(0..=20).clamp_existing_to_range(false)).on_hover_text(
                             "Holding tabs per closed outer contour (0 = off): short uncut bridges that keep the part in the sheet. \
                              Placed evenly along the contour, moved off corners where possible. Holes and open paths \
                              never get tabs; contours shorter than 3 × tab width get none, and fewer tabs fit on \
@@ -2196,7 +2196,7 @@ impl App {
                         ));
                         ui.add_enabled_ui(l.tab_count > 0, |ui| {
                             ui.label("width");
-                            tracker.track(ui.add(egui::DragValue::new(&mut l.tab_width).speed(0.05).range(0.1..=20.0).max_decimals(2).suffix(" mm")));
+                            tracker.track(ui.add(egui::DragValue::new(&mut l.tab_width).speed(0.05).range(0.1..=20.0).clamp_existing_to_range(false).max_decimals(2).suffix(" mm")));
                         });
                     });
                     ui.end_row();
@@ -2229,7 +2229,7 @@ impl App {
                     ui.label("Lead-in");
                     ui.horizontal(|ui| {
                         tracker.track(
-                            ui.add(egui::DragValue::new(&mut l.lead_in).speed(0.05).range(0.0..=20.0).max_decimals(2).suffix(" mm")).on_hover_text(
+                            ui.add(egui::DragValue::new(&mut l.lead_in).speed(0.05).range(0.0..=20.0).clamp_existing_to_range(false).max_decimals(2).suffix(" mm")).on_hover_text(
                                 "Start burning this far out in the scrap (outside outer contours, inside holes) and run \
                                  into the contour, so the pierce mark is not on the part (0 = off). Shortened or dropped \
                                  where it would cross the part or another path. Tabs stay clear of the seam.",
@@ -2246,7 +2246,7 @@ impl App {
                     ui.end_row();
                     ui.label("Overcut");
                     tracker.track(
-                        ui.add(egui::DragValue::new(&mut l.overcut).speed(0.05).range(0.0..=10.0).max_decimals(2).suffix(" mm"))
+                        ui.add(egui::DragValue::new(&mut l.overcut).speed(0.05).range(0.0..=10.0).clamp_existing_to_range(false).max_decimals(2).suffix(" mm"))
                             .on_hover_text("Keep cutting this far past the seam after closing a contour so the cut fully closes (0 = off). Never cuts through a tab."),
                     );
                     ui.end_row();
@@ -2255,12 +2255,12 @@ impl App {
             if !l.mode.is_path() {
                 ui.label("Interval");
                 ui.horizontal(|ui| {
-                    tracker.track(ui.add(egui::DragValue::new(&mut l.interval).speed(0.005).range(0.02..=2.0).max_decimals(3).suffix(" mm")));
+                    tracker.track(ui.add(egui::DragValue::new(&mut l.interval).speed(0.005).range(0.02..=2.0).clamp_existing_to_range(false).max_decimals(3).suffix(" mm")));
                     ui.weak(format!("{:.0} DPI", 25.4 / l.interval.max(1e-3)));
                 });
                 ui.end_row();
                 ui.label("Overscan");
-                tracker.track(ui.add(egui::DragValue::new(&mut l.overscan).speed(0.1).range(0.0..=20.0).suffix(" mm")));
+                tracker.track(ui.add(egui::DragValue::new(&mut l.overscan).speed(0.1).range(0.0..=20.0).clamp_existing_to_range(false).suffix(" mm")));
                 ui.end_row();
                 ui.label("Bi-directional");
                 tracker.discrete(ui.checkbox(&mut l.bidirectional, "").changed());
@@ -2270,7 +2270,7 @@ impl App {
                 ui.label("Scan angle");
                 ui.horizontal(|ui| {
                     tracker.track(
-                        ui.add(egui::DragValue::new(&mut l.scan_angle).speed(1.0).range(-180.0..=180.0).max_decimals(1).suffix("°"))
+                        ui.add(egui::DragValue::new(&mut l.scan_angle).speed(1.0).range(-180.0..=180.0).clamp_existing_to_range(false).max_decimals(1).suffix("°"))
                             .on_hover_text("Direction of the fill lines, counter-clockwise from +X (0 = horizontal rows)"),
                     );
                     for a in [0.0, 45.0, 90.0] {
@@ -2306,7 +2306,7 @@ impl App {
                 ui.end_row();
                 if l.dither == Dither::Threshold {
                     ui.label("Threshold");
-                    tracker.track(ui.add(egui::Slider::new(&mut l.threshold, 0..=255)));
+                    tracker.track(ui.add(egui::Slider::new(&mut l.threshold, 0..=255).clamping(egui::SliderClamping::Edits)));
                     ui.end_row();
                 }
                 ui.label("Invert");
@@ -5494,6 +5494,22 @@ mod tests {
         assert_eq!(app.project.layer(l0).unwrap().air_assist, air_before);
         app.do_undo();
         assert_eq!(app.project.layer(l0).unwrap().speed, initial_speed);
+        assert!(!app.is_dirty());
+    }
+
+    #[test]
+    fn out_of_range_layer_values_do_not_auto_clamp_or_trap_undo() {
+        let mut app = headless_app();
+        let lid = app.project.layer_for_color([0, 0, 0], LayerMode::Line);
+        app.cur_layer = Some(lid);
+        app.project.layer_mut(lid).unwrap().passes = 60;
+        app.mark_clean();
+
+        // Rendering a layer with passes > 50 must neither mutate it nor record an Undo entry.
+        layers_frame(&mut app, vec![]);
+        layers_frame(&mut app, vec![]);
+        assert_eq!(app.project.layer(lid).unwrap().passes, 60);
+        assert!(app.undo.is_empty());
         assert!(!app.is_dirty());
     }
 }
