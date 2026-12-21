@@ -1331,36 +1331,6 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "98de4bbd547a563b716d8dfa9aad1cb19bfab00f4fa09a6a4ed21dbcf44ce9c4"
 
 [[package]]
-name = "rigelcut"
-version = "0.7.0"
-dependencies = [
- "anyhow",
- "base64",
- "dirs",
- "eframe",
- "i_overlay",
- "if-addrs",
- "image",
- "interprocess",
- "mdns-sd",
- "objc2 0.6.5",
- "objc2-foundation 0.3.2",
- "percent-encoding",
- "rfd",
- "serde",
- "serde_json",
- "serialport",
- "tokio",
- "url",
- "usvg",
- "web-time",
- "widestring",
- "windows-sys 0.61.2",
- "winit",
- "zbus",
-]
-
-[[package]]
 name = "flume"
 version = "0.12.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -1943,6 +1913,16 @@ dependencies = [
 ]
 
 [[package]]
+name = "if-addrs"
+version = "0.16.0"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "66e27d2dfde140aa27f47efd755d684f7149e8144084b1ccca0c09870b1fca05"
+dependencies = [
+ "libc",
+ "windows-sys 0.61.2",
+]
+
+[[package]]
 name = "image"
 version = "0.25.10"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -2317,7 +2297,7 @@ checksum = "ce8fbcff05ecc0559801370d5813fb22a1ea673631c8198b6d9eee45216303d1"
 dependencies = [
  "fastrand",
  "flume",
- "if-addrs",
+ "if-addrs 0.15.0",
  "log",
  "mio",
  "socket-pktinfo",
@@ -3603,6 +3583,36 @@ name = "rgb"
 version = "0.8.53"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "47b34b781b31e5d73e9fbc8689c70551fd1ade9a19e3e28cfec8580a79290cc4"
+
+[[package]]
+name = "rigelcut"
+version = "0.7.0"
+dependencies = [
+ "anyhow",
+ "base64",
+ "dirs",
+ "eframe",
+ "i_overlay",
+ "if-addrs 0.16.0",
+ "image",
+ "interprocess",
+ "mdns-sd",
+ "objc2 0.6.5",
+ "objc2-foundation 0.3.2",
+ "percent-encoding",
+ "rfd",
+ "serde",
+ "serde_json",
+ "serialport",
+ "tokio",
+ "url",
+ "usvg",
+ "web-time",
+ "widestring",
+ "windows-sys 0.61.2",
+ "winit",
+ "zbus",
+]
 
 [[package]]
 name = "roxmltree"
