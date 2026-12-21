@@ -18,22 +18,31 @@ const PX_TO_MM: f64 = 25.4 / 96.0;
 
 pub type SvgSourceIds = Vec<(u64, Option<String>)>;
 
+#[derive(Default)]
+pub struct SvgImport {
+    pub source_ids: SvgSourceIds,
+    pub warning: Option<&'static str>,
+}
+
 /// Load project and artwork files in order. A project file replaces the design;
-/// SVG, DXF and bitmap imports add to it. Nonempty DXF notices go to `report_dxf`.
-pub fn load_inputs(inputs: &[PathBuf], settings: &Settings, mut report_dxf: impl FnMut(&Path, &str)) -> Result<Project> {
+/// SVG, DXF and bitmap imports add to it. Import notices go to `report_import`.
+pub fn load_inputs(inputs: &[PathBuf], settings: &Settings, mut report_import: impl FnMut(&Path, &str)) -> Result<Project> {
     let mut project = Project::default();
     for f in inputs {
         let ext = f.extension().and_then(|e| e.to_str()).unwrap_or("").to_ascii_lowercase();
         match ext.as_str() {
             Project::EXTENSION => project = Project::load(f)?,
             "svg" | "svgz" => {
-                import_svg(&mut project, f, settings.curve_tolerance)?;
+                let svg = import_svg_with_source_ids(&mut project, f, f.parent(), settings.curve_tolerance)?;
+                if let Some(warning) = svg.warning {
+                    report_import(f, warning);
+                }
             }
             "dxf" => {
                 let (_, report) = crate::dxf::import_dxf(&mut project, f, settings.curve_tolerance)?;
                 let note = report.summary();
                 if !note.is_empty() {
-                    report_dxf(f, &note);
+                    report_import(f, &note);
                 }
             }
             _ => {
@@ -112,18 +121,19 @@ fn svg_image_resolver() -> usvg::ImageHrefResolver<'static> {
 
 pub fn import_svg_with_resources(project: &mut Project, path: &Path, resources_dir: Option<&Path>, tolerance: f64) -> Result<Vec<u64>> {
     Ok(import_svg_with_source_ids(project, path, resources_dir, tolerance)?
+        .source_ids
         .into_iter()
         .map(|(id, _)| id)
         .collect())
 }
 
-/// Import SVG objects and return their local and source IDs in append order.
+/// Import SVG objects and report their local and source IDs in append order, along with any warning.
 pub fn import_svg_with_source_ids(
     project: &mut Project,
     path: &Path,
     resources_dir: Option<&Path>,
     tolerance: f64,
-) -> Result<SvgSourceIds> {
+) -> Result<SvgImport> {
     let data = std::fs::read(path).with_context(|| format!("reading {}", path.display()))?;
     let opt = usvg::Options { resources_dir: resources_dir.map(Path::to_path_buf), ..Default::default() };
     let fonts = crate::fonts::svg_resolver();
@@ -137,20 +147,20 @@ pub fn import_svg_str(project: &mut Project, svg: &str, tolerance: f64) -> Resul
     let fonts = crate::fonts::svg_resolver();
     let resolvers = usvg::Resolvers { font: &fonts, ..Default::default() };
     let tree = usvg::Tree::from_str(svg, &usvg::Options::default(), &resolvers)?;
-    Ok(import_svg_tree(project, &tree, tolerance).into_iter().map(|(id, _)| id).collect())
+    Ok(import_svg_tree(project, &tree, tolerance).source_ids.into_iter().map(|(id, _)| id).collect())
 }
 
-fn import_svg_tree(project: &mut Project, tree: &usvg::Tree, tolerance: f64) -> SvgSourceIds {
+fn import_svg_tree(project: &mut Project, tree: &usvg::Tree, tolerance: f64) -> SvgImport {
     let page_h = tree.size().height() as f64 * PX_TO_MM;
     // px (y down) -> world mm (y up, page bottom-left at origin)
     let to_world = Affine { a: PX_TO_MM, b: 0.0, c: 0.0, d: -PX_TO_MM, e: 0.0, f: page_h };
-    let mut ids = Vec::new();
+    let mut imported = SvgImport::default();
     // Layers are created in file order; put engraving first and cutting last
     // (existing layers stay where they are).
     let first_new = project.layers.len();
-    walk_group(project, tree.root(), &to_world, tolerance, None, None, &mut ids);
+    walk_group(project, tree.root(), &to_world, tolerance, None, None, &mut imported);
     project.place_new_layers(first_new);
-    ids
+    imported
 }
 
 fn ts_to_affine(t: usvg::Transform) -> Affine {
@@ -224,18 +234,16 @@ fn clip_region(clip: &usvg::ClipPath, target: &Affine, tol: f64) -> Region {
     }
 }
 
-fn clip_vector(paths: Vec<PathData>, p: &usvg::Path, region: &Region) -> Vec<PathData> {
-    if p.stroke().is_none() {
-        return p.fill().map_or_else(Vec::new, |fill| {
-            intersect(&polygon_region(paths, fill), region)
-                .into_iter()
-                .map(|contour| {
-                    let mut pts: Vec<_> = contour.into_iter().map(|[x, y]| P::new(x, y)).collect();
-                    pts.push(pts[0]);
-                    PathData { pts, closed: true }
-                })
-                .collect()
-        });
+fn clip_vector(paths: Vec<PathData>, fill: Option<&usvg::Fill>, region: &Region) -> Vec<PathData> {
+    if let Some(fill) = fill {
+        return intersect(&polygon_region(paths, fill), region)
+            .into_iter()
+            .map(|contour| {
+                let mut pts: Vec<_> = contour.into_iter().map(|[x, y]| P::new(x, y)).collect();
+                pts.push(pts[0]);
+                PathData { pts, closed: true }
+            })
+            .collect();
     }
     let rule = ClipRule { invert: false, boundary_included: true };
     paths
@@ -270,8 +278,15 @@ fn walk_group(
     tol: f64,
     inherited_clip: Option<&Region>,
     inherited_layer: Option<u32>,
-    ids: &mut SvgSourceIds,
+    imported: &mut SvgImport,
 ) {
+    if g.opacity().get() == 0.0 {
+        return;
+    }
+    if g.mask().is_some() {
+        imported.warning = Some("SVG masks are unsupported; masked artwork was skipped");
+        return;
+    }
     let local_clip = g.clip_path().map(|clip| {
         let region = clip_region(clip, &to_world.then_after(&ts_to_affine(g.abs_transform())), tol);
         match inherited_clip {
@@ -288,25 +303,25 @@ fn walk_group(
         .strip_prefix("fb-layer-")
         .and_then(|id| id.parse().ok())
         .or(inherited_layer);
-    let start = ids.len();
+    let start = imported.source_ids.len();
     for node in g.children() {
         match node {
-            usvg::Node::Group(g) => walk_group(project, g, to_world, tol, clip, source_layer, ids),
-            usvg::Node::Text(t) => walk_group(project, t.flattened(), to_world, tol, clip, source_layer, ids),
+            usvg::Node::Group(g) => walk_group(project, g, to_world, tol, clip, source_layer, imported),
+            usvg::Node::Text(t) => walk_group(project, t.flattened(), to_world, tol, clip, source_layer, imported),
             usvg::Node::Path(p) => {
                 if !p.is_visible() {
                     continue;
                 }
-                let (color, mode) = if let Some(s) = p.stroke() {
-                    (paint_color(s.paint()), LayerMode::Line)
-                } else if let Some(f) = p.fill() {
-                    (paint_color(f.paint()), LayerMode::Fill)
+                let (color, mode, fill) = if let Some(s) = p.stroke().filter(|s| s.opacity().get() != 0.0) {
+                    (paint_color(s.paint()), LayerMode::Line, None)
+                } else if let Some(f) = p.fill().filter(|f| f.opacity().get() != 0.0) {
+                    (paint_color(f.paint()), LayerMode::Fill, Some(f))
                 } else {
                     continue;
                 };
                 let paths = flatten_world(p, to_world, tol, clip.is_some());
                 let paths = match clip {
-                    Some(region) => clip_vector(paths, p, region),
+                    Some(region) => clip_vector(paths, fill, region),
                     None => paths,
                 };
                 if paths.is_empty() {
@@ -315,7 +330,7 @@ fn walk_group(
                 let layer = project.layer_for_svg_color(color, mode, source_layer);
                 let id = project.alloc_id();
                 project.objects.push(Object { id, layer, transform: Affine::IDENTITY, kind: ObjKind::Vector(paths), link_base: None });
-                ids.push((id, (!p.id().is_empty()).then(|| p.id().to_owned())));
+                imported.source_ids.push((id, (!p.id().is_empty()).then(|| p.id().to_owned())));
             }
             usvg::Node::Image(img) => {
                 if !img.is_visible() {
@@ -345,12 +360,12 @@ fn walk_group(
                 let layer = project.layer_for_color([0, 0, 0], LayerMode::Image);
                 let id = project.alloc_id();
                 project.objects.push(Object { id, layer, transform, kind: ObjKind::Image(Arc::new(raster)), link_base: None });
-                ids.push((id, (!img.id().is_empty()).then(|| img.id().to_owned())));
+                imported.source_ids.push((id, (!img.id().is_empty()).then(|| img.id().to_owned())));
             }
         }
     }
     if !g.id().is_empty() {
-        for (_, source_id) in &mut ids[start..] {
+        for (_, source_id) in &mut imported.source_ids[start..] {
             source_id.get_or_insert_with(|| g.id().to_owned());
         }
     }
@@ -885,6 +900,52 @@ mod tests {
     fn mode_of_object(p: &Project, i: usize) -> (LayerMode, [u8; 3]) {
         let l = p.layer(p.objects[i].layer).unwrap();
         (l.mode, l.color)
+    }
+
+    #[test]
+    fn svg_zero_opacity_skips_elements_and_groups() {
+        use base64::Engine;
+        let data = base64::engine::general_purpose::STANDARD.encode(png(2, 2, vec![0; 16]));
+        let svg = page(&format!(
+            r#"<rect x="1" y="1" width="10" height="10" opacity="0"/>
+            <g style="opacity:0">
+                <rect x="20" y="1" width="10" height="10" opacity="1"/>
+                <text x="20" y="20">hidden text</text>
+            </g>
+            <image x="1" y="20" width="10" height="10" opacity="0" href="data:image/png;base64,{data}"/>
+            <circle cx="50" cy="20" r="5" opacity="0.1" fill="blue"/>"#
+        ));
+        let mut p = Project::default();
+        let ids = import_svg_str(&mut p, &svg, 0.02).unwrap();
+        assert_eq!(ids.len(), 1);
+        assert_eq!(p.layers.len(), 1);
+        assert_eq!(mode_of_object(&p, 0), (LayerMode::Fill, [0, 0, 255]));
+
+        let mut root_hidden = Project::default();
+        let svg = svg.replacen("<svg ", r#"<svg opacity="0" "#, 1);
+        assert!(import_svg_str(&mut root_hidden, &svg, 0.02).unwrap().is_empty());
+    }
+
+    #[test]
+    fn svg_zero_paint_opacity_keeps_only_visible_paint() {
+        let svg = page(
+            r#"<defs><clipPath id="clip"><rect width="8" height="8"/></clipPath></defs>
+            <rect width="12" height="12" stroke="red" stroke-opacity="0" fill="blue" clip-path="url(#clip)"/>
+            <rect x="20" width="10" height="10" fill="red" fill-opacity="0" stroke="green"/>
+            <rect x="40" width="10" height="10" stroke="red" stroke-opacity="0" fill-opacity="0"/>
+            <rect x="60" width="10" height="10" fill-opacity="0"/>
+            <rect x="80" width="10" height="10" fill="none" stroke="red" stroke-opacity="0"/>"#,
+        );
+        let mut p = Project::default();
+        let ids = import_svg_str(&mut p, &svg, 0.02).unwrap();
+        assert_eq!(ids.len(), 2);
+        assert_eq!(p.layers.len(), 2);
+        assert_eq!(mode_of_object(&p, 0), (LayerMode::Fill, [0, 0, 255]));
+        assert_eq!(mode_of_object(&p, 1), (LayerMode::Line, [0, 128, 0]));
+        let ObjKind::Vector(paths) = &p.objects[0].kind else { panic!("expected a clipped fill") };
+        assert_eq!(paths.len(), 1);
+        assert!(paths[0].closed);
+        assert!((p.objects[0].bbox().width() - 8.0).abs() < 1e-6);
     }
 
     #[test]

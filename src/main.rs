@@ -169,6 +169,9 @@ fn fill_svg(
     let mut project = load_inputs(inputs, &settings)?;
     let bed = geom::BBox { min: geom::P::default(), max: geom::P::new(settings.bed_width, settings.bed_height) };
     let plan = nest::prepare_fill(&project, filler, settings.curve_tolerance, nest::rect_area(&bed), &[], use_holes, opts)?;
+    if let Some(warning) = plan.svg_warning {
+        eprintln!("{}: {warning}", filler.display());
+    }
     let t0 = std::time::Instant::now();
     let r = nest::nest(&plan.input);
     let secs = t0.elapsed().as_secs_f64();

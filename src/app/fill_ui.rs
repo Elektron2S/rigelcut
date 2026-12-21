@@ -112,7 +112,7 @@ impl App {
             return;
         }
         let name = path.file_name().map_or_else(|| path.display().to_string(), |n| n.to_string_lossy().into_owned());
-        self.fill.last = None;
+        self.fill.last = plan.svg_warning.map(|warning| format!("Warning: {warning}"));
         self.fill.running = Some(Running { rx, plan, rev: self.rev, started: Instant::now(), name });
     }
 
@@ -132,8 +132,9 @@ impl App {
             return;
         }
         let n = r.placements.len();
+        let note = run.plan.svg_warning.map_or_else(String::new, |warning| format!(" — Warning: {warning}"));
         if n == 0 {
-            let msg = format!("No room for a copy of {} (gap {} mm)", run.name, self.fill.gap);
+            let msg = format!("No room for a copy of {} (gap {} mm){note}", run.name, self.fill.gap);
             self.fill.last = Some(msg.clone());
             self.info(msg);
             return;
@@ -142,8 +143,8 @@ impl App {
         let ids = nest::commit_fill(&mut self.project, &run.plan, &r.placements);
         self.sel = ids.into_iter().collect();
         let rotated = r.angles.iter().filter(|a| **a != 0.0).count();
-        let msg = format!("Placed {n} copies of {} ({rotated} rotated) in {secs:.1} s – Ctrl+Z to undo", run.name);
-        self.fill.last = Some(format!("Placed {n} copies ({rotated} rotated)"));
+        let msg = format!("Placed {n} copies of {} ({rotated} rotated) in {secs:.1} s – Ctrl+Z to undo{note}", run.name);
+        self.fill.last = Some(format!("Placed {n} copies ({rotated} rotated){note}"));
         self.info(msg);
     }
 

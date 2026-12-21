@@ -585,6 +585,7 @@ pub struct FillPlan {
     /// (colour, mode) of each filler object's layer, so commit can find or create it.
     pub layer_keys: Vec<([u8; 3], LayerMode)>,
     pub input: NestInput,
+    pub svg_warning: Option<&'static str>,
 }
 
 /// Import `filler_svg` and set up a fill of `area` around the project's output art
@@ -599,21 +600,13 @@ pub fn prepare_fill(
     opts: NestOptions,
 ) -> anyhow::Result<FillPlan> {
     let mut scratch = project.clone();
-    let ids = crate::import::import_svg(&mut scratch, filler_svg, tolerance)?;
-    plan_from_scratch(project, &scratch, &ids, area, skip, use_holes, opts)
-}
-
-fn plan_from_scratch(
-    project: &Project,
-    scratch: &Project,
-    ids: &[u64],
-    area: Vec<Vec<P>>,
-    skip: &[u64],
-    use_holes: bool,
-    opts: NestOptions,
-) -> anyhow::Result<FillPlan> {
-    let filler: Vec<Object> = scratch.objects.iter().filter(|o| ids.contains(&o.id)).cloned().collect();
+    let first_imported = scratch.objects.len();
+    let svg = crate::import::import_svg_with_source_ids(&mut scratch, filler_svg, filler_svg.parent(), tolerance)?;
+    let filler = scratch.objects.split_off(first_imported);
     if filler.is_empty() {
+        if let Some(warning) = svg.warning {
+            anyhow::bail!("the SVG has no visible shapes or images; {warning}");
+        }
         anyhow::bail!("the SVG has no visible shapes or images");
     }
     let mut layer_keys = Vec::new();
@@ -626,7 +619,7 @@ fn plan_from_scratch(
         shapes.push(s);
     }
     let obstacles = project_obstacles(project, skip, use_holes);
-    Ok(FillPlan { filler, layer_keys, input: NestInput { area, obstacles, filler: shapes, opts } })
+    Ok(FillPlan { filler, layer_keys, input: NestInput { area, obstacles, filler: shapes, opts }, svg_warning: svg.warning })
 }
 
 /// Add the placed copies to the project, on the layers the filler would get on import.
@@ -841,6 +834,28 @@ mod tests {
         }
         assert!(prepare_fill(&p, &dir.join("missing.svg"), 0.05, rect_area(&bed(100.0, 100.0)), &[], true, NestOptions::default()).is_err());
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn svg_filler_reports_and_omits_masked_artwork() {
+        let p = Project::default();
+        let dir = std::env::temp_dir().join(format!("rigelcut-nest-svg-mask-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let svg = dir.join("filler.svg");
+        let masked = r#"<defs><mask id="hide"><rect width="10" height="10" fill="black"/></mask></defs>
+            <rect width="8" height="8" mask="url(#hide)"/>"#;
+        let prepare = |shapes: &str| {
+            std::fs::write(&svg, format!(r#"<svg xmlns="http://www.w3.org/2000/svg" width="10" height="10">{shapes}</svg>"#)).unwrap();
+            prepare_fill(&p, &svg, 0.05, rect_area(&bed(100.0, 100.0)), &[], true, NestOptions::default())
+        };
+        let mixed = format!(r#"{masked}<circle cx="5" cy="5" r="2" fill="blue"/>"#);
+        let plan = prepare(&mixed).unwrap();
+        assert_eq!(plan.filler.len(), 1);
+        assert_eq!(plan.layer_keys, vec![([0, 0, 255], LayerMode::Fill)]);
+        let warning = plan.svg_warning.unwrap();
+        let err = prepare(masked).unwrap_err();
+        std::fs::remove_dir_all(&dir).unwrap();
+        assert!(err.to_string().contains(warning));
     }
 
     #[test]
