@@ -198,13 +198,20 @@ bold "3/6  Installing the program"
 mkdir -p "$BIN_DIR" "$APP_DIR" "$ICON_DIR"
 install -m 755 "$BIN" "$BIN_DIR/rigelcut"
 install -m 644 "$SRC/assets/rigelcut.svg" "$ICON_DIR/rigelcut.svg"
+# Escape the executable for both the desktop entry string and the quoted Exec argument.
+desktop_exec="$BIN_DIR/rigelcut"
+desktop_exec=${desktop_exec//\\/\\\\\\\\}
+desktop_exec=${desktop_exec//\"/\\\\\"}
+desktop_exec=${desktop_exec//\`/\\\\\`}
+desktop_exec=${desktop_exec//\$/\\\\\$}
+desktop_exec=${desktop_exec//%/%%}
 cat > "$APP_DIR/rigelcut.desktop" <<DESK
 [Desktop Entry]
 Type=Application
 Name=RigelCut
 GenericName=Laser Cutter Control
 Comment=Laser engraving software compatible with FluidNC and GRBL
-Exec=$BIN_DIR/rigelcut %U
+Exec="$desktop_exec" %U
 Icon=rigelcut
 Terminal=false
 Categories=Graphics;Engineering;
