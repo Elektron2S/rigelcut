@@ -25,7 +25,7 @@ use crate::ipc;
 use crate::pulse;
 use crate::materials::{MaterialStore, Preset};
 use crate::materials_ui::{Notice, PresetsUi};
-use crate::model::{Checklist, ChecklistEntry, Dither, FrameShape, LayerMode, LeadKind, MachineOrigin, ObjKind, Object, PathData, Project, RasterImage, Seam, Settings, StartAnchor, StartFrom, PALETTE};
+use crate::model::{Checklist, ChecklistEntry, Dither, FrameShape, Layer, LayerMode, LeadKind, MachineOrigin, ObjKind, Object, PathData, Project, RasterImage, Seam, Settings, StartAnchor, StartFrom, PALETTE};
 use crate::uiutil::{self, BLUE, COOL, ICE, MIDNIGHT, PAPER, SLATE};
 
 mod arrange_ui;
@@ -194,6 +194,9 @@ pub struct App {
     tool: Tool,
     drag: Drag,
     drag_checkpointed: bool,
+    /// Active continuous layer-setting edit (`(layer_id, widget_id)`) whose undo
+    /// checkpoint has already been recorded for the current drag or text entry.
+    layer_edit_coalesce: Option<(u32, egui::Id)>,
     // The Weak keeps each cached address reserved without retaining the raster data.
     textures: HashMap<usize, (Weak<RasterImage>, egui::TextureHandle)>,
     dev: Sender<DevCmd>,
@@ -354,6 +357,7 @@ impl App {
             tool: Tool::Select,
             drag: Drag::None,
             drag_checkpointed: false,
+            layer_edit_coalesce: None,
             textures: HashMap::new(),
             dev,
             events,
@@ -478,7 +482,28 @@ impl App {
     fn record_edit(&mut self, before: Project) {
         self.push_undo_snapshot((before, self.doc_rev));
         self.redo.clear();
+        self.layer_edit_coalesce = None;
         self.changed();
+    }
+    fn record_layer_edit(&mut self, before_layers: Vec<Layer>) {
+        let mut before = self.project.clone();
+        before.layers = before_layers;
+        self.record_edit(before);
+    }
+    fn finish_layer_edits(&mut self, layer_id: u32, before_layers: Vec<Layer>, tracker: LayerEditTracker) {
+        if tracker.discrete_changed {
+            self.record_layer_edit(before_layers);
+        } else if let Some((widget_id, active)) = tracker.continuous {
+            let key = (layer_id, widget_id);
+            if self.layer_edit_coalesce == Some(key) {
+                self.changed();
+            } else {
+                self.record_layer_edit(before_layers);
+            }
+            self.layer_edit_coalesce = active.then_some(key);
+        } else if !tracker.coalesced_active {
+            self.layer_edit_coalesce = None;
+        }
     }
     fn advance_doc_rev(&mut self) {
         self.doc_rev = self.next_doc_rev;
@@ -507,6 +532,7 @@ impl App {
         let before = (std::mem::replace(&mut self.project, project), std::mem::replace(&mut self.doc_rev, doc_rev));
         let ids: BTreeSet<u64> = self.project.objects.iter().map(|o| o.id).collect();
         self.sel.retain(|i| ids.contains(i));
+        self.layer_edit_coalesce = None;
         self.invalidate_preview();
         before
     }
@@ -624,6 +650,7 @@ impl App {
                 self.project = p;
                 self.undo.clear();
                 self.redo.clear();
+                self.layer_edit_coalesce = None;
                 self.sel.clear();
                 self.note_file(&path, false);
                 self.project_path = Some(path);
@@ -2075,110 +2102,120 @@ impl App {
         if self.project.layers.is_empty() {
             ui.weak("Import a file or draw a shape to create layers.");
         }
-        let mut changed = self.layer_list(ui, panel_height);
+        let before_list = self.project.layers.clone();
+        if self.layer_list(ui, panel_height) {
+            self.record_layer_edit(before_list);
+        }
         if self.cur_layer.is_none_or(|id| self.project.layer(id).is_none()) {
             self.cur_layer = self.project.layers.first().map(|l| l.id);
         }
-        if let Some(id) = self.cur_layer {
-            ui.separator();
-            let has_sel = !self.sel.is_empty();
-            let ids: Vec<u64> = self.project.objects.iter().filter(|o| o.layer == id).map(|o| o.id).collect();
-            let l = self.project.layer_mut(id).unwrap();
-            ui.horizontal(|ui| {
+        let Some(id) = self.cur_layer else {
+            self.layer_edit_coalesce = None;
+            return;
+        };
+        ui.separator();
+        let has_sel = !self.sel.is_empty();
+        let ids: Vec<u64> = self.project.objects.iter().filter(|o| o.layer == id).map(|o| o.id).collect();
+        let mut before_layers = self.project.layers.clone();
+        let mut tracker = LayerEditTracker::new(self.layer_edit_coalesce.filter(|(lid, _)| *lid == id).map(|(_, wid)| wid));
+        let l = self.project.layer_mut(id).unwrap();
+        let name_resp = ui
+            .horizontal(|ui| {
                 ui.label("Name");
-                changed |= ui.text_edit_singleline(&mut l.name).changed();
-            });
-            let mut apply_preset: Option<Preset> = None;
-            ui.horizontal(|ui| {
-                apply_preset = self.presets.apply_combo(ui, l.mode);
-                if ui.button("Save as preset…").on_hover_text("Store these settings in the material library").clicked() {
-                    self.presets.begin_save(Preset::from_layer(String::new(), l));
-                }
-            });
-            if let Some(p) = apply_preset {
-                // Through checkpoint() so Ctrl+Z restores the previous settings.
-                self.checkpoint();
-                if let Some(l) = self.project.layer_mut(id) {
-                    p.apply_to(l);
-                }
-                self.info(format!("Applied preset “{}” – Ctrl+Z to undo", p.name));
+                ui.text_edit_singleline(&mut l.name)
+            })
+            .inner;
+        tracker.track(name_resp);
+        let mut apply_preset: Option<Preset> = None;
+        ui.horizontal(|ui| {
+            apply_preset = self.presets.apply_combo(ui, l.mode);
+            if ui.button("Save as preset…").on_hover_text("Store these settings in the material library").clicked() {
+                self.presets.begin_save(Preset::from_layer(String::new(), l));
             }
-            let l = self.project.layer_mut(id).unwrap();
-            egui::Grid::new("layer_settings").num_columns(2).show(ui, |ui| {
-                ui.label("Speed");
-                changed |= ui.add(egui::DragValue::new(&mut l.speed).speed(10.0).range(1.0..=MAX_RATE).suffix(" mm/min")).changed();
+        });
+        if let Some(p) = apply_preset {
+            // Through checkpoint() so Ctrl+Z restores the previous settings.
+            self.checkpoint();
+            if let Some(l) = self.project.layer_mut(id) {
+                p.apply_to(l);
+            }
+            self.info(format!("Applied preset “{}” – Ctrl+Z to undo", p.name));
+            before_layers = self.project.layers.clone();
+        }
+        let l = self.project.layer_mut(id).unwrap();
+        egui::Grid::new("layer_settings").num_columns(2).show(ui, |ui| {
+            ui.label("Speed");
+            tracker.track(ui.add(egui::DragValue::new(&mut l.speed).speed(10.0).range(1.0..=MAX_RATE).suffix(" mm/min")));
+            ui.end_row();
+            ui.label("Max power");
+            tracker.track(ui.add(egui::Slider::new(&mut l.power, 0.0..=100.0).suffix(" %")));
+            ui.end_row();
+            if l.mode == LayerMode::Image && l.dither == Dither::Grayscale {
+                ui.label("Min power");
+                tracker.track(ui.add(egui::Slider::new(&mut l.min_power, 0.0..=100.0).suffix(" %")));
                 ui.end_row();
-                ui.label("Max power");
-                changed |= ui.add(egui::Slider::new(&mut l.power, 0.0..=100.0).suffix(" %")).changed();
-                ui.end_row();
-                if l.mode == LayerMode::Image && l.dither == Dither::Grayscale {
-                    ui.label("Min power");
-                    changed |= ui.add(egui::Slider::new(&mut l.min_power, 0.0..=100.0).suffix(" %")).changed();
+            }
+            ui.label("Passes");
+            tracker.track(ui.add(egui::DragValue::new(&mut l.passes).range(1..=50)));
+            ui.end_row();
+            ui.label("Air assist");
+            tracker.discrete(ui.checkbox(&mut l.air_assist, "M8").changed());
+            ui.end_row();
+            let cut = l.mode == LayerMode::Line;
+            if l.mode.is_path() {
+                if cut {
+                    ui.label("Kerf offset");
+                    tracker.track(
+                        ui.add(egui::DragValue::new(&mut l.kerf_offset).speed(0.005).range(-5.0..=5.0).max_decimals(3).suffix(" mm")).on_hover_text(
+                            "Kerf compensation. Positive moves outer contours outward and holes inward so parts come out \
+                             to size (use half the measured cut width); negative does the reverse. Open paths are not \
+                             changed. Turn on Preview to see the compensated path.",
+                        ),
+                    );
                     ui.end_row();
                 }
-                ui.label("Passes");
-                changed |= ui.add(egui::DragValue::new(&mut l.passes).range(1..=50)).changed();
-                ui.end_row();
-                ui.label("Air assist");
-                changed |= ui.checkbox(&mut l.air_assist, "M8").changed();
-                ui.end_row();
-                let cut = l.mode == LayerMode::Line;
-                if l.mode.is_path() {
-                    if cut {
-                        ui.label("Kerf offset");
-                        changed |= ui
-                            .add(egui::DragValue::new(&mut l.kerf_offset).speed(0.005).range(-5.0..=5.0).max_decimals(3).suffix(" mm"))
-                            .on_hover_text(
-                                "Kerf compensation. Positive moves outer contours outward and holes inward so parts come out \
-                                 to size (use half the measured cut width); negative does the reverse. Open paths are not \
-                                 changed. Turn on Preview to see the compensated path.",
-                            )
-                            .changed();
-                        ui.end_row();
-                    }
-                    ui.label("Weld");
-                    changed |= ui
-                        .checkbox(&mut l.weld, "Weld before cutting")
+                ui.label("Weld");
+                tracker.discrete(
+                    ui.checkbox(&mut l.weld, "Weld before cutting")
                         .on_hover_text(
                             "Merge closed shapes whose outlines cross or touch (overlapping letters, circles, ...) into \
                              one outline at G-code time, so overlaps and shared edges are cut once. Shapes inside \
                              others without touching them (cut-outs) and open paths are not changed.",
                         )
-                        .changed();
-                    ui.end_row();
-                    if cut {
-                        ui.label("Tabs");
-                        ui.horizontal(|ui| {
-                            changed |= ui
-                                .add(egui::DragValue::new(&mut l.tab_count).range(0..=20))
-                                .on_hover_text(
-                                    "Holding tabs per closed outer contour (0 = off): short uncut bridges that keep the part in the sheet. \
-                                     Placed evenly along the contour, moved off corners where possible. Holes and open paths \
-                                     never get tabs; contours shorter than 3 × tab width get none, and fewer tabs fit on \
-                                     short ones. Turn on Preview to see the gaps.",
-                                )
-                                .changed();
-                            ui.add_enabled_ui(l.tab_count > 0, |ui| {
-                                ui.label("width");
-                                changed |= ui
-                                    .add(egui::DragValue::new(&mut l.tab_width).speed(0.05).range(0.1..=20.0).max_decimals(2).suffix(" mm"))
-                                    .changed();
-                            });
+                        .changed(),
+                );
+                ui.end_row();
+                if cut {
+                    ui.label("Tabs");
+                    ui.horizontal(|ui| {
+                        tracker.track(ui.add(egui::DragValue::new(&mut l.tab_count).range(0..=20)).on_hover_text(
+                            "Holding tabs per closed outer contour (0 = off): short uncut bridges that keep the part in the sheet. \
+                             Placed evenly along the contour, moved off corners where possible. Holes and open paths \
+                             never get tabs; contours shorter than 3 × tab width get none, and fewer tabs fit on \
+                             short ones. Turn on Preview to see the gaps.",
+                        ));
+                        ui.add_enabled_ui(l.tab_count > 0, |ui| {
+                            ui.label("width");
+                            tracker.track(ui.add(egui::DragValue::new(&mut l.tab_width).speed(0.05).range(0.1..=20.0).max_decimals(2).suffix(" mm")));
                         });
-                        ui.end_row();
-                        if l.tab_count > 0 && l.passes > 1 {
-                            ui.label("");
-                            changed |= ui
-                                .checkbox(&mut l.tabs_on_last_passes_only, "Tabs on last pass only")
+                    });
+                    ui.end_row();
+                    if l.tab_count > 0 && l.passes > 1 {
+                        ui.label("");
+                        tracker.discrete(
+                            ui.checkbox(&mut l.tabs_on_last_passes_only, "Tabs on last pass only")
                                 .on_hover_text("Earlier passes cut through the tabs, so only the last pass leaves them: thinner, easier-to-break tabs.")
-                                .changed();
-                            ui.end_row();
-                        }
+                                .changed(),
+                        );
+                        ui.end_row();
                     }
-                    ui.label("Seam");
-                    egui::ComboBox::from_id_salt(("seam", l.id)).selected_text(l.seam.label()).show_ui(ui, |ui| {
+                }
+                ui.label("Seam");
+                egui::ComboBox::from_id_salt(("seam", l.id))
+                    .selected_text(l.seam.label())
+                    .show_ui(ui, |ui| {
                         for m in Seam::ALL {
-                            changed |= ui.selectable_value(&mut l.seam, m, m.label()).changed();
+                            tracker.discrete(ui.selectable_value(&mut l.seam, m, m.label()).changed());
                         }
                     })
                     .response
@@ -2187,102 +2224,100 @@ impl App {
                          Lower-left: the point nearest each contour's lower-left corner, moved a little off a sharp \
                          corner onto the edge, so the seam lands in the same spot on every part.",
                     );
-                    ui.end_row();
-                    if cut {
-                        ui.label("Lead-in");
-                        ui.horizontal(|ui| {
-                            changed |= ui
-                                .add(egui::DragValue::new(&mut l.lead_in).speed(0.05).range(0.0..=20.0).max_decimals(2).suffix(" mm"))
-                                .on_hover_text(
-                                    "Start burning this far out in the scrap (outside outer contours, inside holes) and run \
-                                     into the contour, so the pierce mark is not on the part (0 = off). Shortened or dropped \
-                                     where it would cross the part or another path. Tabs stay clear of the seam.",
-                                )
-                                .changed();
-                            ui.add_enabled_ui(l.lead_in > 0.0, |ui| {
-                                egui::ComboBox::from_id_salt(("lead_kind", l.id)).width(70.0).selected_text(l.lead_in_kind.label()).show_ui(ui, |ui| {
-                                    for k in LeadKind::ALL {
-                                        changed |= ui.selectable_value(&mut l.lead_in_kind, k, k.label()).changed();
-                                    }
-                                });
+                ui.end_row();
+                if cut {
+                    ui.label("Lead-in");
+                    ui.horizontal(|ui| {
+                        tracker.track(
+                            ui.add(egui::DragValue::new(&mut l.lead_in).speed(0.05).range(0.0..=20.0).max_decimals(2).suffix(" mm")).on_hover_text(
+                                "Start burning this far out in the scrap (outside outer contours, inside holes) and run \
+                                 into the contour, so the pierce mark is not on the part (0 = off). Shortened or dropped \
+                                 where it would cross the part or another path. Tabs stay clear of the seam.",
+                            ),
+                        );
+                        ui.add_enabled_ui(l.lead_in > 0.0, |ui| {
+                            egui::ComboBox::from_id_salt(("lead_kind", l.id)).width(70.0).selected_text(l.lead_in_kind.label()).show_ui(ui, |ui| {
+                                for k in LeadKind::ALL {
+                                    tracker.discrete(ui.selectable_value(&mut l.lead_in_kind, k, k.label()).changed());
+                                }
                             });
                         });
-                        ui.end_row();
-                        ui.label("Overcut");
-                        changed |= ui
-                            .add(egui::DragValue::new(&mut l.overcut).speed(0.05).range(0.0..=10.0).max_decimals(2).suffix(" mm"))
-                            .on_hover_text("Keep cutting this far past the seam after closing a contour so the cut fully closes (0 = off). Never cuts through a tab.")
-                            .changed();
-                        ui.end_row();
-                    }
-                }
-                if !l.mode.is_path() {
-                    ui.label("Interval");
-                    ui.horizontal(|ui| {
-                        changed |= ui.add(egui::DragValue::new(&mut l.interval).speed(0.005).range(0.02..=2.0).max_decimals(3).suffix(" mm")).changed();
-                        ui.weak(format!("{:.0} DPI", 25.4 / l.interval.max(1e-3)));
                     });
                     ui.end_row();
-                    ui.label("Overscan");
-                    changed |= ui.add(egui::DragValue::new(&mut l.overscan).speed(0.1).range(0.0..=20.0).suffix(" mm")).changed();
-                    ui.end_row();
-                    ui.label("Bi-directional");
-                    changed |= ui.checkbox(&mut l.bidirectional, "").changed();
-                    ui.end_row();
-                }
-                if l.mode == LayerMode::Fill {
-                    ui.label("Scan angle");
-                    ui.horizontal(|ui| {
-                        changed |= ui
-                            .add(egui::DragValue::new(&mut l.scan_angle).speed(1.0).range(-180.0..=180.0).max_decimals(1).suffix("°"))
-                            .on_hover_text("Direction of the fill lines, counter-clockwise from +X (0 = horizontal rows)")
-                            .changed();
-                        for a in [0.0, 45.0, 90.0] {
-                            if ui.selectable_label(l.scan_angle == a, format!("{a:.0}°")).clicked() {
-                                l.scan_angle = a;
-                                changed = true;
-                            }
-                        }
-                    });
-                    ui.end_row();
-                    ui.label("Crosshatch");
-                    changed |= ui
-                        .checkbox(&mut l.crosshatch, "+90° pass")
-                        .on_hover_text("Run a second full fill pass perpendicular to the first (doubles the fill time)")
-                        .changed();
-                    ui.end_row();
-                    ui.label("Fill shapes");
-                    changed |= ui
-                        .checkbox(&mut l.fill_individually, "Individually")
-                        .on_hover_text("Fill each separate shape completely before moving to the next, instead of crossing empty gaps on every row.")
-                        .changed();
+                    ui.label("Overcut");
+                    tracker.track(
+                        ui.add(egui::DragValue::new(&mut l.overcut).speed(0.05).range(0.0..=10.0).max_decimals(2).suffix(" mm"))
+                            .on_hover_text("Keep cutting this far past the seam after closing a contour so the cut fully closes (0 = off). Never cuts through a tab."),
+                    );
                     ui.end_row();
                 }
-                if l.mode == LayerMode::Image {
-                    ui.label("Dither");
-                    egui::ComboBox::from_id_salt("dither").selected_text(l.dither.label()).show_ui(ui, |ui| {
-                        for d in Dither::ALL {
-                            changed |= ui.selectable_value(&mut l.dither, d, d.label()).changed();
-                        }
-                    });
-                    ui.end_row();
-                    if l.dither == Dither::Threshold {
-                        ui.label("Threshold");
-                        changed |= ui.add(egui::Slider::new(&mut l.threshold, 0..=255)).changed();
-                        ui.end_row();
-                    }
-                    ui.label("Invert");
-                    changed |= ui.checkbox(&mut l.invert, "").changed();
-                    ui.end_row();
-                }
-            });
-            if layer_selection_controls(ui, has_sel) {
-                self.sel = ids.into_iter().collect();
             }
+            if !l.mode.is_path() {
+                ui.label("Interval");
+                ui.horizontal(|ui| {
+                    tracker.track(ui.add(egui::DragValue::new(&mut l.interval).speed(0.005).range(0.02..=2.0).max_decimals(3).suffix(" mm")));
+                    ui.weak(format!("{:.0} DPI", 25.4 / l.interval.max(1e-3)));
+                });
+                ui.end_row();
+                ui.label("Overscan");
+                tracker.track(ui.add(egui::DragValue::new(&mut l.overscan).speed(0.1).range(0.0..=20.0).suffix(" mm")));
+                ui.end_row();
+                ui.label("Bi-directional");
+                tracker.discrete(ui.checkbox(&mut l.bidirectional, "").changed());
+                ui.end_row();
+            }
+            if l.mode == LayerMode::Fill {
+                ui.label("Scan angle");
+                ui.horizontal(|ui| {
+                    tracker.track(
+                        ui.add(egui::DragValue::new(&mut l.scan_angle).speed(1.0).range(-180.0..=180.0).max_decimals(1).suffix("°"))
+                            .on_hover_text("Direction of the fill lines, counter-clockwise from +X (0 = horizontal rows)"),
+                    );
+                    for a in [0.0, 45.0, 90.0] {
+                        if ui.selectable_label(l.scan_angle == a, format!("{a:.0}°")).clicked() && l.scan_angle != a {
+                            l.scan_angle = a;
+                            tracker.discrete(true);
+                        }
+                    }
+                });
+                ui.end_row();
+                ui.label("Crosshatch");
+                tracker.discrete(
+                    ui.checkbox(&mut l.crosshatch, "+90° pass")
+                        .on_hover_text("Run a second full fill pass perpendicular to the first (doubles the fill time)")
+                        .changed(),
+                );
+                ui.end_row();
+                ui.label("Fill shapes");
+                tracker.discrete(
+                    ui.checkbox(&mut l.fill_individually, "Individually")
+                        .on_hover_text("Fill each separate shape completely before moving to the next, instead of crossing empty gaps on every row.")
+                        .changed(),
+                );
+                ui.end_row();
+            }
+            if l.mode == LayerMode::Image {
+                ui.label("Dither");
+                egui::ComboBox::from_id_salt("dither").selected_text(l.dither.label()).show_ui(ui, |ui| {
+                    for d in Dither::ALL {
+                        tracker.discrete(ui.selectable_value(&mut l.dither, d, d.label()).changed());
+                    }
+                });
+                ui.end_row();
+                if l.dither == Dither::Threshold {
+                    ui.label("Threshold");
+                    tracker.track(ui.add(egui::Slider::new(&mut l.threshold, 0..=255)));
+                    ui.end_row();
+                }
+                ui.label("Invert");
+                tracker.discrete(ui.checkbox(&mut l.invert, "").changed());
+                ui.end_row();
+            }
+        });
+        if layer_selection_controls(ui, has_sel) {
+            self.sel = ids.into_iter().collect();
         }
-        if changed {
-            self.changed();
-        }
+        self.finish_layer_edits(id, before_layers, tracker);
     }
 
     fn laser_tab(&mut self, ui: &mut egui::Ui) {
@@ -3863,6 +3898,36 @@ fn short_port(p: &str) -> String {
     p.rsplit('/').next().unwrap_or(p).to_string()
 }
 
+/// Tracks direct layer setting edits across one frame of `App::layers_panel` so
+/// continuous drags and text entries coalesce into one undo step while discrete clicks
+/// record their own step immediately.
+struct LayerEditTracker {
+    continuous: Option<(egui::Id, bool)>,
+    discrete_changed: bool,
+    coalesced_active: bool,
+    prev_coalesce: Option<egui::Id>,
+}
+
+impl LayerEditTracker {
+    fn new(prev_coalesce: Option<egui::Id>) -> Self {
+        Self { continuous: None, discrete_changed: false, coalesced_active: false, prev_coalesce }
+    }
+
+    fn track(&mut self, resp: egui::Response) {
+        let active = resp.dragged() || resp.has_focus();
+        if self.prev_coalesce == Some(resp.id) && active {
+            self.coalesced_active = true;
+        }
+        if resp.changed() {
+            self.continuous = Some((resp.id, active));
+        }
+    }
+
+    fn discrete(&mut self, changed: bool) {
+        self.discrete_changed |= changed;
+    }
+}
+
 fn layer_selection_controls(ui: &mut egui::Ui, has_selection: bool) -> bool {
     ui.horizontal(|ui| {
         let clicked = ui.button("Select layer objects").clicked();
@@ -5228,5 +5293,207 @@ mod tests {
         assert_eq!(rows.len(), 1);
         assert_eq!(rows[0].result, "stopped");
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    fn layers_frame(app: &mut App, events: Vec<egui::Event>) -> Vec<(String, Rect)> {
+        let ctx = app.egui_ctx.clone();
+        let output = ctx.run_ui(
+            egui::RawInput {
+                screen_rect: Some(Rect::from_min_size(Pos2::ZERO, Vec2::new(400.0, 900.0))),
+                events,
+                ..Default::default()
+            },
+            |ui| {
+                egui::CentralPanel::no_frame().show(ui, |ui| {
+                    app.layers_panel(ui, 900.0);
+                });
+            },
+        );
+        let mut texts = Vec::new();
+        fn collect(shape: &egui::Shape, out: &mut Vec<(String, Rect)>) {
+            match shape {
+                egui::Shape::Text(t) => out.push((t.galley.text().to_string(), t.visual_bounding_rect())),
+                egui::Shape::Vec(v) => v.iter().for_each(|s| collect(s, out)),
+                _ => {}
+            }
+        }
+        for clipped in &output.shapes {
+            collect(&clipped.shape, &mut texts);
+        }
+        output.drop_without_applying_deltas();
+        texts
+    }
+
+    fn click_layers(app: &mut App, pos: Pos2) {
+        let btn = |pressed| egui::Event::PointerButton {
+            pos,
+            button: egui::PointerButton::Primary,
+            pressed,
+            modifiers: egui::Modifiers::NONE,
+        };
+        layers_frame(app, vec![egui::Event::PointerMoved(pos)]);
+        layers_frame(app, vec![btn(true)]);
+        layers_frame(app, vec![btn(false)]);
+        layers_frame(app, vec![]);
+    }
+
+    fn find_text(texts: &[(String, Rect)], needle: &str) -> Rect {
+        texts
+            .iter()
+            .find(|(t, _)| t == needle)
+            .map(|(_, r)| *r)
+            .unwrap_or_else(|| panic!("text {needle:?} not found in {texts:?}"))
+    }
+
+    #[test]
+    fn layer_slider_drag_coalesces_into_single_undo_step() {
+        let mut app = headless_app();
+        let lid = app.project.layer_for_color([0, 0, 0], LayerMode::Line);
+        app.cur_layer = Some(lid);
+        app.project.layer_mut(lid).unwrap().power = 80.0;
+        app.mark_clean();
+
+        // Warm up layout so the Grid column widths settle.
+        layers_frame(&mut app, vec![]);
+        let texts = layers_frame(&mut app, vec![]);
+        let power_label = find_text(&texts, "Max power");
+        let y = power_label.center().y;
+        let x0 = power_label.right() + 60.0;
+        let x1 = power_label.right() + 45.0;
+        let x2 = power_label.right() + 30.0;
+        let x3 = power_label.right() + 20.0;
+        let btn = |pos, pressed| egui::Event::PointerButton {
+            pos,
+            button: egui::PointerButton::Primary,
+            pressed,
+            modifiers: egui::Modifiers::NONE,
+        };
+
+        layers_frame(&mut app, vec![egui::Event::PointerMoved(Pos2::new(x0, y))]);
+        layers_frame(&mut app, vec![btn(Pos2::new(x0, y), true)]);
+        let after_down = app.project.layer(lid).unwrap().power;
+        layers_frame(&mut app, vec![egui::Event::PointerMoved(Pos2::new(x1, y))]);
+        let after_move1 = app.project.layer(lid).unwrap().power;
+        // Stationary frame mid-drag must keep coalescing active.
+        layers_frame(&mut app, vec![]);
+        layers_frame(&mut app, vec![egui::Event::PointerMoved(Pos2::new(x2, y))]);
+        layers_frame(&mut app, vec![egui::Event::PointerMoved(Pos2::new(x3, y))]);
+        layers_frame(&mut app, vec![btn(Pos2::new(x3, y), false)]);
+        layers_frame(&mut app, vec![]);
+
+        let dragged = app.project.layer(lid).unwrap().power;
+        assert_ne!(after_down, 80.0, "slider press should edit power");
+        assert!(dragged < after_move1 && after_move1 < after_down, "drag moved power across frames: {after_down} -> {after_move1} -> {dragged}");
+        assert_eq!(app.undo.len(), 1, "entire slider drag must coalesce into one undo step");
+        assert!(app.is_dirty());
+
+        // Starting a second drag after release creates a second undo step.
+        layers_frame(&mut app, vec![egui::Event::PointerMoved(Pos2::new(x0, y))]);
+        layers_frame(&mut app, vec![btn(Pos2::new(x0, y), true)]);
+        layers_frame(&mut app, vec![btn(Pos2::new(x0, y), false)]);
+        layers_frame(&mut app, vec![]);
+        let second = app.project.layer(lid).unwrap().power;
+        assert_ne!(second, dragged);
+        assert_eq!(app.undo.len(), 2);
+
+        app.do_undo();
+        assert_eq!(app.project.layer(lid).unwrap().power, dragged);
+        app.do_undo();
+        assert_eq!(app.project.layer(lid).unwrap().power, 80.0);
+        assert!(!app.is_dirty());
+
+        app.do_redo();
+        assert_eq!(app.project.layer(lid).unwrap().power, dragged);
+    }
+
+    #[test]
+    fn direct_layer_edits_record_undo_and_coalesce_continuous_controls() {
+        let mut app = headless_app();
+        let l0 = app.project.layer_for_color([0, 0, 0], LayerMode::Line);
+        let l1 = app.project.layer_for_color([255, 0, 0], LayerMode::Fill);
+        app.cur_layer = Some(l0);
+        app.mark_clean();
+
+        layers_frame(&mut app, vec![]);
+        let texts = layers_frame(&mut app, vec![]);
+
+        // 1. Speed DragValue multi-frame drag coalesces into 1 undo step.
+        let initial_speed = app.project.layer(l0).unwrap().speed;
+        let speed_rect = find_text(&texts, &format!("{initial_speed:.0}"));
+        let sy = speed_rect.center().y;
+        let btn = |pos, pressed| egui::Event::PointerButton {
+            pos,
+            button: egui::PointerButton::Primary,
+            pressed,
+            modifiers: egui::Modifiers::NONE,
+        };
+        let p0 = speed_rect.center();
+        let p1 = Pos2::new(p0.x + 15.0, sy);
+        let p2 = Pos2::new(p0.x + 35.0, sy);
+        layers_frame(&mut app, vec![egui::Event::PointerMoved(p0)]);
+        layers_frame(&mut app, vec![btn(p0, true)]);
+        layers_frame(&mut app, vec![egui::Event::PointerMoved(p1)]);
+        layers_frame(&mut app, vec![egui::Event::PointerMoved(p2)]);
+        layers_frame(&mut app, vec![btn(p2, false)]);
+        layers_frame(&mut app, vec![]);
+        let dragged_speed = app.project.layer(l0).unwrap().speed;
+        assert!(dragged_speed > initial_speed);
+        assert_eq!(app.undo.len(), 1);
+
+        // 2. Discrete checkbox edit (Air assist) records its own undo step.
+        let texts = layers_frame(&mut app, vec![]);
+        let air_rect = find_text(&texts, "M8");
+        let air_before = app.project.layer(l0).unwrap().air_assist;
+        click_layers(&mut app, air_rect.center());
+        assert_ne!(app.project.layer(l0).unwrap().air_assist, air_before);
+        assert_eq!(app.undo.len(), 2);
+
+        // 3. Layer list reorder (▼ on row 0) records its own undo step.
+        let texts = layers_frame(&mut app, vec![]);
+        let down_rect = find_text(&texts, "▼");
+        click_layers(&mut app, down_rect.center());
+        assert_eq!(app.project.layers.iter().map(|l| l.id).collect::<Vec<_>>(), vec![l1, l0]);
+        assert_eq!(app.undo.len(), 3);
+
+        // 4. Layer list mode ComboBox edit records its own undo step.
+        let texts = layers_frame(&mut app, vec![]);
+        let cut_rect = find_text(&texts, "Cut");
+        click_layers(&mut app, cut_rect.center());
+        let texts = layers_frame(&mut app, vec![]);
+        let mark_rect = find_text(&texts, "Mark");
+        click_layers(&mut app, mark_rect.center());
+        assert_eq!(app.project.layer(l0).unwrap().mode, LayerMode::Mark);
+        assert_eq!(app.undo.len(), 4);
+
+        // 5. Name TextEdit typing coalesces multiple keystrokes into 1 undo step.
+        let texts = layers_frame(&mut app, vec![]);
+        let old_name = app.project.layer(l0).unwrap().name.clone();
+        let name_label = find_text(&texts, "Name");
+        click_layers(&mut app, Pos2::new(name_label.right() + 40.0, name_label.center().y));
+        layers_frame(&mut app, vec![egui::Event::Text("X".into())]);
+        layers_frame(&mut app, vec![egui::Event::Text("Y".into())]);
+        layers_frame(&mut app, vec![egui::Event::Key {
+            key: Key::Enter,
+            physical_key: None,
+            pressed: true,
+            repeat: false,
+            modifiers: egui::Modifiers::NONE,
+        }]);
+        layers_frame(&mut app, vec![]);
+        assert_ne!(app.project.layer(l0).unwrap().name, old_name);
+        assert_eq!(app.undo.len(), 5);
+
+        // Unwind every edit cleanly via Undo back to the initial clean state.
+        app.do_undo();
+        assert_eq!(app.project.layer(l0).unwrap().name, old_name);
+        app.do_undo();
+        assert_eq!(app.project.layer(l0).unwrap().mode, LayerMode::Line);
+        app.do_undo();
+        assert_eq!(app.project.layers.iter().map(|l| l.id).collect::<Vec<_>>(), vec![l0, l1]);
+        app.do_undo();
+        assert_eq!(app.project.layer(l0).unwrap().air_assist, air_before);
+        app.do_undo();
+        assert_eq!(app.project.layer(l0).unwrap().speed, initial_speed);
+        assert!(!app.is_dirty());
     }
 }
