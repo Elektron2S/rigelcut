@@ -69,6 +69,13 @@ enable_usb_access() {
   fi
 }
 
+# The per-user hicolor folder has no index.theme, so -t is needed or the cache
+# isn't rebuilt, and a stale cache from another app hides the RigelCut icon.
+refresh_icon_cache() {
+  command -v gtk-update-icon-cache >/dev/null || return 0
+  gtk-update-icon-cache -f -t -q "$HOME/.local/share/icons/hicolor" 2>/dev/null || true
+}
+
 if [ "$UNINSTALL" = 1 ]; then
   bold "Uninstalling RigelCut"
   rm -f "$BIN_DIR/rigelcut" "$APP_DIR/rigelcut.desktop" "$ICON_DIR/rigelcut.svg"
@@ -82,6 +89,7 @@ if [ "$UNINSTALL" = 1 ]; then
     ok "kept settings in $CONF_DIR (use --purge to delete)"
   fi
   command -v update-desktop-database >/dev/null && update-desktop-database "$APP_DIR" 2>/dev/null || true
+  refresh_icon_cache
   exit 0
 fi
 
@@ -207,7 +215,7 @@ DESK
 command -v update-desktop-database >/dev/null && update-desktop-database "$APP_DIR" 2>/dev/null || true
 # rigelcut:// links open RigelCut (used by Snap/Flatpak Inkscape, which can't start it directly)
 command -v xdg-mime >/dev/null && xdg-mime default rigelcut.desktop x-scheme-handler/rigelcut 2>/dev/null || true
-command -v gtk-update-icon-cache >/dev/null && gtk-update-icon-cache -q "$HOME/.local/share/icons/hicolor" 2>/dev/null || true
+refresh_icon_cache
 ok "$BIN_DIR/rigelcut"
 ok "app menu entry \"RigelCut\""
 mkdir -p "$DATA_DIR"
