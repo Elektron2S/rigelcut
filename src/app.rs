@@ -2145,18 +2145,18 @@ impl App {
         let l = self.project.layer_mut(id).unwrap();
         egui::Grid::new("layer_settings").num_columns(2).show(ui, |ui| {
             ui.label("Speed");
-            tracker.track("speed", ui.add(egui::DragValue::new(&mut l.speed).speed(10.0).range(1.0..=MAX_RATE).clamp_existing_to_range(false).suffix(" mm/min")));
+            tracker.track_drag("speed", ui, &mut l.speed, 1.0..=MAX_RATE, |dv| dv.speed(10.0).suffix(" mm/min"));
             ui.end_row();
             ui.label("Max power");
-            tracker.track("power", ui.add(egui::Slider::new(&mut l.power, 0.0..=100.0).clamping(egui::SliderClamping::Edits).suffix(" %")));
+            tracker.track_slider("power", ui, &mut l.power, 0.0..=100.0, |s| s.suffix(" %"));
             ui.end_row();
             if l.mode == LayerMode::Image && l.dither == Dither::Grayscale {
                 ui.label("Min power");
-                tracker.track("min_power", ui.add(egui::Slider::new(&mut l.min_power, 0.0..=100.0).clamping(egui::SliderClamping::Edits).suffix(" %")));
+                tracker.track_slider("min_power", ui, &mut l.min_power, 0.0..=100.0, |s| s.suffix(" %"));
                 ui.end_row();
             }
             ui.label("Passes");
-            tracker.track("passes", ui.add(egui::DragValue::new(&mut l.passes).range(1..=50).clamp_existing_to_range(false)));
+            tracker.track_drag("passes", ui, &mut l.passes, 1..=50, |dv| dv);
             ui.end_row();
             ui.label("Air assist");
             tracker.discrete(ui.checkbox(&mut l.air_assist, "M8").changed());
@@ -2165,14 +2165,13 @@ impl App {
             if l.mode.is_path() {
                 if cut {
                     ui.label("Kerf offset");
-                    tracker.track(
-                        "kerf_offset",
-                        ui.add(egui::DragValue::new(&mut l.kerf_offset).speed(0.005).range(-5.0..=5.0).clamp_existing_to_range(false).max_decimals(3).suffix(" mm")).on_hover_text(
+                    tracker
+                        .track_drag("kerf_offset", ui, &mut l.kerf_offset, -5.0..=5.0, |dv| dv.speed(0.005).max_decimals(3).suffix(" mm"))
+                        .on_hover_text(
                             "Kerf compensation. Positive moves outer contours outward and holes inward so parts come out \
                              to size (use half the measured cut width); negative does the reverse. Open paths are not \
                              changed. Turn on Preview to see the compensated path.",
-                        ),
-                    );
+                        );
                     ui.end_row();
                 }
                 ui.label("Weld");
@@ -2189,18 +2188,15 @@ impl App {
                 if cut {
                     ui.label("Tabs");
                     ui.horizontal(|ui| {
-                        tracker.track(
-                            "tab_count",
-                            ui.add(egui::DragValue::new(&mut l.tab_count).range(0..=20).clamp_existing_to_range(false)).on_hover_text(
-                                "Holding tabs per closed outer contour (0 = off): short uncut bridges that keep the part in the sheet. \
-                                 Placed evenly along the contour, moved off corners where possible. Holes and open paths \
-                                 never get tabs; contours shorter than 3 × tab width get none, and fewer tabs fit on \
-                                 short ones. Turn on Preview to see the gaps.",
-                            ),
+                        tracker.track_drag("tab_count", ui, &mut l.tab_count, 0..=20, |dv| dv).on_hover_text(
+                            "Holding tabs per closed outer contour (0 = off): short uncut bridges that keep the part in the sheet. \
+                             Placed evenly along the contour, moved off corners where possible. Holes and open paths \
+                             never get tabs; contours shorter than 3 × tab width get none, and fewer tabs fit on \
+                             short ones. Turn on Preview to see the gaps.",
                         );
                         ui.add_enabled_ui(l.tab_count > 0, |ui| {
                             ui.label("width");
-                            tracker.track("tab_width", ui.add(egui::DragValue::new(&mut l.tab_width).speed(0.05).range(0.1..=20.0).clamp_existing_to_range(false).max_decimals(2).suffix(" mm")));
+                            tracker.track_drag("tab_width", ui, &mut l.tab_width, 0.1..=20.0, |dv| dv.speed(0.05).max_decimals(2).suffix(" mm"));
                         });
                     });
                     ui.end_row();
@@ -2232,13 +2228,10 @@ impl App {
                 if cut {
                     ui.label("Lead-in");
                     ui.horizontal(|ui| {
-                        tracker.track(
-                            "lead_in",
-                            ui.add(egui::DragValue::new(&mut l.lead_in).speed(0.05).range(0.0..=20.0).clamp_existing_to_range(false).max_decimals(2).suffix(" mm")).on_hover_text(
-                                "Start burning this far out in the scrap (outside outer contours, inside holes) and run \
-                                 into the contour, so the pierce mark is not on the part (0 = off). Shortened or dropped \
-                                 where it would cross the part or another path. Tabs stay clear of the seam.",
-                            ),
+                        tracker.track_drag("lead_in", ui, &mut l.lead_in, 0.0..=20.0, |dv| dv.speed(0.05).max_decimals(2).suffix(" mm")).on_hover_text(
+                            "Start burning this far out in the scrap (outside outer contours, inside holes) and run \
+                             into the contour, so the pierce mark is not on the part (0 = off). Shortened or dropped \
+                             where it would cross the part or another path. Tabs stay clear of the seam.",
                         );
                         ui.add_enabled_ui(l.lead_in > 0.0, |ui| {
                             egui::ComboBox::from_id_salt(("lead_kind", l.id)).width(70.0).selected_text(l.lead_in_kind.label()).show_ui(ui, |ui| {
@@ -2250,23 +2243,21 @@ impl App {
                     });
                     ui.end_row();
                     ui.label("Overcut");
-                    tracker.track(
-                        "overcut",
-                        ui.add(egui::DragValue::new(&mut l.overcut).speed(0.05).range(0.0..=10.0).clamp_existing_to_range(false).max_decimals(2).suffix(" mm"))
-                            .on_hover_text("Keep cutting this far past the seam after closing a contour so the cut fully closes (0 = off). Never cuts through a tab."),
-                    );
+                    tracker
+                        .track_drag("overcut", ui, &mut l.overcut, 0.0..=10.0, |dv| dv.speed(0.05).max_decimals(2).suffix(" mm"))
+                        .on_hover_text("Keep cutting this far past the seam after closing a contour so the cut fully closes (0 = off). Never cuts through a tab.");
                     ui.end_row();
                 }
             }
             if !l.mode.is_path() {
                 ui.label("Interval");
                 ui.horizontal(|ui| {
-                    tracker.track("interval", ui.add(egui::DragValue::new(&mut l.interval).speed(0.005).range(0.02..=2.0).clamp_existing_to_range(false).max_decimals(3).suffix(" mm")));
+                    tracker.track_drag("interval", ui, &mut l.interval, 0.02..=2.0, |dv| dv.speed(0.005).max_decimals(3).suffix(" mm"));
                     ui.weak(format!("{:.0} DPI", 25.4 / l.interval.max(1e-3)));
                 });
                 ui.end_row();
                 ui.label("Overscan");
-                tracker.track("overscan", ui.add(egui::DragValue::new(&mut l.overscan).speed(0.1).range(0.0..=20.0).clamp_existing_to_range(false).suffix(" mm")));
+                tracker.track_drag("overscan", ui, &mut l.overscan, 0.0..=20.0, |dv| dv.speed(0.1).suffix(" mm"));
                 ui.end_row();
                 ui.label("Bi-directional");
                 tracker.discrete(ui.checkbox(&mut l.bidirectional, "").changed());
@@ -2275,11 +2266,9 @@ impl App {
             if l.mode == LayerMode::Fill {
                 ui.label("Scan angle");
                 ui.horizontal(|ui| {
-                    tracker.track(
-                        "scan_angle",
-                        ui.add(egui::DragValue::new(&mut l.scan_angle).speed(1.0).range(-180.0..=180.0).clamp_existing_to_range(false).max_decimals(1).suffix("°"))
-                            .on_hover_text("Direction of the fill lines, counter-clockwise from +X (0 = horizontal rows)"),
-                    );
+                    tracker
+                        .track_drag("scan_angle", ui, &mut l.scan_angle, -180.0..=180.0, |dv| dv.speed(1.0).max_decimals(1).suffix("°"))
+                        .on_hover_text("Direction of the fill lines, counter-clockwise from +X (0 = horizontal rows)");
                     for a in [0.0, 45.0, 90.0] {
                         if ui.selectable_label(l.scan_angle == a, format!("{a:.0}°")).clicked() && l.scan_angle != a {
                             l.scan_angle = a;
@@ -2313,7 +2302,7 @@ impl App {
                 ui.end_row();
                 if l.dither == Dither::Threshold {
                     ui.label("Threshold");
-                    tracker.track("threshold", ui.add(egui::Slider::new(&mut l.threshold, 0..=255).clamping(egui::SliderClamping::Edits)));
+                    tracker.track_slider("threshold", ui, &mut l.threshold, 0..=255, |s| s);
                     ui.end_row();
                 }
                 ui.label("Invert");
@@ -3930,6 +3919,52 @@ impl LayerEditTracker {
 
     fn track(&mut self, field: &'static str, resp: egui::Response) {
         self.track_with_changed(field, &resp, resp.changed());
+    }
+
+    /// Adds a `DragValue` that leaves pre-existing out-of-range values untouched on redraw
+    /// while still clamping every user edit (including ArrowUp/ArrowDown, which egui leaves
+    /// unclamped when `clamp_existing_to_range(false)` is set).
+    fn track_drag<Num: egui::emath::Numeric>(
+        &mut self,
+        field: &'static str,
+        ui: &mut egui::Ui,
+        value: &mut Num,
+        range: std::ops::RangeInclusive<Num>,
+        configure: impl FnOnce(egui::DragValue<'_>) -> egui::DragValue<'_>,
+    ) -> egui::Response {
+        let before = value.to_f64();
+        let resp = ui.add(configure(egui::DragValue::new(value).range(range.clone()).clamp_existing_to_range(false)));
+        let changed = Self::clamp_edit(value, before, &range, resp.changed());
+        self.track_with_changed(field, &resp, changed);
+        resp
+    }
+
+    /// Adds a `Slider` with `SliderClamping::Edits` and clamps ArrowUp/ArrowDown edits on
+    /// its embedded `DragValue` as well.
+    fn track_slider<Num: egui::emath::Numeric>(
+        &mut self,
+        field: &'static str,
+        ui: &mut egui::Ui,
+        value: &mut Num,
+        range: std::ops::RangeInclusive<Num>,
+        configure: impl FnOnce(egui::Slider<'_>) -> egui::Slider<'_>,
+    ) -> egui::Response {
+        let before = value.to_f64();
+        let resp = ui.add(configure(egui::Slider::new(value, range.clone()).clamping(egui::SliderClamping::Edits)));
+        let changed = Self::clamp_edit(value, before, &range, resp.changed());
+        self.track_with_changed(field, &resp, changed);
+        resp
+    }
+
+    fn clamp_edit<Num: egui::emath::Numeric>(value: &mut Num, before: f64, range: &std::ops::RangeInclusive<Num>, resp_changed: bool) -> bool {
+        if !resp_changed {
+            return false;
+        }
+        let clamped = value.to_f64().clamp(range.start().to_f64(), range.end().to_f64());
+        if clamped != value.to_f64() {
+            *value = Num::from_f64(clamped);
+        }
+        value.to_f64() != before
     }
 
     fn track_with_changed(&mut self, field: &'static str, resp: &egui::Response, changed: bool) {
@@ -5592,6 +5627,45 @@ mod tests {
         assert_eq!(app.project.layer(lid).unwrap().power, 50.0);
         app.do_undo();
         assert_eq!(app.project.layer(lid).unwrap().power, 80.0);
+        assert!(!app.is_dirty());
+    }
+
+    #[test]
+    fn arrow_keys_at_layer_limits_respect_range_and_skip_noop_undo() {
+        let mut app = headless_app();
+        let lid = app.project.layer_for_color([0, 0, 0], LayerMode::Line);
+        app.cur_layer = Some(lid);
+        app.project.layer_mut(lid).unwrap().passes = 50;
+        app.project.layer_mut(lid).unwrap().power = 100.0;
+        app.mark_clean();
+
+        layers_frame(&mut app, vec![]);
+        let texts = layers_frame(&mut app, vec![]);
+        let passes_val = find_text(&texts, "50");
+
+        let key = |k| egui::Event::Key {
+            key: k,
+            physical_key: None,
+            pressed: true,
+            repeat: false,
+            modifiers: egui::Modifiers::NONE,
+        };
+
+        // Focus Passes at its upper limit (50) and press ArrowUp, then Escape.
+        click_layers(&mut app, passes_val.center());
+        layers_frame(&mut app, vec![key(egui::Key::ArrowUp)]);
+        assert_eq!(app.project.layer(lid).unwrap().passes, 50, "ArrowUp must not exceed passes range 1..=50");
+        assert!(app.undo.is_empty(), "clamped no-op ArrowUp must not push an Undo step");
+        layers_frame(&mut app, vec![key(egui::Key::Escape)]);
+        assert_eq!(app.project.layer(lid).unwrap().passes, 50);
+
+        // Same check on Slider's embedded DragValue at upper limit (100%).
+        let texts = layers_frame(&mut app, vec![]);
+        let power_val = find_text(&texts, "100.0");
+        click_layers(&mut app, power_val.center());
+        layers_frame(&mut app, vec![key(egui::Key::ArrowUp)]);
+        assert_eq!(app.project.layer(lid).unwrap().power, 100.0, "ArrowUp must not exceed power range 0..=100");
+        assert!(app.undo.is_empty());
         assert!(!app.is_dirty());
     }
 }
