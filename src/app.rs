@@ -631,7 +631,10 @@ impl App {
                 self.sel.clear();
                 self.note_file(&path, false);
                 self.project_path = Some(path);
-                self.link_seen = self.project.linked_file_stamp;
+                self.link_seen = self
+                    .project
+                    .linked_file_stamp
+                    .or_else(|| self.project.linked_file.as_deref().and_then(file_key));
                 self.link_pending = None;
                 self.changed();
                 self.mark_clean();
@@ -4371,35 +4374,30 @@ mod tests {
     }
 
     #[test]
-    fn reopening_project_without_a_stamp_keeps_saved_objects_if_svg_is_invalid() {
+    fn reopening_project_without_a_stamp_keeps_deleted_svg_objects_removed() {
         let mut app = headless_app();
         app.settings_load_failed = true;
         let svg = linked_pair(
             &mut app,
-            "legacy-invalid",
+            "legacy-deleted",
             r#"<rect x="10" y="20" width="15" height="15"/><rect x="60" y="20" width="15" height="15"/>"#,
         );
         let rcut = svg.with_extension(Project::EXTENSION);
+        app.sel = BTreeSet::from([app.project.objects[1].id]);
+        app.delete_selection();
         app.project.linked_file_stamp = None;
         assert!(app.save_project_to(rcut.clone()));
         let next_id = app.project.next_id;
-        std::fs::write(&svg, "<svg").unwrap();
         app.open_any(rcut.clone());
         poll_settled_link(&mut app);
-
-        assert_eq!(app.project.objects.len(), 2);
-        assert_eq!(app.project.next_id, next_id);
-        assert!(app.project.linked_file_stamp.is_none());
-        assert!(!app.is_dirty());
-        assert!(matches!(&app.message, Some((message, true, _)) if message.contains("parsing SVG")));
-
-        write_linked_pair(&svg, r#"<circle cx="40" cy="40" r="20"/>"#);
-        poll_settled_link(&mut app);
-        assert_eq!(app.project.objects.len(), 1);
-        assert!(app.project.linked_file_stamp.is_some());
-        assert!(app.is_dirty());
         std::fs::remove_file(svg).unwrap();
         std::fs::remove_file(rcut).unwrap();
+
+        assert_eq!(app.project.objects.len(), 1);
+        assert_eq!(app.project.next_id, next_id);
+        assert!(app.project.linked_file_stamp.is_none());
+        assert!(app.undo.is_empty());
+        assert!(!app.is_dirty());
     }
 
     #[test]
