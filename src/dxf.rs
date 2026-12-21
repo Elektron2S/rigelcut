@@ -59,6 +59,7 @@ impl DxfReport {
 // ---------------------------------------------------------------- parsing --
 
 type Pairs = Vec<(i32, String)>;
+type Point3 = [f64; 3];
 
 struct Rec {
     kind: String,
@@ -80,7 +81,7 @@ struct LayerDef {
 }
 
 struct Block {
-    base: P,
+    base: Point3,
     ents: Vec<Ent>,
 }
 
@@ -102,6 +103,10 @@ fn get(d: &Pairs, code: i32) -> Option<&str> {
 
 fn getf(d: &Pairs, code: i32, default: f64) -> f64 {
     get(d, code).and_then(|v| v.trim().parse::<f64>().ok()).filter(|v| v.is_finite()).unwrap_or(default)
+}
+
+fn point3(d: &Pairs, code: i32) -> Point3 {
+    [getf(d, code, 0.0), getf(d, code + 10, 0.0), getf(d, code + 20, 0.0)]
 }
 
 fn geti(d: &Pairs, code: i32) -> Option<i64> {
@@ -320,7 +325,7 @@ fn build_doc(recs: Vec<Rec>, warnings: &mut Vec<String>) -> Result<Doc> {
                             doc.blocks.insert(name, b);
                         }
                         let name = key(get(&rec.d, 2).unwrap_or(""));
-                        cur = Some((name, Block { base: P::new(getf(&rec.d, 10, 0.0), getf(&rec.d, 20, 0.0)), ents: Vec::new() }));
+                        cur = Some((name, Block { base: point3(&rec.d, 10), ents: Vec::new() }));
                     }
                     "ENDBLK" => {
                         if let Some((name, b)) = cur.take() {
@@ -355,23 +360,54 @@ fn max_scale(m: &Affine) -> f64 {
     m.a.hypot(m.b).max(m.c.hypot(m.d))
 }
 
-/// OCS to WCS (x, y part) for an entity extrusion direction (210/220/230),
-/// following the DXF "arbitrary axis" algorithm. Identity for the usual +Z.
-fn ocs(d: &Pairs) -> Affine {
-    let n = (getf(d, 210, 0.0), getf(d, 220, 0.0), getf(d, 230, 1.0));
-    let len = (n.0 * n.0 + n.1 * n.1 + n.2 * n.2).sqrt();
-    if len < 1e-12 {
-        return Affine::IDENTITY;
+#[derive(Clone, Copy)]
+struct Transform3 {
+    axes: [Point3; 3],
+    offset: Point3,
+}
+
+impl Transform3 {
+    fn from_xy(m: Affine, sz: f64, tz: f64) -> Self {
+        Self { axes: [[m.a, m.b, 0.0], [m.c, m.d, 0.0], [0.0, 0.0, sz]], offset: [m.e, m.f, tz] }
     }
-    let n = (n.0 / len, n.1 / len, n.2 / len);
-    if n.0.abs() < 1e-9 && n.1.abs() < 1e-9 {
-        return if n.2 < 0.0 { Affine::scale(-1.0, 1.0) } else { Affine::IDENTITY };
+
+    fn vector(&self, [x, y, z]: Point3) -> Point3 {
+        std::array::from_fn(|i| self.axes[0][i] * x + self.axes[1][i] * y + self.axes[2][i] * z)
     }
-    let ax = if n.0.abs() < 1.0 / 64.0 && n.1.abs() < 1.0 / 64.0 { (n.2, 0.0, -n.0) } else { (-n.1, n.0, 0.0) };
-    let l = (ax.0 * ax.0 + ax.1 * ax.1 + ax.2 * ax.2).sqrt();
-    let ax = (ax.0 / l, ax.1 / l, ax.2 / l);
-    let ay = (n.1 * ax.2 - n.2 * ax.1, n.2 * ax.0 - n.0 * ax.2, n.0 * ax.1 - n.1 * ax.0);
-    Affine { a: ax.0, b: ax.1, c: ay.0, d: ay.1, e: 0.0, f: 0.0 }
+
+    fn point(&self, p: Point3) -> Point3 {
+        let v = self.vector(p);
+        std::array::from_fn(|i| v[i] + self.offset[i])
+    }
+
+    fn then_after(&self, other: &Self) -> Self {
+        Self { axes: other.axes.map(|axis| self.vector(axis)), offset: self.point(other.offset) }
+    }
+
+    fn xy(&self) -> Affine {
+        let [[a, b, _], [c, d, _], _] = self.axes;
+        let [e, f, _] = self.offset;
+        Affine { a, b, c, d, e, f }
+    }
+}
+
+fn cross([ax, ay, az]: Point3, [bx, by, bz]: Point3) -> Point3 {
+    [ay * bz - az * by, az * bx - ax * bz, ax * by - ay * bx]
+}
+
+fn extrusion(d: &Pairs) -> Point3 {
+    let [x, y, z] = [getf(d, 210, 0.0), getf(d, 220, 0.0), getf(d, 230, 1.0)];
+    let len = x.hypot(y).hypot(z);
+    if len < 1e-12 { [0.0, 0.0, 1.0] } else { [x / len, y / len, z / len] }
+}
+
+/// OCS to WCS, following the DXF arbitrary axis algorithm.
+fn ocs(d: &Pairs) -> Transform3 {
+    let n @ [nx, ny, nz] = extrusion(d);
+    let ax = if nx.abs() < 1.0 / 64.0 && ny.abs() < 1.0 / 64.0 { [nz, 0.0, -nx] } else { [-ny, nx, 0.0] };
+    let len = ax[0].hypot(ax[1]).hypot(ax[2]);
+    let ax = ax.map(|v| v / len);
+    Transform3 { axes: [ax, cross(n, ax), n], offset: [0.0; 3] }
 }
 
 /// Points of a circular arc (start and end included). The chord sag stays
@@ -559,7 +595,7 @@ fn fit_curve(fit: &[P], tol: f64) -> Vec<P> {
 
 #[derive(Clone)]
 struct Frame {
-    m: Affine,
+    m: Transform3,
     /// Layer / colour a "0" layer or BYBLOCK colour inside a block resolves to.
     layer: Option<String>,
     color: Option<[u8; 3]>,
@@ -669,12 +705,12 @@ impl Importer<'_> {
                 "LINE" => {
                     let a = P::new(getf(&e.d, 10, 0.0), getf(&e.d, 20, 0.0));
                     let b = P::new(getf(&e.d, 11, 0.0), getf(&e.d, 21, 0.0));
-                    self.emit(e, frame, &frame.m, vec![a, b], false)?;
+                    self.emit(e, frame, &frame.m.xy(), vec![a, b], false)?;
                 }
                 "LWPOLYLINE" => self.lwpolyline(e, frame)?,
                 "POLYLINE" => self.polyline(e, frame)?,
                 "CIRCLE" => {
-                    let m = frame.m.then_after(&ocs(&e.d));
+                    let m = frame.m.then_after(&ocs(&e.d)).xy();
                     let (c, r) = (P::new(getf(&e.d, 10, 0.0), getf(&e.d, 20, 0.0)), getf(&e.d, 40, 0.0));
                     if r > 0.0 {
                         let pts = arc_points(c, r, 0.0, TAU, self.tol / max_scale(&m).max(1e-12), 12);
@@ -682,7 +718,7 @@ impl Importer<'_> {
                     }
                 }
                 "ARC" => {
-                    let m = frame.m.then_after(&ocs(&e.d));
+                    let m = frame.m.then_after(&ocs(&e.d)).xy();
                     let (c, r) = (P::new(getf(&e.d, 10, 0.0), getf(&e.d, 20, 0.0)), getf(&e.d, 40, 0.0));
                     let a0 = getf(&e.d, 50, 0.0).to_radians();
                     let mut a1 = getf(&e.d, 51, 360.0).to_radians();
@@ -746,7 +782,7 @@ impl Importer<'_> {
         if verts.len() < 2 {
             return Ok(());
         }
-        let m = frame.m.then_after(&ocs(&e.d));
+        let m = frame.m.then_after(&ocs(&e.d)).xy();
         let tol = self.tol / max_scale(&m).max(1e-12);
         let mut pts = vec![verts[0].0];
         for i in 0..verts.len() - 1 {
@@ -761,19 +797,15 @@ impl Importer<'_> {
 
     fn ellipse(&mut self, e: &Ent, frame: &Frame) -> Result<()> {
         // An ELLIPSE stores its center and major axis in WCS, unlike an ARC or CIRCLE.
-        let c = P::new(getf(&e.d, 10, 0.0), getf(&e.d, 20, 0.0));
-        let (mx, my, mz) = (getf(&e.d, 11, 0.0), getf(&e.d, 21, 0.0), getf(&e.d, 31, 0.0));
+        let major @ [mx, my, mz] = point3(&e.d, 11);
         let ratio = getf(&e.d, 40, 1.0).clamp(1e-9, 1e9);
-        let a = mx.hypot(my).hypot(mz);
-        if a < 1e-12 {
+        if mx.hypot(my).hypot(mz) < 1e-12 {
             return Ok(());
         }
-        let (nx, ny, nz) = (getf(&e.d, 210, 0.0), getf(&e.d, 220, 0.0), getf(&e.d, 230, 1.0));
-        let len = nx.hypot(ny).hypot(nz);
-        let (nx, ny, nz) = if len < 1e-12 { (0.0, 0.0, 1.0) } else { (nx / len, ny / len, nz / len) };
-        let major = P::new(mx, my);
-        // XY projection of the scaled cross product of the unit normal and major axis.
-        let minor = P::new((ny * mz - nz * my) * ratio, (nz * mx - nx * mz) * ratio);
+        let minor = cross(extrusion(&e.d), major).map(|v| v * ratio);
+        let [cx, cy, _] = frame.m.point(point3(&e.d, 10));
+        let [ax, ay, _] = frame.m.vector(major);
+        let [bx, by, _] = frame.m.vector(minor);
         let t0 = getf(&e.d, 41, 0.0);
         let mut t1 = getf(&e.d, 42, TAU);
         while t1 <= t0 {
@@ -782,24 +814,26 @@ impl Importer<'_> {
         if t1 - t0 > TAU {
             t1 = t0 + TAU;
         }
-        let tol = self.tol / max_scale(&frame.m).max(1e-12);
-        let big = a.max(a * ratio);
+        let tol = self.tol;
+        // Bound the stretch of the unit circle even when the projected axes aren't orthogonal.
+        let big = ax.hypot(ay).hypot(bx.hypot(by));
         let dth = if tol >= 2.0 * big { PI / 2.0 } else { 2.0 * (1.0 - tol / big).clamp(-1.0, 1.0).acos() };
         let mut n = (((t1 - t0) / dth.max(1e-3)).ceil() as usize).clamp(4, 20_000);
         if t1 - t0 >= TAU - 1e-9 {
             n = n.div_ceil(4) * 4;
         }
-        let f = |t: f64| P::new(c.x + major.x * t.cos() + minor.x * t.sin(), c.y + major.y * t.cos() + minor.y * t.sin());
+        let f = |t: f64| P::new(cx + ax * t.cos() + bx * t.sin(), cy + ay * t.cos() + by * t.sin());
         let mut pts: Vec<P> = (0..=n).map(|i| f(t0 + (t1 - t0) * i as f64 / n as f64)).collect();
         let full = t1 - t0 >= TAU - 1e-9;
         if full {
             pts[n] = pts[0];
         }
-        self.emit(e, frame, &frame.m, pts, full)
+        self.emit(e, frame, &Affine::IDENTITY, pts, full)
     }
 
     fn spline(&mut self, e: &Ent, frame: &Frame) -> Result<()> {
-        let tol = self.tol / max_scale(&frame.m).max(1e-12);
+        let m = frame.m.xy();
+        let tol = self.tol / max_scale(&m).max(1e-12);
         let degree = geti(&e.d, 71).unwrap_or(3).clamp(1, 32) as usize;
         let ctrl = points(&e.d, 10, 20);
         let fit = points(&e.d, 11, 21);
@@ -815,7 +849,7 @@ impl Importer<'_> {
             self.skip("SPLINE (invalid)");
             return Ok(());
         };
-        self.emit(e, frame, &frame.m, pts, closed)
+        self.emit(e, frame, &m, pts, closed)
     }
 
     fn insert(&mut self, e: &Ent, frame: &Frame) -> Result<()> {
@@ -828,8 +862,8 @@ impl Importer<'_> {
             self.skip("INSERT (recursive block)");
             return Ok(());
         }
-        let ins = P::new(getf(&e.d, 10, 0.0), getf(&e.d, 20, 0.0));
-        let (sx, sy) = (getf(&e.d, 41, 1.0), getf(&e.d, 42, 1.0));
+        let [ix, iy, iz] = point3(&e.d, 10);
+        let (sx, sy, sz) = (getf(&e.d, 41, 1.0), getf(&e.d, 42, 1.0), getf(&e.d, 43, 1.0));
         if sx.abs() < 1e-12 || sy.abs() < 1e-12 {
             return Ok(());
         }
@@ -843,16 +877,17 @@ impl Importer<'_> {
         }
         let layer = self.effective_layer(e, frame);
         let color = self.entity_color(e, frame, &layer);
-        let to_base = Affine::translate(-block.base.x, -block.base.y);
+        let [bx, by, bz] = block.base;
+        let ocs = ocs(&e.d);
         for r in 0..rows {
             for c in 0..cols {
                 // array spacing runs along the rotated block axes and is not scaled
-                let local = ocs(&e.d)
-                    .then_after(&Affine::translate(ins.x, ins.y))
+                let xy = Affine::translate(ix, iy)
                     .then_after(&Affine::rotate_deg(rot))
                     .then_after(&Affine::translate(c as f64 * dx, r as f64 * dy))
                     .then_after(&Affine::scale(sx, sy))
-                    .then_after(&to_base);
+                    .then_after(&Affine::translate(-bx, -by));
+                let local = ocs.then_after(&Transform3::from_xy(xy, sz, iz - sz * bz));
                 let mut stack = frame.stack.clone();
                 stack.push(name.clone());
                 let inner = Frame { m: frame.m.then_after(&local), layer: Some(layer.clone()), color: Some(color), stack };
@@ -991,7 +1026,8 @@ pub fn import_dxf_bytes(project: &mut Project, bytes: &[u8], tolerance: f64) -> 
         report: DxfReport { units: doc.units.clone(), warnings, ..Default::default() },
         points: 0,
     };
-    let top = Frame { m: Affine::scale(doc.scale, doc.scale), layer: None, color: None, stack: Vec::new() };
+    let m = Transform3::from_xy(Affine::scale(doc.scale, doc.scale), doc.scale, 0.0);
+    let top = Frame { m, layer: None, color: None, stack: Vec::new() };
     imp.walk(&doc.entities, &top)?;
     let Importer { mut groups, mut report, .. } = imp;
 
@@ -1338,6 +1374,29 @@ mod tests {
         assert!(near(b.width(), 20.0, 1e-6), "X span: {}", b.width());
         assert!(near(b.height(), 5.0 * 2.0_f64.sqrt(), 1e-6), "Y span: {}", b.height());
         assert!(all_paths(&p)[0].closed);
+    }
+
+    #[test]
+    fn tilted_insert_projects_ellipse_after_block_placement() {
+        let (p, ..) = run(include_str!("../tests/fixtures/tilted_insert_ellipse.dxf"));
+        let b = bbox(&p);
+        assert!(near(b.width(), 20.0, 1e-6), "X span: {}", b.width());
+        assert!(near(b.height(), 5.0 * 2.0_f64.sqrt(), 1e-6), "Y span: {}", b.height());
+        assert!(all_paths(&p)[0].closed);
+    }
+
+    #[test]
+    fn nested_insert_preserves_ellipse_center_elevation() {
+        let inner = ent("BLOCK", &[(2, "INNER"), (30, "1")])
+            + &ent("ELLIPSE", &[(30, "3"), (11, "10"), (40, "0.5")])
+            + &ent("ENDBLK", &[]);
+        let outer = block("OUTER", ("0", "0"), &insert("INNER", ("0", "0"), &[(30, "4"), (43, "2")]));
+        let entities = insert("OUTER", ("0", "0"), &[(220, "-0.7071067811865476"), (230, "0.7071067811865476")])
+            + &line("12", "0", "13", "0");
+        let (p, ..) = run(&file("", "", &(inner + &outer), &entities));
+        // The inner insert puts the center at Z = 4 + 2 * (3 - 1) = 8.
+        // The outer insert projects the center and the 5 mm minor radius into Y.
+        assert!(near(bbox(&p).height(), 13.0 * std::f64::consts::FRAC_1_SQRT_2, 1e-6));
     }
 
     #[test]
