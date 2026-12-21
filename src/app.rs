@@ -493,17 +493,14 @@ impl App {
     fn finish_layer_edits(&mut self, layer_id: u32, before_layers: Vec<Layer>, tracker: LayerEditTracker) {
         if tracker.discrete_changed {
             self.record_layer_edit(before_layers);
-        } else if let Some((field, gesture)) = tracker.continuous {
-            let same_gesture = match gesture {
-                Some(g) => self.layer_edit_coalesce == Some((layer_id, field, g)),
-                None => self.layer_edit_coalesce == Some((layer_id, field, LayerEditGesture::Focus)),
-            };
+        } else if let Some((field, edit_gesture, active_gesture)) = tracker.continuous {
+            let same_gesture = edit_gesture.is_some_and(|g| self.layer_edit_coalesce == Some((layer_id, field, g)));
             if same_gesture {
                 self.changed();
             } else {
                 self.record_layer_edit(before_layers);
             }
-            self.layer_edit_coalesce = gesture.map(|g| (layer_id, field, g));
+            self.layer_edit_coalesce = active_gesture.map(|g| (layer_id, field, g));
         } else if !tracker.coalesced_active {
             self.layer_edit_coalesce = None;
         }
@@ -3918,7 +3915,9 @@ enum LayerEditGesture {
 /// continuous drags and text entries coalesce into one undo step while discrete clicks
 /// record their own step immediately.
 struct LayerEditTracker {
-    continuous: Option<(&'static str, Option<LayerEditGesture>)>,
+    /// `(field, edit_gesture, active_gesture)`: `edit_gesture` stays `Some` on the final
+    /// `drag_stopped` / `lost_focus` frame so a value change on release still coalesces.
+    continuous: Option<(&'static str, Option<LayerEditGesture>, Option<LayerEditGesture>)>,
     discrete_changed: bool,
     coalesced_active: bool,
     prev_coalesce: Option<(&'static str, LayerEditGesture)>,
@@ -3930,18 +3929,31 @@ impl LayerEditTracker {
     }
 
     fn track(&mut self, field: &'static str, resp: egui::Response) {
-        let gesture = if resp.dragged() {
+        self.track_with_changed(field, &resp, resp.changed());
+    }
+
+    fn track_with_changed(&mut self, field: &'static str, resp: &egui::Response, changed: bool) {
+        let active_gesture = if resp.dragged() {
             Some(LayerEditGesture::Drag)
         } else if resp.has_focus() {
             Some(LayerEditGesture::Focus)
         } else {
             None
         };
-        if let Some(g) = gesture && self.prev_coalesce == Some((field, g)) {
+        let edit_gesture = active_gesture.or_else(|| {
+            if resp.drag_stopped() {
+                Some(LayerEditGesture::Drag)
+            } else if resp.lost_focus() {
+                Some(LayerEditGesture::Focus)
+            } else {
+                None
+            }
+        });
+        if let Some(g) = active_gesture && self.prev_coalesce == Some((field, g)) {
             self.coalesced_active = true;
         }
-        if resp.changed() {
-            self.continuous = Some((field, gesture));
+        if changed {
+            self.continuous = Some((field, edit_gesture, active_gesture));
         }
     }
 
@@ -5399,8 +5411,8 @@ mod tests {
         // Stationary frame mid-drag must keep coalescing active.
         layers_frame(&mut app, vec![]);
         layers_frame(&mut app, vec![egui::Event::PointerMoved(Pos2::new(x2, y))]);
-        layers_frame(&mut app, vec![egui::Event::PointerMoved(Pos2::new(x3, y))]);
-        layers_frame(&mut app, vec![btn(Pos2::new(x3, y), false)]);
+        // Move and release in the same frame so the release frame itself edits power.
+        layers_frame(&mut app, vec![egui::Event::PointerMoved(Pos2::new(x3, y)), btn(Pos2::new(x3, y), false)]);
         layers_frame(&mut app, vec![]);
 
         let dragged = app.project.layer(lid).unwrap().power;
