@@ -144,11 +144,17 @@ jobs:
         if: runner.os == 'Windows'
         shell: pwsh
         run: |
-          choco install innosetup --version 6.5.4 --yes --no-progress
-          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          # windows-latest ships Inno Setup 6; install it only on an image without it.
+          # (A pinned choco install fails when the image already has a newer one.)
+          $iscc = "${env:ProgramFiles(x86)}\Inno Setup 6\ISCC.exe"
+          if (-not (Test-Path -LiteralPath $iscc)) {
+            choco install innosetup --version 6.7.1 --yes --no-progress
+            if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          }
+          Write-Host "Inno Setup $((Get-Item $iscc).VersionInfo.ProductVersion)"
           $version = (Select-String -Path Cargo.toml -Pattern '^version\s*=\s*"([^"]+)"' | Select-Object -First 1).Matches[0].Groups[1].Value
           $name = "RigelCut-$($env:PACKAGE_REF.TrimStart('v'))-${{ matrix.platform }}-setup"
-          & "${env:ProgramFiles(x86)}\Inno Setup 6\ISCC.exe" "/DVersion=$version" "/DPackageName=$name" packaging/windows.iss
+          & $iscc "/DVersion=$version" "/DPackageName=$name" packaging/windows.iss
           if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
 
       - name: Test Windows setup wizard payload
