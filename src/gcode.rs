@@ -1758,8 +1758,7 @@ fn emit_images(e: &mut Emitter, layer: &Layer, objs: &[&Object]) {
                     let uv = inv.apply(P::new(x, y));
                     match img.sample_luma_alpha(uv.x, uv.y) {
                         Some((l, a)) if a > 0 => {
-                            let d = 1.0 - l as f32 / 255.0;
-                            let d = if layer.invert { 1.0 - d } else { d };
+                            let d = if layer.invert { l } else { 255 - l } as f32 / 255.0;
                             *v = d * (a as f32 / 255.0);
                             *m = true;
                         }
@@ -1785,7 +1784,7 @@ fn emit_images(e: &mut Emitter, layer: &Layer, objs: &[&Object]) {
                 let rev_scan = layer.bidirectional && out_row % 2 == 1;
                 match layer.dither {
                     Dither::Threshold => {
-                        let t = 1.0 - layer.threshold as f32 / 255.0;
+                        let t = (255 - layer.threshold) as f32 / 255.0;
                         for c in 0..cols {
                             svals[c] = if cur_mask[c] && cur[c] > t && cur[c] > 0.0 { smax } else { 0 };
                         }
@@ -3777,6 +3776,27 @@ mod tests {
             assert!(s.a.x.min(s.b.x) >= 5.0 - 1e-9, "semi-transparent white should not burn: {s:?}");
             assert_eq!(s.s, Some(175), "semi-transparent black should burn at ~half power: {s:?}");
         }
+    }
+
+    #[test]
+    fn image_threshold_exact_cutoff_with_alpha_does_not_burn() {
+        // At threshold 128, darkness cutoff is 127/255: black at alpha 127 (non-inverted)
+        // and white at alpha 127 (inverted) both sit exactly on the cutoff and must not burn.
+        let black = RasterImage::with_alpha(1, 1, vec![0], vec![127]);
+        let p = image_project(black, (5.0, 5.0), |l| {
+            l.dither = Dither::Threshold;
+            l.threshold = 128;
+            l.invert = false;
+        });
+        assert!(burns(&generate(&p, &Settings::default(), &JobOptions::default())).is_empty());
+
+        let white = RasterImage::with_alpha(1, 1, vec![255], vec![127]);
+        let p_inv = image_project(white, (5.0, 5.0), |l| {
+            l.dither = Dither::Threshold;
+            l.threshold = 128;
+            l.invert = true;
+        });
+        assert!(burns(&generate(&p_inv, &Settings::default(), &JobOptions::default())).is_empty());
     }
 
     #[test]
