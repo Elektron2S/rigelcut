@@ -1,3 +1,7 @@
+// Release builds are GUI programs on Windows, so no console window opens next to the app.
+// Command-line modes reattach to the console they were started from (see attach_parent_console).
+#![cfg_attr(all(windows, not(debug_assertions)), windows_subsystem = "windows")]
+
 mod app;
 #[cfg(target_os = "linux")]
 mod file_picker;
@@ -188,7 +192,25 @@ fn fill_svg(
     Ok(())
 }
 
+/// A GUI-subsystem exe gets no console, so `--help`, `--export` and friends would print
+/// nothing when run from a terminal. Attach to the parent's console when there is one and
+/// output is not already redirected (to a pipe or file, as in the CLI tests).
+#[cfg(windows)]
+fn attach_parent_console() {
+    use windows_sys::Win32::Foundation::INVALID_HANDLE_VALUE;
+    use windows_sys::Win32::System::Console::{ATTACH_PARENT_PROCESS, AttachConsole, GetStdHandle, STD_OUTPUT_HANDLE};
+    // SAFETY: plain Win32 calls that take no pointers; failure (no parent console) is harmless.
+    unsafe {
+        let out = GetStdHandle(STD_OUTPUT_HANDLE);
+        if out.is_null() || out == INVALID_HANDLE_VALUE {
+            AttachConsole(ATTACH_PARENT_PROCESS);
+        }
+    }
+}
+
 fn main() -> eframe::Result {
+    #[cfg(windows)]
+    attach_parent_console();
     let mut files: Vec<std::path::PathBuf> = std::env::args_os().skip(1).map(Into::into).collect();
     #[cfg(target_os = "linux")]
     if files.first().is_some_and(|f| f.as_os_str() == "--check-file-picker") {

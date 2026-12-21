@@ -13,6 +13,10 @@ DefaultDirName={localappdata}\RigelCut
 DisableDirPage=no
 DisableWelcomePage=no
 WizardStyle=modern
+; The shortcut goes straight into the Start menu, so there is no folder to choose.
+DisableProgramGroupPage=yes
+SetupIconFile=..\assets\rigelcut.ico
+UninstallDisplayIcon={app}\rigelcut.exe
 PrivilegesRequired=lowest
 ArchitecturesAllowed=x64compatible
 ArchitecturesInstallIn64BitMode=x64compatible
@@ -28,7 +32,7 @@ Source: "..\stage\inkscape\rigelcut_send.inx"; DestDir: "{userappdata}\inkscape\
 Source: "..\stage\inkscape\rigelcut_send.py"; DestDir: "{userappdata}\inkscape\extensions\rigelcut"; Flags: ignoreversion
 
 [Icons]
-Name: "{userprograms}\RigelCut"; Filename: "{app}\rigelcut.exe"
+Name: "{userprograms}\RigelCut"; Filename: "{app}\rigelcut.exe"; IconFilename: "{app}\rigelcut.exe"
 
 [Registry]
 Root: HKCU; Subkey: "Software\Classes\rigelcut"; ValueType: string; ValueData: "URL:RigelCut Protocol"; Flags: uninsdeletekey

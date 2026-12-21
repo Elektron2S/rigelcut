@@ -178,6 +178,8 @@ enum PendingUnsaved {
 }
 
 pub struct App {
+    /// Set once the first frame has checked the window against the monitor size.
+    window_fitted: bool,
     project: Project,
     settings: Settings,
     /// True when `settings.json` failed to load on startup; suppresses automatic
@@ -258,6 +260,21 @@ pub struct App {
     presets: PresetsUi,
     /// Resume-after-interruption offer and dialog.
     resume: resume_ui::ResumeUi,
+}
+
+/// Whether a window of `window` points leaves too little room on a `monitor` of that
+/// many points for the title bar and taskbar.
+fn window_too_big(window: egui::Vec2, monitor: egui::Vec2) -> bool {
+    window.x > monitor.x * 0.95 || window.y > monitor.y * 0.9
+}
+
+/// Where "Edit in Inkscape" writes a design that has no project file yet.
+/// `$HOME` is usually unset on Windows, so use the platform data folder.
+fn unsaved_designs_dir() -> PathBuf {
+    dirs::data_dir()
+        .or_else(|| std::env::var_os("HOME").map(|h| PathBuf::from(h).join(".local/share")))
+        .unwrap_or_default()
+        .join("rigelcut/designs")
 }
 
 fn file_key(p: &std::path::Path) -> Option<(std::time::SystemTime, u64)> {
@@ -379,6 +396,7 @@ impl App {
             ipc: None,
             link_seen: None,
             link_pending: None,
+            window_fitted: false,
             link_checked: Instant::now(),
             history: History {
                 open: false,
@@ -804,10 +822,25 @@ impl App {
         }
     }
 
+    /// The default window size does not fit small or high-DPI screens (1400x900 points
+    /// is 1750x1125 pixels at 125% scaling on a 1080p display), which pushes the status
+    /// bar and palette off-screen. Maximize instead when the window would not fit.
+    fn fit_window_to_monitor(&mut self, ctx: &egui::Context) {
+        if self.window_fitted {
+            return;
+        }
+        let (monitor, inner) = ctx.input(|i| (i.viewport().monitor_size, i.viewport().inner_rect));
+        let (Some(monitor), Some(inner)) = (monitor, inner) else { return };
+        self.window_fitted = true;
+        if window_too_big(inner.size(), monitor) {
+            ctx.send_viewport_cmd(egui::ViewportCommand::Maximized(true));
+        }
+    }
+
     fn edit_in_inkscape(&mut self) {
         let linked = self.project.linked_file.clone().filter(|p| p.exists());
-        let path = match linked {
-            Some(p) => p,
+        let (path, new_link) = match linked {
+            Some(p) => (p, None),
             None => {
                 if self.project.objects.is_empty() {
                     self.error("Nothing to edit – draw or import something first (or start Inkscape yourself and use Extensions → Laser → Send to RigelCut)");
@@ -816,7 +849,7 @@ impl App {
                 // Write the design out as SVG, then link it so saves come back here.
                 let dir = match &self.project_path {
                     Some(p) => p.parent().map(|d| d.to_path_buf()).unwrap_or_default(),
-                    None => std::env::var_os("HOME").map(PathBuf::from).unwrap_or_default().join(".local/share/rigelcut/designs"),
+                    None => unsaved_designs_dir(),
                 };
                 let stem = self.project_path.as_ref().and_then(|p| p.file_stem()).map(|s| s.to_string_lossy().into_owned()).unwrap_or_else(|| "design".into());
                 let mut path = dir.join(format!("{stem}.svg"));
@@ -830,32 +863,39 @@ impl App {
                     self.error(format!("Could not write {}: {e}", path.display()));
                     return;
                 }
-                // everything now comes from (and follows) that file
-                let mut project = self.project.clone();
-                for o in &mut project.objects {
-                    o.link_base = Some(o.transform);
-                }
-                project.linked_source_ids.clear();
-                project.linked_file = Some(path.clone());
-                let seen = file_key(&path);
-                if !self.import_link(project, &path) {
-                    return;
-                }
-                self.link_seen = seen;
-                self.link_pending = None;
-                path
+                (path.clone(), Some(path))
             }
         };
-        match std::process::Command::new(&self.settings.inkscape_cmd)
+        let started = std::process::Command::new(&self.settings.inkscape_cmd)
             .arg(&path)
             .stdin(std::process::Stdio::null())
             .stdout(std::process::Stdio::null())
             .stderr(std::process::Stdio::null())
-            .spawn()
-        {
-            Ok(_) => self.info(format!("Opened {} in Inkscape – save there (Ctrl+S) and it reloads here", path.display())),
-            Err(e) => self.error(format!("Could not start Inkscape ({}): {e}", self.settings.inkscape_cmd)),
+            .spawn();
+        if let Err(e) = started {
+            // Leave the project as it was: no link to a file nobody will edit.
+            if new_link.is_some() {
+                let _ = std::fs::remove_file(&path);
+            }
+            self.error(format!("Could not start Inkscape ({}): {e}", self.settings.inkscape_cmd));
+            return;
         }
+        if new_link.is_some() {
+            // everything now comes from (and follows) that file
+            let mut project = self.project.clone();
+            for o in &mut project.objects {
+                o.link_base = Some(o.transform);
+            }
+            project.linked_source_ids.clear();
+            project.linked_file = Some(path.clone());
+            let seen = file_key(&path);
+            if !self.import_link(project, &path) {
+                return;
+            }
+            self.link_seen = seen;
+            self.link_pending = None;
+        }
+        self.info(format!("Opened {} in Inkscape – save there (Ctrl+S) and it reloads here", path.display()));
     }
 
     /// Remember `path` in the recent list and its folder as the last open (or save) folder.
@@ -3862,6 +3902,7 @@ fn finish_job_on_exit(job: Option<JobRun>, events: &Receiver<DevEvent>, job_log_
 
 impl eframe::App for App {
     fn logic(&mut self, ctx: &egui::Context, _frame: &mut eframe::Frame) {
+        self.fit_window_to_monitor(ctx);
         self.handle_close_request(ctx, ctx.input(|i| i.viewport().close_requested()));
     }
 
@@ -3937,6 +3978,24 @@ impl eframe::App for App {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn default_window_does_not_fit_1080p_at_125_percent() {
+        // 1920x1080 pixels at 125% scaling
+        let monitor = egui::vec2(1536.0, 864.0);
+        assert!(window_too_big(egui::vec2(1400.0, 900.0), monitor));
+        assert!(!window_too_big(egui::vec2(1200.0, 700.0), monitor));
+    }
+
+    #[test]
+    fn default_window_fits_1440p() {
+        assert!(!window_too_big(egui::vec2(1400.0, 900.0), egui::vec2(2560.0, 1440.0)));
+    }
+
+    #[test]
+    fn unsaved_designs_go_to_a_rigelcut_folder() {
+        assert!(unsaved_designs_dir().ends_with("rigelcut/designs"));
+    }
 
     fn headless_app() -> App {
         let (dev, _) = std::sync::mpsc::channel();
