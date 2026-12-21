@@ -599,7 +599,7 @@ pub fn prepare_fill(
     opts: NestOptions,
 ) -> anyhow::Result<FillPlan> {
     let mut scratch = project.clone();
-    let ids = crate::import::import_svg(&mut scratch, filler_svg, tolerance)?;
+    let (ids, _) = crate::import::import_svg(&mut scratch, filler_svg, tolerance)?;
     plan_from_scratch(project, &scratch, &ids, area, skip, use_holes, opts)
 }
 

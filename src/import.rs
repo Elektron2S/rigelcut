@@ -1,7 +1,8 @@
 //! Importers: SVG (via usvg, text converted to outlines) and bitmap images.
 
+use std::collections::BTreeSet;
 use std::path::{Path, PathBuf};
-use std::sync::Arc;
+use std::sync::{Arc, Mutex};
 
 use anyhow::{Context, Result};
 use i_overlay::core::fill_rule::FillRule;
@@ -18,22 +19,40 @@ const PX_TO_MM: f64 = 25.4 / 96.0;
 
 pub type SvgSourceIds = Vec<(u64, Option<String>)>;
 
+#[derive(Default)]
+pub struct SvgReport {
+    unresolved_images: BTreeSet<String>,
+}
+
+impl SvgReport {
+    pub fn notice(&self) -> Option<String> {
+        if self.unresolved_images.is_empty() {
+            return None;
+        }
+        let hrefs: Vec<_> = self.unresolved_images.iter().map(|href| format!("{href:?}")).collect();
+        Some(format!("warning: could not load linked SVG image(s): {}", hrefs.join(", ")))
+    }
+}
+
 /// Load project and artwork files in order. A project file replaces the design;
-/// SVG, DXF and bitmap imports add to it. Nonempty DXF notices go to `report_dxf`.
-pub fn load_inputs(inputs: &[PathBuf], settings: &Settings, mut report_dxf: impl FnMut(&Path, &str)) -> Result<Project> {
+/// SVG, DXF and bitmap imports add to it. Import notices go to `report_notice`.
+pub fn load_inputs(inputs: &[PathBuf], settings: &Settings, mut report_notice: impl FnMut(&Path, &str)) -> Result<Project> {
     let mut project = Project::default();
     for f in inputs {
         let ext = f.extension().and_then(|e| e.to_str()).unwrap_or("").to_ascii_lowercase();
         match ext.as_str() {
             Project::EXTENSION => project = Project::load(f)?,
             "svg" | "svgz" => {
-                import_svg(&mut project, f, settings.curve_tolerance)?;
+                let (_, report) = import_svg(&mut project, f, settings.curve_tolerance)?;
+                if let Some(note) = report.notice() {
+                    report_notice(f, &note);
+                }
             }
             "dxf" => {
                 let (_, report) = crate::dxf::import_dxf(&mut project, f, settings.curve_tolerance)?;
                 let note = report.summary();
                 if !note.is_empty() {
-                    report_dxf(f, &note);
+                    report_notice(f, &note);
                 }
             }
             _ => {
@@ -79,57 +98,70 @@ pub fn import_bitmap(project: &mut Project, path: &Path, bed: (f64, f64)) -> Res
     Ok(vec![id])
 }
 
-pub fn import_svg(project: &mut Project, path: &Path, tolerance: f64) -> Result<Vec<u64>> {
+pub fn import_svg(project: &mut Project, path: &Path, tolerance: f64) -> Result<(Vec<u64>, SvgReport)> {
     import_svg_with_resources(project, path, path.parent(), tolerance)
 }
 
-fn svg_image_resolver() -> usvg::ImageHrefResolver<'static> {
+fn svg_image_resolver(report: &Mutex<SvgReport>) -> usvg::ImageHrefResolver<'_> {
     let resolve_path = usvg::ImageHrefResolver::default_string_resolver();
+    let resolve_link = move |href: &str, opts: &usvg::Options, resolvers: &usvg::Resolvers| {
+        #[cfg(any(unix, windows, target_os = "redox", target_os = "wasi", target_os = "hermit"))]
+        if href.get(..7).is_some_and(|prefix| prefix.eq_ignore_ascii_case("file://")) {
+            let url = url::Url::parse(href).ok()?;
+            if url.host_str().is_some() {
+                return None;
+            }
+            let path = url.to_file_path().ok()?;
+            return resolve_path(path.to_str()?, opts, resolvers);
+        }
+        if href.contains('%') && url::Url::parse(href).is_err()
+            && let Ok(decoded) = percent_encoding::percent_decode_str(href).decode_utf8()
+            && !matches!(Path::new(decoded.as_ref()).components().next(),
+                Some(std::path::Component::Prefix(_) | std::path::Component::RootDir))
+            && let Some(image) = resolve_path(&decoded, opts, resolvers)
+        {
+            return Some(image);
+        }
+        resolve_path(href, opts, resolvers)
+    };
     usvg::ImageHrefResolver {
         resolve_string: Box::new(move |href, opts, resolvers| {
-            #[cfg(any(unix, windows, target_os = "redox", target_os = "wasi", target_os = "hermit"))]
-            if href.get(..7).is_some_and(|prefix| prefix.eq_ignore_ascii_case("file://")) {
-                let url = url::Url::parse(href).ok()?;
-                if url.host_str().is_some() {
-                    return None;
-                }
-                let path = url.to_file_path().ok()?;
-                return resolve_path(path.to_str()?, opts, resolvers);
+            let image = resolve_link(href, opts, resolvers);
+            if image.is_none() && !href.get(..5).is_some_and(|prefix| prefix.eq_ignore_ascii_case("data:")) {
+                report.lock().unwrap().unresolved_images.insert(href.to_owned());
             }
-            if href.contains('%') && url::Url::parse(href).is_err()
-                && let Ok(decoded) = percent_encoding::percent_decode_str(href).decode_utf8()
-                && !matches!(Path::new(decoded.as_ref()).components().next(),
-                    Some(std::path::Component::Prefix(_) | std::path::Component::RootDir))
-                && let Some(image) = resolve_path(&decoded, opts, resolvers)
-            {
-                return Some(image);
-            }
-            resolve_path(href, opts, resolvers)
+            image
         }),
         ..Default::default()
     }
 }
 
-pub fn import_svg_with_resources(project: &mut Project, path: &Path, resources_dir: Option<&Path>, tolerance: f64) -> Result<Vec<u64>> {
-    Ok(import_svg_with_source_ids(project, path, resources_dir, tolerance)?
-        .into_iter()
-        .map(|(id, _)| id)
-        .collect())
+pub fn import_svg_with_resources(
+    project: &mut Project,
+    path: &Path,
+    resources_dir: Option<&Path>,
+    tolerance: f64,
+) -> Result<(Vec<u64>, SvgReport)> {
+    let (ids, report) = import_svg_with_source_ids(project, path, resources_dir, tolerance)?;
+    Ok((ids.into_iter().map(|(id, _)| id).collect(), report))
 }
 
-/// Import SVG objects and return their local and source IDs in append order.
+/// Import SVG objects and return their local and source IDs in append order, plus import notices.
 pub fn import_svg_with_source_ids(
     project: &mut Project,
     path: &Path,
     resources_dir: Option<&Path>,
     tolerance: f64,
-) -> Result<SvgSourceIds> {
+) -> Result<(SvgSourceIds, SvgReport)> {
     let data = std::fs::read(path).with_context(|| format!("reading {}", path.display()))?;
     let opt = usvg::Options { resources_dir: resources_dir.map(Path::to_path_buf), ..Default::default() };
     let fonts = crate::fonts::svg_resolver();
-    let resolvers = usvg::Resolvers { font: &fonts, image_href: svg_image_resolver() };
-    let tree = usvg::Tree::from_data(&data, &opt, &resolvers).context("parsing SVG")?;
-    Ok(import_svg_tree(project, &tree, tolerance))
+    let report = Mutex::new(SvgReport::default());
+    let tree = {
+        let resolvers = usvg::Resolvers { font: &fonts, image_href: svg_image_resolver(&report) };
+        usvg::Tree::from_data(&data, &opt, &resolvers).context("parsing SVG")?
+    };
+    Ok((import_svg_tree(project, &tree, tolerance), report.into_inner().unwrap()))
 }
 
 /// Import SVG source text, outlining text with system fonts or the bundled fallback.
@@ -800,6 +832,41 @@ mod tests {
     }
 
     #[test]
+    fn missing_svg_links_are_reported_once_without_dropping_other_artwork() {
+        let dir = std::env::temp_dir().join(format!("rigelcut-svg-missing-image-test-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let missing_uri = url::Url::from_file_path(dir.join("missing bitmap.png")).unwrap();
+        let svg = dir.join("drawing.svg");
+        std::fs::write(
+            &svg,
+            page(&format!(
+                r#"<rect width="20" height="20"/>
+                <image href="missing-relative.png" width="30" height="40"/>
+                <image href="missing-relative.png" width="30" height="40"/>
+                <image href="missing%20relative.png" width="30" height="40"/>
+                <image href="{missing_uri}" width="30" height="40"/>
+                <image href="file://example.invalid/image.png" width="30" height="40"/>"#
+            )),
+        )
+        .unwrap();
+
+        let mut notices = Vec::new();
+        let project = load_inputs(std::slice::from_ref(&svg), &Settings::default(), |path, note| {
+            notices.push((path.to_owned(), note.to_owned()));
+        });
+        std::fs::remove_dir_all(&dir).unwrap();
+        assert_eq!(project.unwrap().objects.len(), 1);
+        assert_eq!(notices.len(), 1);
+        let (path, notice) = &notices[0];
+        assert_eq!(path, &svg);
+        assert!(notice.starts_with("warning: could not load linked SVG image(s):"));
+        assert_eq!(notice.matches("missing-relative.png").count(), 1);
+        assert!(notice.contains("missing%20relative.png"));
+        assert!(notice.contains(missing_uri.as_str()));
+        assert!(notice.contains("file://example.invalid/image.png"));
+    }
+
+    #[test]
     fn svg_image_with_file_uri_is_imported() {
         let dir = std::env::temp_dir().join(format!("fluidfire-svg-uri-test-{}", std::process::id()));
         std::fs::create_dir_all(&dir).unwrap();
@@ -816,7 +883,9 @@ mod tests {
         let mut p = Project::default();
         let result = import_svg(&mut p, &svg, 0.02);
         let _ = std::fs::remove_dir_all(&dir);
-        assert_eq!(result.unwrap().len(), 1, "expected the linked bitmap to be imported");
+        let (ids, report) = result.unwrap();
+        assert_eq!(ids.len(), 1, "expected the linked bitmap to be imported");
+        assert!(report.notice().is_none());
         assert_eq!(p.layer(p.objects[0].layer).unwrap().mode, LayerMode::Image);
     }
 
@@ -831,7 +900,9 @@ mod tests {
         let mut p = Project::default();
         let result = import_svg(&mut p, &svg, 0.02);
         let _ = std::fs::remove_dir_all(&dir);
-        assert_eq!(result.unwrap().len(), 1, "expected the escaped relative bitmap to be imported");
+        let (ids, report) = result.unwrap();
+        assert_eq!(ids.len(), 1, "expected the escaped relative bitmap to be imported");
+        assert!(report.notice().is_none());
     }
 
     #[test]
@@ -848,7 +919,9 @@ mod tests {
         let mut p = Project::default();
         let result = import_svg_with_resources(&mut p, &svg, Some(&source), 0.02);
         let _ = std::fs::remove_dir_all(&dir);
-        assert_eq!(result.unwrap().len(), 1);
+        let (ids, report) = result.unwrap();
+        assert_eq!(ids.len(), 1);
+        assert!(report.notice().is_none());
         assert_eq!(p.layer(p.objects[0].layer).unwrap().mode, LayerMode::Image);
     }
 
