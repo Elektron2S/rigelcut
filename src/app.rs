@@ -156,6 +156,11 @@ struct BoundsPreflight {
 }
 
 impl BoundsPreflight {
+    fn frame_fits(&self, bed: &BBox) -> bool {
+        let rounded = |p: P| P::new(gcode::round_output_coordinate(p.x), gcode::round_output_coordinate(p.y));
+        bed.contains(rounded(self.design.min)) && bed.contains(rounded(self.design.max))
+    }
+
     fn motion_warning(&self, bed: &BBox) -> Option<&'static str> {
         self.motion.filter(|bbox| !bed.contains_box(bbox))
             .map(|_| "Job extends outside the bed area – soft limits will trigger an alarm.")
@@ -1410,7 +1415,7 @@ impl App {
         let warning = bounds.motion_warning(&bed);
         match action {
             MotionAction::Start => self.confirm_start(out, placement, warning),
-            MotionAction::Frame if !bed.contains_box(&bounds.design) => {
+            MotionAction::Frame if !bounds.frame_fits(&bed) => {
                 self.error("Frame outline extends outside the bed area – no frame was sent.");
             }
             MotionAction::Frame => {
@@ -5243,6 +5248,26 @@ mod tests {
         assert!(app.job_gen.is_none());
         assert!(commands.try_recv().is_err());
         assert!(matches!(&app.message, Some((message, false, _)) if message == "Preparing frame cancelled"));
+    }
+
+    #[test]
+    fn frame_bed_edge_uses_the_precision_of_emitted_coordinates() {
+        for (shift, fits) in [(-2.0004, true), (-2.0006, false)] {
+            let (mut app, commands) = prepared_start(StartFrom::Absolute);
+            app.pending_start = None;
+            app.project.objects[0].transform = Affine::translate(shift, 0.0);
+            assert!(app.project.output_bbox().min.x < 0.0);
+
+            app.prepare_motion(MotionAction::Frame);
+            let generation = app.job_gen.take().unwrap();
+            let result = generation.task.wait(app.rev);
+            app.finish_job_gen(generation.purpose, result);
+            match commands.try_recv() {
+                Ok(DevCmd::StartJob { lines, .. }) if fits => assert!(lines.iter().any(|line| line == "G0 X0 Y2")),
+                Err(std::sync::mpsc::TryRecvError::Empty) if !fits => {}
+                other => panic!("unexpected frame result for shift {shift}: {other:?}"),
+            }
+        }
     }
 
     #[test]

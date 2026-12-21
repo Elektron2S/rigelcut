@@ -100,6 +100,11 @@ fn fmt(v: f64) -> String {
     s
 }
 
+/// A coordinate at the precision used in emitted G-code.
+pub fn round_output_coordinate(v: f64) -> f64 {
+    fmt(v).parse::<f64>().unwrap_or(v)
+}
+
 impl Emitter<'_> {
     fn new(settings: &Settings, opts: &JobOptions) -> Self {
         Emitter {
@@ -197,9 +202,8 @@ impl Emitter<'_> {
         if from.dist(p) < 1e-4 {
             return;
         }
-        let round = |v: f64| fmt(v).parse::<f64>().unwrap_or(v);
         let f = self.machine(from);
-        let (sx, sy) = (round(f.x), round(f.y));
+        let (sx, sy) = (round_output_coordinate(f.x), round_output_coordinate(f.y));
         let q = self.machine(p);
         let c = self.machine(center);
         // mirroring exactly one axis turns a counter-clockwise arc clockwise
