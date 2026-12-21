@@ -13,9 +13,34 @@ test "$(grep -c 'Setup — Welcome' <<< "$output")" = 2
 test ! -e "$HOME/.local/bin/rigelcut"
 test ! -e "$HOME/.config/inkscape/extensions"
 
+# A per-user icon cache left by another app, with no index.theme beside it.
+# GNOME trusts this cache, so the installer must rebuild it or the menu shows
+# a generic icon instead of RigelCut's.
+icons="$HOME/.local/share/icons/hicolor"
+no_icon_in_cache() {
+  if grep -aq 'rigelcut' "$icons/icon-theme.cache"; then
+    printf 'Linux installer: icon cache still lists rigelcut\n' >&2
+    exit 1
+  fi
+}
+if command -v gtk-update-icon-cache >/dev/null; then
+  mkdir -p "$icons/48x48/apps"
+  cp assets/rigelcut.png "$icons/48x48/apps/other-app.png"
+  gtk-update-icon-cache -f -t -q "$icons"
+  no_icon_in_cache
+  check_icon_cache=1
+else
+  printf 'Linux installer: gtk-update-icon-cache not found, skipping icon cache checks\n' >&2
+  check_icon_cache=0
+fi
+
 check_installed() {
   test -x "$HOME/.local/bin/rigelcut"
   test -f "$HOME/.local/share/applications/rigelcut.desktop"
+  cmp assets/rigelcut.svg "$icons/scalable/apps/rigelcut.svg"
+  if [ "$check_icon_cache" = 1 ]; then
+    grep -aq 'rigelcut' "$icons/icon-theme.cache"
+  fi
   for file in README.md docs/README.md assets/rigelcut.svg CONTRIBUTING.md CLA.md LICENSE LICENSING.md THIRD_PARTY_NOTICES.md; do
     cmp "$file" "$HOME/.local/share/rigelcut/$file"
   done
@@ -38,6 +63,10 @@ check_installed
 sh "$installer" --uninstall
 test ! -e "$HOME/.local/bin/rigelcut"
 test ! -e "$HOME/.config/inkscape/extensions/rigelcut"
+test ! -e "$icons/scalable/apps/rigelcut.svg"
+if [ "$check_icon_cache" = 1 ]; then
+  no_icon_in_cache
+fi
 
 export TEST_ZENITY_AVAILABLE=1
 
@@ -63,3 +92,4 @@ test ! -e "$XDG_CONFIG_HOME/rigelcut"
 printf 'Linux installer: Back, Cancel, unset USER, non-interactive install, Inkscape extension and uninstall passed\n'
 printf 'Linux installer: warns only when neither file picker is available\n'
 printf 'Linux installer: only explicit purge removes RigelCut settings\n'
+printf 'Linux installer: rebuilds a stale per-user icon cache on install and uninstall\n'
