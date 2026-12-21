@@ -47,7 +47,7 @@ mdns-sd = "0.22.1"
 web-time = "1"
 
 [target.'cfg(target_os = "linux")'.dependencies]
-zbus = { version = "5.19", optional = true }
+zbus = { version = "6.7", optional = true }
 
 [target.'cfg(windows)'.dependencies]
 interprocess = { version = "2.4.11", features = ["tokio"], optional = true }
