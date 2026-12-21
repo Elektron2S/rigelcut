@@ -128,10 +128,8 @@ struct PreviewTexture {
 enum JobPurpose {
     /// Start a job: confirm dialog once ready.
     Start { offset: P },
-    /// Write the project's G-code to a file.
+    /// Write the captured project's G-code to a file.
     Export(PathBuf),
-    /// Material test file (generated from its own project, so edits don't make it stale).
-    ExportTest(PathBuf),
     /// Time estimate message after adding a material test.
     TestEstimate,
 }
@@ -140,7 +138,7 @@ impl JobPurpose {
     fn label(&self) -> &'static str {
         match self {
             JobPurpose::Start { .. } => "Preparing job",
-            JobPurpose::Export(_) | JobPurpose::ExportTest(_) => "Exporting G-code",
+            JobPurpose::Export(_) => "Exporting G-code",
             JobPurpose::TestEstimate => "Estimating material test",
         }
     }
@@ -1045,8 +1043,10 @@ impl App {
             }
         }
         if let Some(jg) = &self.job_gen {
-            // A material-test file doesn't depend on the canvas, so edits never make it stale.
-            let rev = if matches!(jg.purpose, JobPurpose::ExportTest(_)) { jg.task.rev } else { self.rev };
+            let rev = match jg.purpose {
+                JobPurpose::Export(_) => jg.task.rev,
+                JobPurpose::Start { .. } | JobPurpose::TestEstimate => self.rev,
+            };
             let r = jg.task.poll(rev);
             if !matches!(r, Poll::Pending) {
                 let purpose = self.job_gen.take().unwrap().purpose;
@@ -1076,10 +1076,7 @@ impl App {
                         self.info("Design changed while preparing the job – regenerating");
                         self.prepare_start();
                     }
-                    JobPurpose::Export(path) => {
-                        self.spawn_job_gen(self.project.clone(), JobOptions::default(), JobPurpose::Export(path));
-                    }
-                    JobPurpose::ExportTest(_) | JobPurpose::TestEstimate => {}
+                    JobPurpose::Export(_) | JobPurpose::TestEstimate => {}
                 }
                 return;
             }
@@ -1087,7 +1084,7 @@ impl App {
         };
         match purpose {
             JobPurpose::Start { offset } => self.confirm_start(out, offset),
-            JobPurpose::Export(path) | JobPurpose::ExportTest(path) => match std::fs::write(&path, out.gcode) {
+            JobPurpose::Export(path) => match std::fs::write(&path, out.gcode) {
                 Ok(()) => {
                     self.info(format!("Wrote {}", path.display()));
                     if let Some(d) = crate::recent::canonical(&path).parent() {
@@ -3200,7 +3197,7 @@ impl App {
             path.set_extension(ext);
         }
         if !svg {
-            self.spawn_job_gen(p, JobOptions::default(), JobPurpose::ExportTest(path));
+            self.spawn_job_gen(p, JobOptions::default(), JobPurpose::Export(path));
             return;
         }
         match std::fs::write(&path, crate::svg_export::to_svg(&p, self.bed())) {
@@ -4428,6 +4425,44 @@ mod tests {
         let dir = std::env::temp_dir().join(format!("rigelcut-unsaved-{name}-{}", std::process::id()));
         std::fs::create_dir_all(&dir).unwrap();
         dir
+    }
+
+    #[test]
+    fn export_snapshot_survives_project_switch() {
+        let mut app = headless_app();
+        app.settings_load_failed = true;
+        let dir = unsaved_test_dir("export-snapshot");
+        let path = dir.join("job.gcode");
+        let opts = JobOptions::default();
+
+        app.open_any(fixture("circles_line_kerf.rcut"));
+        let original = gcode::generate(&app.project, &app.settings, &opts);
+        assert!(app.spawn_job_gen(app.project.clone(), opts, JobPurpose::Export(path.clone())));
+
+        let other = fixture("nested_squares_line_kerf.rcut");
+        app.open_any(other.clone());
+        assert_eq!(app.project_path, Some(other));
+        let replacement = gcode::generate(&app.project, &app.settings, &JobOptions::default());
+        assert_ne!(original, replacement);
+
+        let ctx = app.egui_ctx.clone();
+        let deadline = Instant::now() + std::time::Duration::from_secs(5);
+        while app.job_gen.is_some() {
+            assert!(Instant::now() < deadline, "export didn't finish");
+            app.poll_gen(&ctx);
+            std::thread::sleep(std::time::Duration::from_millis(1));
+        }
+        let written = std::fs::read_to_string(&path);
+        std::fs::remove_dir_all(dir).unwrap();
+        let written = written.unwrap();
+        assert!(
+            written != replacement,
+            "export wrote the project opened after export started"
+        );
+        assert!(
+            written == original,
+            "export did not write the original project"
+        );
     }
 
     #[test]
