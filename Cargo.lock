@@ -3610,7 +3610,7 @@ dependencies = [
  "usvg",
  "web-time",
  "widestring",
- "windows-sys 0.61.2",
+ "windows-sys 0.101.0",
  "winit",
  "zbus 6.7.0",
 ]
