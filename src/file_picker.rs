@@ -20,22 +20,26 @@ fn available_with(zenity: &mut Command, portal_available: impl FnOnce() -> bool)
 }
 
 fn portal_version() -> Option<u32> {
-    let bus = zbus::blocking::connection::Builder::session()
-        .ok()?
-        .method_timeout(Duration::from_secs(2))
-        .build()
-        .ok()?;
-    let reply = bus
-        .call_method(
-            Some("org.freedesktop.portal.Desktop"),
-            "/org/freedesktop/portal/desktop",
-            Some("org.freedesktop.DBus.Properties"),
-            "Get",
-            &("org.freedesktop.portal.FileChooser", "version"),
-        )
-        .ok()?;
-    let version: zbus::zvariant::OwnedValue = reply.body().deserialize().ok()?;
-    u32::try_from(version).ok()
+    // zbus 6 has no blocking API; drive the async calls on this thread.
+    zbus::block_on(async {
+        let bus = zbus::connection::Builder::session()
+            .method_timeout(Duration::from_secs(2))
+            .build()
+            .await
+            .ok()?;
+        let reply = bus
+            .call_method(
+                Some("org.freedesktop.portal.Desktop"),
+                "/org/freedesktop/portal/desktop",
+                Some("org.freedesktop.DBus.Properties"),
+                "Get",
+                &("org.freedesktop.portal.FileChooser", "version"),
+            )
+            .await
+            .ok()?;
+        let version: zbus::OwnedVariant = reply.body().deserialize().ok()?;
+        u32::try_from(version).ok()
+    })
 }
 
 #[cfg(test)]
