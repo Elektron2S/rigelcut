@@ -123,6 +123,7 @@ fn export(out: &std::path::Path, inputs: &[std::path::PathBuf], o: &HeadlessOpts
 }
 
 fn preview(out: &std::path::Path, inputs: &[std::path::PathBuf], o: &HeadlessOpts) -> anyhow::Result<()> {
+    preview_png::validate_width(o.width)?;
     let settings = if o.default_settings { model::Settings::default() } else { model::Settings::load()? };
     let project = load_inputs(inputs, &settings)?;
     let g = gcode::generate(&project, &settings, &gcode::JobOptions::default());
@@ -137,7 +138,7 @@ fn preview(out: &std::path::Path, inputs: &[std::path::PathBuf], o: &HeadlessOpt
         gcode_bytes: g.len(),
     };
     let spans = preview_png::layer_spans_from_offsets(&project, &layer_offsets);
-    let img = preview_png::render(&segs, &stats, &spans, &opts);
+    let img = preview_png::render(&segs, &stats, &spans, &opts)?;
     img.save(out)?;
     let json = preview_png::stats_json(&stats, g.len(), &project, &names);
     write_stats_json(&out.with_extension("stats.json"), &json)?;

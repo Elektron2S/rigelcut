@@ -6,11 +6,33 @@
 //! bundled Hack font, so output does not depend on the
 //! fonts installed on the machine.
 
-use image::{Rgba, RgbaImage};
+use anyhow::{Context, Result, ensure};
+use image::RgbaImage;
 
 use crate::gcode::{self, Seg, Stats};
 use crate::geom::{BBox, P};
 use crate::model::{Project, Settings};
+
+const MAX_DIMENSION: u32 = 8192;
+const MAX_PIXEL_BYTES: usize = 256 * 1024 * 1024;
+const RGBA_BYTES_PER_PIXEL: usize = 4;
+
+pub fn validate_width(width: u32) -> Result<()> {
+    ensure!((1..=MAX_DIMENSION).contains(&width), "preview --width must be between 1 and {MAX_DIMENSION} pixels (got {width})");
+    Ok(())
+}
+
+fn checked_pixel_count(w: usize, h: usize) -> Result<usize> {
+    let pixels = w.checked_mul(h).context("preview pixel count overflow")?;
+    let bytes_per_pixel = size_of::<[f32; 3]>() + RGBA_BYTES_PER_PIXEL;
+    let bytes = pixels.checked_mul(bytes_per_pixel).context("preview pixel buffer size overflow")?;
+    ensure!(
+        bytes <= MAX_PIXEL_BYTES,
+        "preview image {w}x{h} exceeds the {} MiB pixel buffer limit; use a smaller --width",
+        MAX_PIXEL_BYTES / (1024 * 1024)
+    );
+    Ok(pixels)
+}
 
 /// Which part of the world to show.
 #[derive(Clone, Copy, Debug, PartialEq)]
@@ -77,9 +99,13 @@ struct Canvas {
 }
 
 impl Canvas {
-    fn new(w: usize, h: usize, bg: [u8; 3]) -> Self {
+    fn new(w: usize, h: usize, bg: [u8; 3]) -> Result<Self> {
+        let pixels = checked_pixel_count(w, h)?;
+        let mut px = Vec::new();
+        px.try_reserve_exact(pixels).context("could not allocate preview canvas; use a smaller --width")?;
         let c = [bg[0] as f32, bg[1] as f32, bg[2] as f32];
-        Canvas { w, h, px: vec![c; w * h], clip: (0.0, 0.0, w as f64, h as f64) }
+        px.resize(pixels, c);
+        Ok(Canvas { w, h, px, clip: (0.0, 0.0, w as f64, h as f64) })
     }
 
     fn blend(&mut self, x: usize, y: usize, color: [u8; 3], a: f32) {
@@ -235,13 +261,15 @@ impl Canvas {
         }
     }
 
-    fn into_image(self) -> RgbaImage {
-        let mut img = RgbaImage::new(self.w as u32, self.h as u32);
-        for (i, p) in self.px.iter().enumerate() {
+    fn into_image(self) -> Result<RgbaImage> {
+        let mut rgba = Vec::new();
+        rgba.try_reserve_exact(self.px.len() * RGBA_BYTES_PER_PIXEL)
+            .context("could not allocate preview image; use a smaller --width")?;
+        for p in &self.px {
             let c = |v: f32| v.round().clamp(0.0, 255.0) as u8;
-            img.put_pixel((i % self.w) as u32, (i / self.w) as u32, Rgba([c(p[0]), c(p[1]), c(p[2]), 255]));
+            rgba.extend_from_slice(&[c(p[0]), c(p[1]), c(p[2]), 255]);
         }
-        img
+        RgbaImage::from_raw(self.w as u32, self.h as u32, rgba).context("invalid preview image buffer")
     }
 }
 
@@ -358,7 +386,8 @@ fn fmt_mm(v: f64) -> String {
 }
 
 /// Render a toolpath preview. Pure: same inputs give the same pixels.
-pub fn render(segs: &[Seg], stats: &Stats, layers: &[LayerSpan], opts: &RenderOptions) -> RgbaImage {
+pub fn render(segs: &[Seg], stats: &Stats, layers: &[LayerSpan], opts: &RenderOptions) -> Result<RgbaImage> {
+    validate_width(opts.width)?;
     let w = opts.width.max(200) as usize;
     let font = (w as f64 / 80.0).clamp(11.0, 22.0);
     let (left, right, top) = (font * 4.5, font * 1.5, font * 1.2);
@@ -384,12 +413,17 @@ pub fn render(segs: &[Seg], stats: &Stats, layers: &[LayerSpan], opts: &RenderOp
     view.min.x -= extra;
     view.max.x += extra;
     let plot_h = (view.height() * scale).round();
-    let h = (top + plot_h + axis_h + footer_h).ceil() as usize;
+    let height = (top + plot_h + axis_h + footer_h).ceil();
+    ensure!(
+        (1.0..=f64::from(MAX_DIMENSION)).contains(&height),
+        "preview height {height} is outside 1..={MAX_DIMENSION} pixels; use a smaller --width or check the view dimensions"
+    );
+    let h = height as usize;
     let (px0, py0) = (left, top);
     let (px1, py1) = (left + plot_w, top + plot_h);
     let to_px = |p: P| (px0 + (p.x - view.min.x) * scale, py0 + (view.max.y - p.y) * scale);
 
-    let mut cv = Canvas::new(w, h, BG);
+    let mut cv = Canvas::new(w, h, BG)?;
     let mut labels = Vec::new();
     cv.fill_rect(px0, py0, px1, py1, PLOT_BG, 1.0);
     cv.clip = (px0, py0, px1, py1);
@@ -524,6 +558,34 @@ mod tests {
     use super::*;
 
     #[test]
+    fn preview_width_and_pixel_buffer_boundaries() {
+        assert!(validate_width(0).is_err());
+        assert!(validate_width(1).is_ok());
+        assert!(validate_width(MAX_DIMENSION).is_ok());
+        assert!(validate_width(MAX_DIMENSION + 1).is_err());
+        assert!(validate_width(u32::MAX).is_err());
+
+        assert_eq!(checked_pixel_count(4096, 4096).unwrap(), 4096 * 4096);
+        assert!(checked_pixel_count(4096, 4097).is_err());
+        assert!(checked_pixel_count(usize::MAX, 2).is_err());
+        assert!(checked_pixel_count(usize::MAX, 1).is_err());
+    }
+
+    #[test]
+    fn bounds_preview_for_tall_bed_and_keeps_minimum_render_width() {
+        let opts = RenderOptions { width: 4096, view: View::Bed, bed: (10.0, 1000.0), s_max: 1000, title: String::new(), gcode_bytes: 0 };
+        let stats = Stats::default();
+        let err = render(&[], &stats, &[], &opts).unwrap_err();
+        assert!(err.to_string().contains("pixel buffer limit"), "{err}");
+
+        let err = render(&[], &stats, &[], &RenderOptions { width: MAX_DIMENSION, ..opts.clone() }).unwrap_err();
+        assert!(err.to_string().contains("preview height"), "{err}");
+
+        let img = render(&[], &stats, &[], &RenderOptions { width: 1, ..opts }).unwrap();
+        assert_eq!(img.width(), 200);
+    }
+
+    #[test]
     fn renders_line_and_text() {
         let segs = vec![
             Seg { a: P::new(0.0, 0.0), b: P::new(10.0, 10.0), s: None, rapid: true, t_end: 1.0 },
@@ -532,7 +594,7 @@ mod tests {
         let stats = Stats { lines: 2, cut_mm: 20.0, rapid_mm: 14.1, seconds: 2.0, bbox: Some(BBox { min: P::new(10.0, 10.0), max: P::new(30.0, 10.0) }), ..Stats::default() };
         let layers = vec![LayerSpan { first_seg: 0, name: "C00".into(), color: [255, 0, 0] }];
         let opts = RenderOptions { width: 400, view: View::Job, bed: (400.0, 400.0), s_max: 1000, title: "t".into(), gcode_bytes: 10 };
-        let img = render(&segs, &stats, &layers, &opts);
+        let img = render(&segs, &stats, &layers, &opts).unwrap();
         assert_eq!(img.width(), 400);
         // some strongly red pixels (the burn) and some dark text pixels
         assert!(img.pixels().any(|p| p[0] > 200 && p[1] < 60 && p[2] < 60));
