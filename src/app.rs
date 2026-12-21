@@ -1178,7 +1178,10 @@ impl App {
         }
         let groups: Vec<Vec<PathData>> = picked.iter().map(|o| o.world_paths()).collect();
         let before: usize = groups.iter().map(|g| crate::weld::closed_count(g)).sum();
-        let paths = crate::weld::weld_objects(&groups);
+        let fill = self.project.layer(layer).is_some_and(|l| l.mode == LayerMode::Fill);
+        let paths = crate::weld::weld_with_fill_rules(
+            groups.iter().zip(&picked).map(|(paths, o)| (paths.as_slice(), fill && o.nonzero_fill)),
+        );
         if crate::weld::closed_count(&paths) == 0 {
             self.error("Weld: the selection has no closed shapes");
             return;
@@ -4007,6 +4010,34 @@ mod tests {
             dev,
             events,
         )
+    }
+
+    #[test]
+    fn weld_preserves_nonzero_svg_fill() {
+        for (inner, expected) in [
+            ("M10 10 H20 V20 H10 Z", 400.0),
+            ("M10 10 V20 H20 V10 Z", 300.0),
+            ("M8 8 H9 V9 H8 Z M10 10 H20 V20 H10", 400.0),
+        ] {
+            let mut app = headless_app();
+            let svg = format!(
+                r#"<svg xmlns="http://www.w3.org/2000/svg" width="30mm" height="30mm" viewBox="0 0 30 30">
+                    <path fill-rule="nonzero" d="M5 5 H25 V25 H5 Z {inner}"/>
+                </svg>"#
+            );
+            let ids = crate::import::import_svg_str(&mut app.project, &svg, app.settings.curve_tolerance).unwrap();
+            app.project.layers[0].interval = 1.0;
+            app.sel.extend(ids);
+            let burn_mm = |app: &App| {
+                let gcode = gcode::generate(&app.project, &app.settings, &JobOptions::default());
+                gcode::interpret(&gcode, &app.settings, MAX_RATE, ACCEL).1.cut_mm
+            };
+            assert_eq!(burn_mm(&app), expected, "before welding {inner}");
+            let before = app.project.objects[0].id;
+            app.weld_selection();
+            assert_ne!(app.project.objects[0].id, before);
+            assert_eq!(burn_mm(&app), expected, "after welding {inner}");
+        }
     }
 
     fn history_record(i: usize) -> joblog::JobRecord {

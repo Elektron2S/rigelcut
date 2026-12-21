@@ -6,16 +6,17 @@
 //! snapping, robust against collinear / touching / coincident edges). This
 //! module decides *what* gets unioned:
 //!
-//! * **Holes.** Inside one object, a closed contour is a hole when it lies
+//! * **Holes.** For nonzero fills, use the object's original winding. Otherwise,
+//!   a closed contour is a hole when it lies
 //!   entirely inside an odd number of the object's other closed contours (the
-//!   even-odd nesting rule RigelCut uses for Fill and kerf offset). Contours
+//!   even-odd nesting rule also used for kerf offset). Contours
 //!   that *cross* each other are never holes of each other — both are solid —
 //!   so overlapping glyphs of a text span are merged instead of cancelling out
 //!   (which a plain even-odd fill would do). Every object region is then
 //!   oriented (solid CCW, hole CW) and all regions are combined with the
 //!   non-zero rule, i.e. a point is inside the weld when it is inside at
 //!   least one object region.
-//! * **Open paths** are never changed.
+//! * **Open paths** are kept as-is unless implicitly closed by a nonzero fill.
 
 use i_overlay::core::fill_rule::FillRule;
 use i_overlay::float::simplify::SimplifyShape;
@@ -101,12 +102,25 @@ fn union_oriented(loops: Vec<Vec<P>>) -> Vec<Vec<P>> {
 /// of the app expects), followed by every open path unchanged. Closed
 /// contours that enclose no area are dropped.
 pub fn weld_objects(objects: &[Vec<PathData>]) -> Vec<PathData> {
+    weld_with_fill_rules(objects.iter().map(|paths| (paths.as_slice(), false)))
+}
+
+/// Weld world-space paths, with a per-object flag for SVG nonzero fills.
+pub fn weld_with_fill_rules<'a>(objects: impl IntoIterator<Item = (&'a [PathData], bool)>) -> Vec<PathData> {
     let mut oriented = Vec::new();
     let mut open = Vec::new();
-    for paths in objects {
-        let loops: Vec<Vec<P>> = paths.iter().filter(|p| p.closed).filter_map(|p| clean_loop(&p.pts)).collect();
-        oriented.extend(orient_object(&loops));
-        open.extend(paths.iter().filter(|p| !p.closed).cloned());
+    for (paths, nonzero_fill) in objects {
+        if nonzero_fill {
+            // Normalize this region before mixing it with others, so their
+            // original winding directions cannot cancel one another.
+            let loops = paths.iter().filter(|p| p.pts.len() >= 3).map(|p| p.pts.clone()).collect();
+            oriented.extend(union_oriented(loops));
+            open.extend(paths.iter().filter(|p| !p.closed && p.pts.len() < 3).cloned());
+        } else {
+            let loops: Vec<Vec<P>> = paths.iter().filter(|p| p.closed).filter_map(|p| clean_loop(&p.pts)).collect();
+            oriented.extend(orient_object(&loops));
+            open.extend(paths.iter().filter(|p| !p.closed).cloned());
+        }
     }
     let mut out: Vec<PathData> = union_oriented(oriented)
         .into_iter()
