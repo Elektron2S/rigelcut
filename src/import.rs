@@ -47,16 +47,16 @@ pub fn load_inputs(inputs: &[PathBuf], settings: &Settings, mut report_dxf: impl
 pub fn decode_bitmap(bytes: &[u8]) -> Result<RasterImage> {
     let img = image::load_from_memory(bytes).context("decoding image")?.to_rgba8();
     let (w, h) = img.dimensions();
-    let luma = img
-        .pixels()
-        .map(|p| {
-            let [r, g, b, a] = p.0;
-            let l = 0.299 * r as f64 + 0.587 * g as f64 + 0.114 * b as f64;
-            let a = a as f64 / 255.0;
-            (l * a + 255.0 * (1.0 - a)).round().clamp(0.0, 255.0) as u8
-        })
-        .collect();
-    Ok(RasterImage::new(w, h, luma))
+    let n = (w as usize).saturating_mul(h as usize);
+    let mut luma = Vec::with_capacity(n);
+    let mut alpha = Vec::with_capacity(n);
+    for p in img.pixels() {
+        let [r, g, b, a] = p.0;
+        let l = (0.299 * r as f64 + 0.587 * g as f64 + 0.114 * b as f64).round().clamp(0.0, 255.0) as u8;
+        luma.push(l);
+        alpha.push(a);
+    }
+    Ok(RasterImage::with_alpha(w, h, luma, alpha))
 }
 
 /// Import a PNG/JPG/BMP/... file as an Image object centred on the bed.
@@ -776,13 +776,15 @@ mod tests {
     }
 
     #[test]
-    fn bitmap_decode_composites_alpha_on_white() {
+    fn bitmap_decode_preserves_luma_and_alpha() {
         let bytes = png(3, 1, vec![255, 0, 0, 255, 0, 0, 0, 0, 0, 0, 0, 128]);
         let img = decode_bitmap(&bytes).unwrap();
         assert_eq!((img.width, img.height), (3, 1));
-        assert_eq!(img.luma[0], 76, "red luma");
-        assert_eq!(img.luma[1], 255, "fully transparent -> white");
-        assert_eq!(img.luma[2], 127, "half transparent black -> mid grey");
+        assert_eq!(img.luma, vec![76, 0, 0]);
+        assert_eq!(img.alpha, vec![255, 0, 128]);
+        assert_eq!(img.sample(0.1, 0.5), Some(76), "opaque red luma");
+        assert_eq!(img.sample(0.5, 0.5), Some(255), "fully transparent composites to white");
+        assert_eq!(img.sample(0.9, 0.5), Some(127), "half transparent black composites to mid grey");
         assert!(decode_bitmap(b"definitely not an image").is_err());
     }
 

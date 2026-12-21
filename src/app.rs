@@ -1607,28 +1607,52 @@ impl App {
             return t.id();
         }
         let (mut w, mut h) = (img.width as usize, img.height as usize);
-        let mut data = img.luma.clone();
+        let has_alpha = img.has_transparency();
+        let (mut luma, mut alpha) = (img.luma.clone(), if has_alpha { Some(img.alpha.clone()) } else { None });
         if w.max(h) > 4096 {
             let f = 4096.0 / w.max(h) as f64;
-            let g = image::GrayImage::from_raw(w as u32, h as u32, data).unwrap();
-            let r = image::imageops::resize(&g, (w as f64 * f) as u32, (h as f64 * f) as u32, image::imageops::FilterType::Triangle);
-            (w, h) = (r.width() as usize, r.height() as usize);
-            data = r.into_raw();
+            let (nw, nh) = ((w as f64 * f) as u32, (h as f64 * f) as u32);
+            if let Some(a_buf) = alpha {
+                let mut la = Vec::with_capacity(luma.len() * 2);
+                for (&l, &a) in luma.iter().zip(&a_buf) {
+                    la.push(l);
+                    la.push(a);
+                }
+                let ga = image::GrayAlphaImage::from_raw(w as u32, h as u32, la).unwrap();
+                let r = image::imageops::resize(&ga, nw, nh, image::imageops::FilterType::Triangle);
+                (w, h) = (r.width() as usize, r.height() as usize);
+                luma = Vec::with_capacity(w * h);
+                let mut ra = Vec::with_capacity(w * h);
+                for p in r.pixels() {
+                    luma.push(p.0[0]);
+                    ra.push(p.0[1]);
+                }
+                alpha = Some(ra);
+            } else {
+                let g = image::GrayImage::from_raw(w as u32, h as u32, luma).unwrap();
+                let r = image::imageops::resize(&g, nw, nh, image::imageops::FilterType::Triangle);
+                (w, h) = (r.width() as usize, r.height() as usize);
+                luma = r.into_raw();
+            }
         }
-        let pixels = if let Some(clip) = &img.clip {
-            let pixels = data.into_iter().enumerate().map(|(i, luma)| {
-                let u = (i % w) as f64 + 0.5;
-                let v = (i / w) as f64 + 0.5;
-                let p = P::new(u / w as f64, 1.0 - v / h as f64);
-                if clip.iter().fold(false, |inside, contour| inside ^ point_in_polygon(p, contour)) {
-                    Color32::from_gray(luma)
+        let pixels = if img.clip.is_some() || alpha.is_some() {
+            let pixels = luma.into_iter().enumerate().map(|(i, l)| {
+                let a = alpha.as_ref().map_or(255, |buf| buf[i]);
+                let inside = img.clip.as_ref().is_none_or(|clip| {
+                    let u = (i % w) as f64 + 0.5;
+                    let v = (i / w) as f64 + 0.5;
+                    let p = P::new(u / w as f64, 1.0 - v / h as f64);
+                    clip.iter().fold(false, |inside, contour| inside ^ point_in_polygon(p, contour))
+                });
+                if inside {
+                    Color32::from_rgba_unmultiplied(l, l, l, a)
                 } else {
                     Color32::TRANSPARENT
                 }
             }).collect();
             egui::ColorImage::new([w, h], pixels)
         } else {
-            egui::ColorImage::from_gray([w, h], &data)
+            egui::ColorImage::from_gray([w, h], &luma)
         };
         let tex = ctx.load_texture(format!("img{key}"), pixels, egui::TextureOptions::LINEAR);
         let id = tex.id();
