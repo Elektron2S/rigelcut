@@ -760,16 +760,20 @@ impl Importer<'_> {
     }
 
     fn ellipse(&mut self, e: &Ent, frame: &Frame) -> Result<()> {
+        // An ELLIPSE stores its center and major axis in WCS, unlike an ARC or CIRCLE.
         let c = P::new(getf(&e.d, 10, 0.0), getf(&e.d, 20, 0.0));
-        let major = P::new(getf(&e.d, 11, 0.0), getf(&e.d, 21, 0.0));
+        let (mx, my, mz) = (getf(&e.d, 11, 0.0), getf(&e.d, 21, 0.0), getf(&e.d, 31, 0.0));
         let ratio = getf(&e.d, 40, 1.0).clamp(1e-9, 1e9);
-        let a = major.x.hypot(major.y);
+        let a = mx.hypot(my).hypot(mz);
         if a < 1e-12 {
             return Ok(());
         }
-        // minor axis = extrusion x major axis, so a downward extrusion flips it
-        let nz = if getf(&e.d, 230, 1.0) < 0.0 { -1.0 } else { 1.0 };
-        let minor = P::new(-nz * major.y * ratio, nz * major.x * ratio);
+        let (nx, ny, nz) = (getf(&e.d, 210, 0.0), getf(&e.d, 220, 0.0), getf(&e.d, 230, 1.0));
+        let len = nx.hypot(ny).hypot(nz);
+        let (nx, ny, nz) = if len < 1e-12 { (0.0, 0.0, 1.0) } else { (nx / len, ny / len, nz / len) };
+        let major = P::new(mx, my);
+        // XY projection of the scaled cross product of the unit normal and major axis.
+        let minor = P::new((ny * mz - nz * my) * ratio, (nz * mx - nx * mz) * ratio);
         let t0 = getf(&e.d, 41, 0.0);
         let mut t1 = getf(&e.d, 42, TAU);
         while t1 <= t0 {
@@ -1325,6 +1329,38 @@ mod tests {
         assert!(!d.closed);
         assert!(near_p(d.pts[0], 10.0, 0.0));
         assert!(near_p(*d.pts.last().unwrap(), 0.0, 5.0));
+    }
+
+    #[test]
+    fn tilted_ellipse_projects_to_xy() {
+        let (p, ..) = run(include_str!("../tests/fixtures/tilted_ellipse.dxf"));
+        let b = bbox(&p);
+        assert!(near(b.width(), 20.0, 1e-6), "X span: {}", b.width());
+        assert!(near(b.height(), 5.0 * 2.0_f64.sqrt(), 1e-6), "Y span: {}", b.height());
+        assert!(all_paths(&p)[0].closed);
+    }
+
+    #[test]
+    fn tilted_partial_ellipse_uses_3d_major_axis_and_unit_normal() {
+        let e = ent(
+            "ELLIPSE",
+            &[(21, "7.0710678118654755"), (31, "7.0710678118654755"), (220, "2"), (230, "-2"), (40, "0.5"), (42, "1.5707963267948966")],
+        );
+        let (p, ..) = run(&simple(&e));
+        let d = all_paths(&p)[0];
+        assert!(!d.closed);
+        assert!(near_p(d.pts[0], 0.0, 5.0 * 2.0_f64.sqrt()));
+        assert!(near_p(*d.pts.last().unwrap(), 5.0, 0.0));
+    }
+
+    #[test]
+    fn edge_on_ellipse_keeps_minor_axis_when_major_axis_is_vertical() {
+        let e = ent("ELLIPSE", &[(31, "10"), (210, "1"), (230, "0"), (40, "0.5"), (42, "1.5707963267948966")]);
+        let (p, ..) = run(&simple(&e));
+        let d = all_paths(&p)[0];
+        assert!(!d.closed);
+        assert!(near_p(d.pts[0], 0.0, 5.0));
+        assert!(near_p(*d.pts.last().unwrap(), 0.0, 0.0));
     }
 
     fn spline(degree: &str, flags: &str, knots: &[&str], weights: &[&str], ctrl: &[(&str, &str)], fit: &[(&str, &str)]) -> String {
