@@ -2,14 +2,30 @@ name: Release
 
 # Push a tag like v0.3.0 (matching the version in Cargo.toml) to build the
 # Linux, Windows and macOS installers, then publish them together.
-# Run manually to build packages without publishing.
+# Run manually, or open a pull request that touches packaging, to build and
+# test the installers without publishing.
 on:
   push:
     tags: ['v*']
+  pull_request:
+    paths:
+      - .github/workflows/release.yml
+      - packaging/**
+      - install.sh
+      - inkscape/**
+      - assets/**
+      - tests/check_linux_installer.sh
+      - Cargo.toml
+      - Cargo.lock
   workflow_dispatch:
 
 permissions:
   contents: read
+
+concurrency:
+  group: release-${{ github.ref }}
+  # Never cancel a tag build halfway through publishing.
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
 
 env:
   CARGO_TERM_COLOR: always
@@ -17,9 +33,28 @@ env:
   MAX_GLIBC: '2.28'
 
 jobs:
+  # Fail in seconds, before any installer build, when the tag is wrong.
+  version:
+    name: Check version
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Check tag matches Cargo.toml version
+        if: github.event_name == 'push' && github.ref_type == 'tag'
+        run: |
+          version=$(sed -n 's/^version *= *"\(.*\)"/\1/p' Cargo.toml | head -1)
+          if [ "${GITHUB_REF_NAME#v}" != "$version" ]; then
+            echo "::error::Tag $GITHUB_REF_NAME does not match Cargo.toml version $version"
+            exit 1
+          fi
+
   linux:
     name: Build Linux installer
+    needs: version
     runs-on: ubuntu-latest
+    timeout-minutes: 60
     # Build on an old distro so the program links against its old glibc and
     # libudev. Linking a new runner's libudev pulls in newer glibc symbols,
     # which an old-glibc cross build can't satisfy.
@@ -37,15 +72,6 @@ jobs:
             ca-certificates curl git build-essential pkg-config libudev-dev
 
       - uses: actions/checkout@v4
-
-      - name: Check tag matches Cargo.toml version
-        if: github.event_name == 'push' && github.ref_type == 'tag'
-        run: |
-          version=$(sed -n 's/^version *= *"\(.*\)"/\1/p' Cargo.toml | head -1)
-          if [ "${GITHUB_REF_NAME#v}" != "$version" ]; then
-            echo "::error::Tag $GITHUB_REF_NAME does not match Cargo.toml version $version"
-            exit 1
-          fi
 
       - uses: dtolnay/rust-toolchain@stable
 
@@ -79,7 +105,9 @@ jobs:
 
   native:
     name: Package ${{ matrix.platform }}
+    needs: version
     runs-on: ${{ matrix.os }}
+    timeout-minutes: 60
     env:
       PACKAGE_REF: ${{ github.ref_type == 'tag' && github.ref_name || 'preview' }}
     strategy:
@@ -116,11 +144,17 @@ jobs:
         if: runner.os == 'Windows'
         shell: pwsh
         run: |
-          choco install innosetup --version 6.5.4 --yes --no-progress
-          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          # windows-latest ships Inno Setup 6; install it only on an image without it.
+          # (A pinned choco install fails when the image already has a newer one.)
+          $iscc = "${env:ProgramFiles(x86)}\Inno Setup 6\ISCC.exe"
+          if (-not (Test-Path -LiteralPath $iscc)) {
+            choco install innosetup --version 6.7.1 --yes --no-progress
+            if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          }
+          Write-Host "Inno Setup $((Get-Item $iscc).VersionInfo.ProductVersion)"
           $version = (Select-String -Path Cargo.toml -Pattern '^version\s*=\s*"([^"]+)"' | Select-Object -First 1).Matches[0].Groups[1].Value
           $name = "RigelCut-$($env:PACKAGE_REF.TrimStart('v'))-${{ matrix.platform }}-setup"
-          & "${env:ProgramFiles(x86)}\Inno Setup 6\ISCC.exe" "/DVersion=$version" "/DPackageName=$name" packaging/windows.iss
+          & $iscc "/DVersion=$version" "/DPackageName=$name" packaging/windows.iss
           if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
 
       - name: Test Windows setup wizard payload
@@ -190,10 +224,12 @@ jobs:
     if: github.event_name == 'push' && github.ref_type == 'tag'
     needs: [linux, native]
     runs-on: ubuntu-latest
+    timeout-minutes: 15
     permissions:
       contents: write
+    # Actions in the job that holds a write token are pinned to a commit.
     steps:
-      - uses: actions/download-artifact@v4
+      - uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4.3.0
         with:
           path: dist
           merge-multiple: true
@@ -203,7 +239,7 @@ jobs:
         run: sha256sum -- *.run *-setup.exe *.pkg > SHA256SUMS
 
       - name: Publish GitHub release
-        uses: softprops/action-gh-release@v2
+        uses: softprops/action-gh-release@3bb12739c298aeb8a4eeaf626c5b8d85266b0e65 # v2.6.2
         with:
           generate_release_notes: true
           prerelease: ${{ contains(github.ref_name, '-') }}

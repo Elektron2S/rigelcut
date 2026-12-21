@@ -43,7 +43,7 @@ class LaunchTests(unittest.TestCase):
             ):
                 sender.effect()
             snapshot = ET.parse(cache / "drawing.svg")
-            self.assertEqual(snapshot.getroot()[0].get(xlink_href), bitmap.as_uri())
+            self.assertEqual(snapshot.getroot()[0].get(xlink_href), bitmap.resolve().as_uri())
             self.assertEqual(sender.document.getroot()[0].get(xlink_href), "source/linked%20bitmap.png")
 
     def check_binary(self, platform, expected, env, locations=None):

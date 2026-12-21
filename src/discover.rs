@@ -2,7 +2,8 @@
 //!
 //! 1. mDNS: FluidNC advertises `_telnet._tcp` and `_http._tcp`
 //!    (hostname `fluidnc.local` by default).
-//! 2. Fallback: probe TCP port 23 on every host of the local IPv4 /24 subnets
+//! 2. Fallback: probe TCP port 23 on every host of the local private IPv4
+//!    subnets, capped at a /22 each
 //!    (plus 192.168.0.1, FluidNC's own access-point address).
 //!
 //! Every candidate is verified by sending `?` and waiting for a GRBL status
@@ -136,17 +137,8 @@ fn subnet_candidates() -> Vec<Ipv4Addr> {
                 continue;
             }
             if let if_addrs::IfAddr::V4(a) = i.addr {
-                if a.ip.is_loopback() || a.ip.is_link_local() || !a.ip.is_private() {
-                    continue;
-                }
-                // Whole subnet, but never more than a /22 (1022 hosts) to keep the scan quick.
-                let mask = u32::from(a.netmask) | 0xFFFF_FC00;
-                let ip = u32::from(a.ip);
-                let net = ip & mask;
-                let bcast = net | !mask;
-                for h in (net + 1)..bcast {
-                    let cand = Ipv4Addr::from(h);
-                    if h != ip && !v.contains(&cand) {
+                for cand in subnet_hosts(a.ip, a.netmask) {
+                    if !v.contains(&cand) {
                         v.push(cand);
                     }
                 }
@@ -154,6 +146,19 @@ fn subnet_candidates() -> Vec<Ipv4Addr> {
         }
     }
     v
+}
+
+/// Other hosts on a private interface's subnet, never more than a /22 (1022 hosts)
+/// to keep the scan quick. Loopback, link-local and public addresses give none.
+#[cfg(not(target_family = "wasm"))]
+fn subnet_hosts(ip: Ipv4Addr, netmask: Ipv4Addr) -> impl Iterator<Item = Ipv4Addr> {
+    let scan = !(ip.is_loopback() || ip.is_link_local()) && ip.is_private();
+    let mask = u32::from(netmask) | 0xFFFF_FC00;
+    let own = u32::from(ip);
+    let net = own & mask;
+    let bcast = net | !mask;
+    let hosts = if scan { (net + 1)..bcast } else { 0..0 };
+    hosts.filter(move |&h| h != own).map(Ipv4Addr::from)
 }
 
 /// Lock, ignoring poisoning: the guarded data (a host queue, a result map, a
@@ -251,6 +256,45 @@ mod tests {
         assert_eq!(parse_telnet_url("telnet://fe80::1"), Some(("fe80::1".into(), 23)), "bare IPv6 keeps the default port");
         assert_eq!(telnet_url("h", 2323), "telnet://h:2323");
         assert_eq!(parse_telnet_url(&telnet_url("10.1.2.3", 8023)), Some(("10.1.2.3".into(), 8023)));
+    }
+
+    #[test]
+    fn virtual_interfaces_are_skipped() {
+        for name in ["docker0", "br-1a2b", "veth12", "virbr0", "tailscale0", "tun0", "wg0", "vboxnet0"] {
+            assert!(is_virtual(name), "{name}");
+        }
+        for name in ["eth0", "wlan0", "enp3s0", "wlp2s0", "en0", "Wi-Fi"] {
+            assert!(!is_virtual(name), "{name}");
+        }
+    }
+
+    #[test]
+    fn subnet_hosts_cover_the_lan_but_not_self_or_broadcast() {
+        let ip = Ipv4Addr::new(192, 168, 1, 37);
+        let hosts: Vec<_> = subnet_hosts(ip, Ipv4Addr::new(255, 255, 255, 0)).collect();
+        assert_eq!(hosts.len(), 253);
+        assert_eq!(hosts.first(), Some(&Ipv4Addr::new(192, 168, 1, 1)));
+        assert_eq!(hosts.last(), Some(&Ipv4Addr::new(192, 168, 1, 254)));
+        assert!(!hosts.contains(&ip));
+    }
+
+    #[test]
+    fn subnet_hosts_cap_wide_networks_at_a_slash_22() {
+        let ip = Ipv4Addr::new(10, 20, 30, 40);
+        let hosts: Vec<_> = subnet_hosts(ip, Ipv4Addr::new(255, 0, 0, 0)).collect();
+        assert_eq!(hosts.len(), 1021);
+        assert_eq!(hosts.first(), Some(&Ipv4Addr::new(10, 20, 28, 1)));
+        assert_eq!(hosts.last(), Some(&Ipv4Addr::new(10, 20, 31, 254)));
+    }
+
+    #[test]
+    fn subnet_hosts_skip_public_loopback_link_local_and_tiny_networks() {
+        let c = Ipv4Addr::new(255, 255, 255, 0);
+        assert_eq!(subnet_hosts(Ipv4Addr::new(8, 8, 8, 8), c).count(), 0);
+        assert_eq!(subnet_hosts(Ipv4Addr::new(127, 0, 0, 1), c).count(), 0);
+        assert_eq!(subnet_hosts(Ipv4Addr::new(169, 254, 3, 4), c).count(), 0);
+        assert_eq!(subnet_hosts(Ipv4Addr::new(192, 168, 1, 2), Ipv4Addr::new(255, 255, 255, 255)).count(), 0);
+        assert_eq!(subnet_hosts(Ipv4Addr::new(192, 168, 1, 2), Ipv4Addr::new(255, 255, 255, 252)).collect::<Vec<_>>(), [Ipv4Addr::new(192, 168, 1, 1)]);
     }
 
     #[test]
