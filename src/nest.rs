@@ -905,7 +905,7 @@ mod tests {
         // outer plate and its hole as two separate objects (as they come from an SVG)
         for pts in [rect(0.0, 0.0, 100.0, 100.0), rect(30.0, 30.0, 40.0, 40.0)] {
             let id = p.alloc_id();
-            p.objects.push(Object { id, layer: 0, transform: Affine::IDENTITY, kind: ObjKind::Vector(vec![PathData { pts, closed: true }]), link_base: None });
+            p.objects.push(Object { id, layer: 0, transform: Affine::IDENTITY, kind: ObjKind::Vector(vec![PathData { pts, closed: true }]), nonzero_fill: false, link_base: None });
         }
         p
     }
@@ -964,7 +964,7 @@ mod tests {
     fn apply_fill_adds_copies_and_keeps_existing_art() {
         let mut p = plate_project(true);
         let before = p.objects.clone();
-        let src = Object { id: 99, layer: 0, transform: Affine::translate(5.0, 5.0), kind: ObjKind::Vector(vec![PathData { pts: rect(0.0, 0.0, 2.0, 2.0), closed: true }]), link_base: Some(Affine::IDENTITY) };
+        let src = Object { id: 99, layer: 0, transform: Affine::translate(5.0, 5.0), kind: ObjKind::Vector(vec![PathData { pts: rect(0.0, 0.0, 2.0, 2.0), closed: true }]), nonzero_fill: false, link_base: Some(Affine::IDENTITY) };
         let ts = [Affine::translate(10.0, 0.0), Affine::rotate_deg(90.0)];
         let ids = apply_fill(&mut p, std::slice::from_ref(&src), &ts);
         assert_eq!(ids.len(), 2);

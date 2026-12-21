@@ -1191,7 +1191,7 @@ impl App {
         let at = self.project.objects.iter().position(|o| ids.contains(&o.id)).unwrap_or(0);
         self.project.objects.retain(|o| !ids.contains(&o.id));
         let id = self.project.alloc_id();
-        let obj = Object { id, layer, transform: Affine::IDENTITY, kind: ObjKind::Vector(paths), link_base: None };
+        let obj = Object { id, layer, transform: Affine::IDENTITY, kind: ObjKind::Vector(paths), nonzero_fill: false, link_base: None };
         self.project.objects.insert(at.min(self.project.objects.len()), obj);
         self.sel.clear();
         self.sel.insert(id);
@@ -1291,7 +1291,7 @@ impl App {
         self.checkpoint();
         let lid = shape_layer(&mut self.project, self.cur_layer);
         let id = self.project.alloc_id();
-        self.project.objects.push(Object { id, layer: lid, transform: Affine::IDENTITY, kind: ObjKind::Vector(vec![PathData { pts, closed: true }]), link_base: None });
+        self.project.objects.push(Object { id, layer: lid, transform: Affine::IDENTITY, kind: ObjKind::Vector(vec![PathData { pts, closed: true }]), nonzero_fill: false, link_base: None });
         self.sel = [id].into_iter().collect();
     }
 
@@ -5027,7 +5027,7 @@ mod tests {
         let mut project = Project::default();
         let layer = shape_layer(&mut project, None);
         let pts = vec![P::new(0.5, 5.0), P::new(10.5, 5.0), P::new(10.5, 15.0), P::new(0.5, 15.0), P::new(0.5, 5.0)];
-        project.objects.push(Object { id: 1, layer, transform: Affine::IDENTITY, kind: ObjKind::Vector(vec![PathData { pts, closed: true }]), link_base: None });
+        project.objects.push(Object { id: 1, layer, transform: Affine::IDENTITY, kind: ObjKind::Vector(vec![PathData { pts, closed: true }]), nonzero_fill: false, link_base: None });
         let bed = BBox { min: P::default(), max: P::new(20.0, 20.0) };
         for (kerf, offset, mode, output, power, within_bed) in [
             (1.0, P::default(), LayerMode::Line, true, 50.0, Some(false)),

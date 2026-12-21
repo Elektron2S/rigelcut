@@ -1537,13 +1537,76 @@ fn split_spans<T: Copy>(
 fn scan_x(polys: &[Vec<P>], y: f64, xs: &mut Vec<f64>) {
     xs.clear();
     for poly in polys {
-        let n = poly.len();
-        for i in 0..n {
-            let a = poly[i];
-            let b = poly[(i + 1) % n];
-            if (a.y > y) != (b.y > y) {
-                xs.push(a.x + (y - a.y) * (b.x - a.x) / (b.y - a.y));
+        xs.extend(scan_edges(poly, y).map(|(a, b)| edge_x(a, b, y)));
+    }
+    xs.sort_by(|a, b| a.partial_cmp(b).unwrap());
+}
+
+fn polygon_edges(poly: &[P]) -> impl Iterator<Item = (P, P)> + '_ {
+    poly.iter().copied().zip(poly.iter().copied().cycle().skip(1))
+}
+
+// Half-open in y: horizontal edges do not cross, and a shared vertex is
+// counted only by its incident edges extending above the row.
+fn scan_edges(poly: &[P], y: f64) -> impl Iterator<Item = (P, P)> + '_ {
+    polygon_edges(poly).filter(move |(a, b)| (a.y > y) != (b.y > y))
+}
+
+fn edge_x(a: P, b: P, y: f64) -> f64 {
+    a.x + (y - a.y) * (b.x - a.x) / (b.y - a.y)
+}
+
+struct FillContour {
+    pts: Vec<P>,
+    winding_group: Option<usize>,
+}
+
+impl FillContour {
+    fn contains(&self, p: P) -> bool {
+        if self.winding_group.is_none() {
+            return point_in_polygon(p, &self.pts);
+        }
+        scan_edges(&self.pts, p.y)
+            .map(|(a, b)| winding_crossing(a, b, p.y))
+            .filter(|&(x, _)| x > p.x)
+            .map(|(_, delta)| delta)
+            .sum::<i32>() != 0
+    }
+}
+
+type WindingCrossing = (usize, f64, i32);
+
+fn winding_crossing(a: P, b: P, y: f64) -> (f64, i32) {
+    // Interpolate shared edges in the same direction so opposing
+    // crossings land on exactly the same x.
+    if a.y < b.y { (edge_x(a, b, y), 1) } else { (edge_x(b, a, y), -1) }
+}
+
+fn scan_fill_x(polys: &[FillContour], y: f64, xs: &mut Vec<f64>, crossings: &mut Vec<WindingCrossing>) {
+    xs.clear();
+    crossings.clear();
+    for poly in polys {
+        let edges = scan_edges(&poly.pts, y);
+        if let Some(group) = poly.winding_group {
+            crossings.extend(edges.map(|(a, b)| {
+                let (x, delta) = winding_crossing(a, b, y);
+                (group, x, delta)
+            }));
+        } else {
+            xs.extend(edges.map(|(a, b)| edge_x(a, b, y)));
+        }
+    }
+    crossings.sort_unstable_by(|a, b| a.0.cmp(&b.0).then_with(|| a.1.total_cmp(&b.1)));
+    // Resolve winding within each SVG object, then use its filled boundaries
+    // as parity crossings so separate objects retain the layer's even-odd composition.
+    for group in crossings.chunk_by(|a, b| a.0 == b.0) {
+        let mut winding = 0;
+        for at_x in group.chunk_by(|a, b| a.1 == b.1) {
+            let next = winding + at_x.iter().map(|c| c.2).sum::<i32>();
+            if (winding == 0) != (next == 0) {
+                xs.push(at_x[0].1);
             }
+            winding = next;
         }
     }
     xs.sort_by(|a, b| a.partial_cmp(b).unwrap());
@@ -1587,7 +1650,7 @@ pub fn fill_angles(layer: &Layer) -> Vec<f64> {
     if layer.crosshatch { vec![a, a + 90.0] } else { vec![a] }
 }
 
-fn fill_components(polys: Vec<Vec<P>>) -> Vec<(BBox, Vec<Vec<P>>)> {
+fn fill_components(polys: Vec<FillContour>) -> Vec<(BBox, Vec<FillContour>)> {
     fn root(parents: &mut [usize], mut i: usize) -> usize {
         while parents[i] != i {
             parents[i] = parents[parents[i]];
@@ -1596,11 +1659,7 @@ fn fill_components(polys: Vec<Vec<P>>) -> Vec<(BBox, Vec<Vec<P>>)> {
         i
     }
 
-    fn edges(poly: &[P]) -> impl Iterator<Item = (P, P)> + '_ {
-        poly.iter().copied().zip(poly.iter().copied().cycle().skip(1))
-    }
-
-    let boxes: Vec<_> = polys.iter().map(BBox::of_points).collect();
+    let boxes: Vec<_> = polys.iter().map(|poly| BBox::of_points(&poly.pts)).collect();
     let mut parents: Vec<_> = (0..polys.len()).collect();
     for (i, a) in polys.iter().enumerate() {
         let ab = boxes[i];
@@ -1611,15 +1670,15 @@ fn fill_components(polys: Vec<Vec<P>>) -> Vec<(BBox, Vec<Vec<P>>)> {
             }
             let (ri, rj) = (root(&mut parents, i), root(&mut parents, j));
             if ri != rj
-                && (a.iter().any(|&p| bb.contains(p) && point_in_polygon(p, b))
-                    || b.iter().any(|&p| ab.contains(p) && point_in_polygon(p, a))
-                    || edges(a).any(|(p, q)| edges(b).any(|(r, s)| segments_touch(p, q, r, s))))
+                && (a.pts.iter().any(|&p| bb.contains(p) && b.contains(p))
+                    || b.pts.iter().any(|&p| ab.contains(p) && a.contains(p))
+                    || polygon_edges(&a.pts).any(|(p, q)| polygon_edges(&b.pts).any(|(r, s)| segments_touch(p, q, r, s))))
             {
                 parents[ri.max(rj)] = ri.min(rj);
             }
         }
     }
-    let mut groups = vec![(BBox::empty(), Vec::new()); polys.len()];
+    let mut groups: Vec<_> = (0..polys.len()).map(|_| (BBox::empty(), Vec::new())).collect();
     for (i, (poly, bb)) in polys.into_iter().zip(boxes).enumerate() {
         let (group_bb, group_polys) = &mut groups[root(&mut parents, i)];
         group_bb.union(&bb);
@@ -1630,18 +1689,22 @@ fn fill_components(polys: Vec<Vec<P>>) -> Vec<(BBox, Vec<Vec<P>>)> {
 }
 
 fn emit_fill(e: &mut Emitter, layer: &Layer, objs: &[&Object]) {
-    let polys: Vec<Vec<P>> = objs
+    let polys: Vec<_> = objs
         .iter()
-        .flat_map(|o| o.world_paths())
-        .filter(|p| p.pts.len() >= 3)
-        .map(|p| p.pts)
+        .enumerate()
+        .flat_map(|(i, o)| {
+            o.world_paths().into_iter().filter(|p| p.pts.len() >= 3).map(move |p| FillContour {
+                pts: p.pts,
+                winding_group: o.nonzero_fill.then_some(i),
+            })
+        })
         .collect();
     if polys.is_empty() {
         return;
     }
     let angles = fill_angles(layer);
     if !layer.fill_individually {
-        let bb = BBox::of_points(polys.iter().flatten());
+        let bb = BBox::of_points(polys.iter().flat_map(|p| &p.pts));
         for angle in angles {
             emit_fill_angle(e, layer, &polys, &bb, angle, |row| row);
         }
@@ -1666,12 +1729,15 @@ fn emit_fill(e: &mut Emitter, layer: &Layer, objs: &[&Object]) {
     }
 }
 
-fn emit_fill_angle(e: &mut Emitter, layer: &Layer, polys: &[Vec<P>], bb: &BBox, angle: f64, progress: impl Fn(f32) -> f32) {
+fn emit_fill_angle(e: &mut Emitter, layer: &Layer, polys: &[FillContour], bb: &BBox, angle: f64, progress: impl Fn(f32) -> f32) {
     match ScanFrame::new(angle, bb.center()) {
         None => fill_pass(e, layer, polys, bb, None, progress),
         Some(f) => {
-            let rp: Vec<Vec<P>> = polys.iter().map(|p| p.iter().map(|q| f.to_scan(*q)).collect()).collect();
-            let rbb = BBox::of_points(rp.iter().flatten());
+            let rp: Vec<_> = polys.iter().map(|p| FillContour {
+                pts: p.pts.iter().map(|q| f.to_scan(*q)).collect(),
+                winding_group: p.winding_group,
+            }).collect();
+            let rbb = BBox::of_points(rp.iter().flat_map(|p| &p.pts));
             fill_pass(e, layer, &rp, &rbb, Some(f), progress);
         }
     }
@@ -1680,7 +1746,7 @@ fn emit_fill_angle(e: &mut Emitter, layer: &Layer, polys: &[Vec<P>], bb: &BBox, 
 /// One fill pass with horizontal scan lines over `polys` (already in scan space).
 /// Overscan runs along the scan line and `interval` is the distance between lines, so
 /// both keep their meaning at any angle; G0 gap decisions only depend on lengths.
-fn fill_pass(e: &mut Emitter, layer: &Layer, polys: &[Vec<P>], bb: &BBox, frame: Option<ScanFrame>, progress: impl Fn(f32) -> f32) {
+fn fill_pass(e: &mut Emitter, layer: &Layer, polys: &[FillContour], bb: &BBox, frame: Option<ScanFrame>, progress: impl Fn(f32) -> f32) {
     let w = |x: f64, y: f64| {
         let p = P::new(x, y);
         frame.map_or(p, |f| f.to_world(p))
@@ -1688,13 +1754,14 @@ fn fill_pass(e: &mut Emitter, layer: &Layer, polys: &[Vec<P>], bb: &BBox, frame:
     let step = layer.interval.max(0.01);
     let s = e.power_s(layer.power);
     let mut xs = Vec::new();
+    let mut crossings = Vec::new();
     let mut row = 0usize;
     let mut y = bb.min.y + step * 0.5;
     while y < bb.max.y {
         if !e.tick(progress(((y - bb.min.y) / bb.height().max(1e-9)) as f32)) {
             return;
         }
-        scan_x(polys, y, &mut xs);
+        scan_fill_x(polys, y, &mut xs, &mut crossings);
         if xs.len() >= 2 {
             let mut segs: Vec<(f64, f64)> = xs.as_chunks::<2>().0.iter().map(|c| (c[0], c[1])).filter(|(a, b)| b - a > 1e-6).collect();
             if !segs.is_empty() {
@@ -2234,7 +2301,7 @@ mod tests {
     fn project_with(mode: LayerMode, paths: Vec<PathData>) -> Project {
         let mut p = Project::default();
         p.layers.push(Layer::with_mode(0, [0, 0, 0], mode));
-        p.objects.push(Object { id: 1, layer: 0, transform: Affine::IDENTITY, kind: ObjKind::Vector(paths), link_base: None });
+        p.objects.push(Object { id: 1, layer: 0, transform: Affine::IDENTITY, kind: ObjKind::Vector(paths), nonzero_fill: false, link_base: None });
         p
     }
 
@@ -2565,6 +2632,7 @@ mod tests {
             layer: 0,
             transform: Affine::scale(10.0, 5.0),
             kind: ObjKind::Image(Arc::new(img)),
+            nonzero_fill: false,
             link_base: None,
         });
         let g = generate(&p, &Settings::default(), &JobOptions::default());
@@ -2637,7 +2705,8 @@ mod tests {
             rect(3.0, 0.0, 2.0, 12.0),
             rect(0.0, 8.0, 12.0, 2.0),
         ];
-        let groups = fill_components(paths.into_iter().map(|p| p.pts).collect());
+        let contours = paths.into_iter().map(|p| FillContour { pts: p.pts, winding_group: None }).collect();
+        let groups = fill_components(contours);
         assert_eq!(groups.iter().map(|(_, polys)| polys.len()).collect::<Vec<_>>(), [3, 1]);
     }
 
@@ -3149,6 +3218,7 @@ mod tests {
             layer: 0,
             transform: Affine::scale(size.0, size.1),
             kind: ObjKind::Image(Arc::new(img)),
+            nonzero_fill: false,
             link_base: None,
         });
         p
@@ -3186,7 +3256,7 @@ mod tests {
     fn line_layers_cut_with_constant_power() {
         let mut p = project_with(LayerMode::Line, vec![square(0.0, 0.0, 10.0)]);
         p.layers.push(Layer::with_mode(1, [255, 0, 0], LayerMode::Fill));
-        p.objects.push(Object { id: 2, layer: 1, transform: Affine::IDENTITY, kind: ObjKind::Vector(vec![square(20.0, 0.0, 10.0)]), link_base: None });
+        p.objects.push(Object { id: 2, layer: 1, transform: Affine::IDENTITY, kind: ObjKind::Vector(vec![square(20.0, 0.0, 10.0)]), nonzero_fill: false, link_base: None });
         let g = generate(&p, &Settings::default(), &JobOptions::default());
         let modes: Vec<&str> = g.lines().filter(|l| l.starts_with("M3") || l.starts_with("M4")).collect();
         assert_eq!(modes, ["M4 S0", "M3 S0", "M4 S0"], "{g}");
@@ -4015,6 +4085,7 @@ mod tests {
             layer: 0,
             transform: Affine::scale(200.0, 4.0),
             kind: ObjKind::Image(Arc::new(img)),
+            nonzero_fill: false,
             link_base: None,
         });
         let (g, segs, stats) = run(&p, &Settings::default());
@@ -4063,14 +4134,15 @@ mod tests {
         (img.interval, img.overscan, img.dither) = (1.0, 0.0, Dither::Threshold);
         p.layers.extend([line, fill, img]);
         let circ = circle(P::new(60.0, 50.0), 20.0, 120);
-        p.objects.push(Object { id: 1, layer: 0, transform: Affine::IDENTITY, kind: ObjKind::Vector(vec![circ, square(100.0, 30.0, 40.0)]), link_base: None });
-        p.objects.push(Object { id: 2, layer: 1, transform: Affine::IDENTITY, kind: ObjKind::Vector(vec![square(150.0, 120.0, 30.0)]), link_base: None });
+        p.objects.push(Object { id: 1, layer: 0, transform: Affine::IDENTITY, kind: ObjKind::Vector(vec![circ, square(100.0, 30.0, 40.0)]), nonzero_fill: false, link_base: None });
+        p.objects.push(Object { id: 2, layer: 1, transform: Affine::IDENTITY, kind: ObjKind::Vector(vec![square(150.0, 120.0, 30.0)]), nonzero_fill: false, link_base: None });
         let raster = RasterImage::new(3, 2, vec![0, 255, 0, 255, 0, 255]);
         p.objects.push(Object {
             id: 3,
             layer: 2,
             transform: Affine::translate(200.0, 20.0).then_after(&Affine::scale(45.0, 20.0)),
             kind: ObjKind::Image(Arc::new(raster)),
+            nonzero_fill: false,
             link_base: None,
         });
         p

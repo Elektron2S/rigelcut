@@ -1043,7 +1043,7 @@ pub fn import_dxf_bytes(project: &mut Project, bytes: &[u8], tolerance: f64) -> 
                 .map(|&i| PathData { pts: g.segs[i].pts.iter().map(|&p| shift.apply(p)).collect(), closed: g.segs[i].closed })
                 .collect();
             let id = project.alloc_id();
-            project.objects.push(Object { id, layer, transform: Affine::IDENTITY, kind: ObjKind::Vector(paths), link_base: None });
+            project.objects.push(Object { id, layer, transform: Affine::IDENTITY, kind: ObjKind::Vector(paths), nonzero_fill: false, link_base: None });
             ids.push(id);
         }
     }
