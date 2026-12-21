@@ -126,7 +126,13 @@ fn svg_image_resolver(report: &Mutex<SvgReport>) -> usvg::ImageHrefResolver<'_> 
     };
     usvg::ImageHrefResolver {
         resolve_string: Box::new(move |href, opts, resolvers| {
-            let image = resolve_link(href, opts, resolvers);
+            let image = resolve_link(href, opts, resolvers).filter(|kind| match kind {
+                usvg::ImageKind::PNG(bytes)
+                | usvg::ImageKind::JPEG(bytes)
+                | usvg::ImageKind::GIF(bytes)
+                | usvg::ImageKind::WEBP(bytes) => decode_bitmap(bytes).is_ok(),
+                usvg::ImageKind::SVG(_) => true,
+            });
             if image.is_none() && !href.get(..5).is_some_and(|prefix| prefix.eq_ignore_ascii_case("data:")) {
                 report.lock().unwrap().unresolved_images.insert(href.to_owned());
             }
@@ -864,6 +870,28 @@ mod tests {
         assert!(notice.contains("missing%20relative.png"));
         assert!(notice.contains(missing_uri.as_str()));
         assert!(notice.contains("file://example.invalid/image.png"));
+    }
+
+    #[test]
+    fn truncated_linked_png_is_reported() {
+        let dir = std::env::temp_dir().join(format!("rigelcut-svg-truncated-image-test-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let bitmap = png(2, 2, vec![0; 16]);
+        let truncated = &bitmap[..33]; // PNG signature and IHDR, but no pixel data.
+        std::fs::write(dir.join("truncated.png"), truncated).unwrap();
+        let svg = dir.join("drawing.svg");
+        std::fs::write(
+            &svg,
+            page(r#"<rect width="20" height="20"/><image href="truncated.png" width="30" height="40"/>"#),
+        )
+        .unwrap();
+
+        let mut project = Project::default();
+        let result = import_svg(&mut project, &svg, 0.02);
+        std::fs::remove_dir_all(&dir).unwrap();
+        let (ids, report) = result.unwrap();
+        assert_eq!(ids.len(), 1);
+        assert!(report.notice().unwrap().contains("\"truncated.png\""));
     }
 
     #[test]
