@@ -185,17 +185,11 @@ fn flatten_world(p: &usvg::Path, transform: &Affine, tol: f64, clipped: bool) ->
     })
     .max(1e-9);
     let local_tol = tol / scale;
-    let dashed = if let Some((array, offset)) = dash {
+    let dashed = dash.and_then(|(array, offset)| {
         // Dash lengths are measured in SVG user units, before applying the transform.
-        let Some(path) = StrokeDash::new(array.to_vec(), offset)
+        StrokeDash::new(array.to_vec(), offset)
             .and_then(|dash| p.data().dash(&dash, (0.5 / local_tol) as f32))
-        else {
-            return Vec::new();
-        };
-        Some(path)
-    } else {
-        None
-    };
+    });
     flatten(dashed.as_ref().unwrap_or_else(|| p.data()), local_tol)
         .into_iter()
         .filter_map(|mut pd| {
@@ -515,6 +509,25 @@ mod tests {
             stats.cut_mm
         );
         assert_eq!(segments.iter().filter(|s| s.s.is_some()).count(), 5);
+    }
+
+    #[test]
+    fn svg_dashes_above_the_split_limit_keep_the_original_path() {
+        let mut project = Project::default();
+        import_svg_str(
+            &mut project,
+            &page(
+                r#"<path d="M10 10h20" fill="none" stroke="black"
+                     stroke-dasharray="0.000001 0.000001"/>"#,
+            ),
+            0.02,
+        )
+        .unwrap();
+        assert_eq!(project.objects.len(), 1);
+        let stroke = paths(&project.objects[0]);
+        assert_eq!(stroke.len(), 1);
+        assert_eq!(stroke[0].pts.len(), 2);
+        assert!((stroke[0].pts[0].dist(stroke[0].pts[1]) - 20.0).abs() < 1e-4);
     }
 
     #[test]
