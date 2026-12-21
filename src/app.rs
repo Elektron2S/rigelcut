@@ -134,6 +134,7 @@ enum MotionAction {
 struct JobPlacement {
     design: BBox,
     offset: P,
+    work_offset: P,
     bed: (f64, f64),
     origin: MachineOrigin,
 }
@@ -148,7 +149,7 @@ impl JobPlacement {
     }
 }
 
-/// The design outline and generated motion, both in controller coordinates.
+/// The design outline and generated motion, both in controller work coordinates.
 struct BoundsPreflight {
     design: BBox,
     motion: Option<BBox>,
@@ -1333,14 +1334,16 @@ impl App {
     // ------------------------------------------------------------ machine
 
     fn job_placement(&self, design: BBox) -> Option<JobPlacement> {
+        let status = self.machine.status();
+        let work_offset = status.map_or(P::default(), |st| P::new(st.wco[0], st.wco[1]));
         let offset = match self.settings.start_from {
             StartFrom::Absolute => P::default(),
             StartFrom::CurrentPosition => {
-                let st = self.machine.status()?;
+                let st = status?;
                 gcode::placement_offset(&design, self.settings.start_anchor, st.wpos(), &self.settings)
             }
         };
-        Some(JobPlacement { design, offset, bed: self.settings.bed(), origin: self.settings.machine_origin })
+        Some(JobPlacement { design, offset, work_offset, bed: self.settings.bed(), origin: self.settings.machine_origin })
     }
 
     /// Where the job lands on the bed (machine coords) for the current start
@@ -1394,7 +1397,7 @@ impl App {
             return;
         }
         let bounds = placement.preflight(&out.stats);
-        let bed = self.bed_bbox();
+        let bed = self.bed_bbox().translated(P::new(-placement.work_offset.x, -placement.work_offset.y));
         let warning = bounds.motion_warning(&bed);
         match action {
             MotionAction::Start => self.confirm_start(out, placement, warning),
@@ -5113,7 +5116,7 @@ mod tests {
             project.layers[0].power = power;
             let task = GenTask::spawn(0, project.clone(), Settings::default(), JobOptions { offset }, LIMITS, false, || {});
             let Poll::Done(out) = task.wait(0) else { panic!("expected generated G-code") };
-            let placement = JobPlacement { design: project.output_bbox(), offset, bed: (20.0, 20.0), origin: MachineOrigin::BottomLeft };
+            let placement = JobPlacement { design: project.output_bbox(), offset, work_offset: P::default(), bed: (20.0, 20.0), origin: MachineOrigin::BottomLeft };
             let in_bed = out.stats.motion_bbox.map(|_| placement.preflight(&out.stats).motion_warning(&bed).is_none());
             assert_eq!(in_bed, within_bed, "kerf={kerf}, offset={offset:?}, output={output}, power={power}");
         }
@@ -5177,6 +5180,26 @@ mod tests {
         assert!(matches!(result, Poll::Cancelled));
         app.finish_job_gen(generation.purpose, result);
         assert!(commands.try_recv().is_err());
+    }
+
+    #[test]
+    fn motion_preflight_compares_to_the_bed_in_work_coordinates() {
+        for (shift, fits) in [(-5.0, true), (12.0, false)] {
+            let (mut app, commands) = prepared_start(StartFrom::Absolute);
+            app.pending_start = None;
+            app.settings.bed_width = 20.0;
+            app.project.objects[0].transform = Affine::translate(shift, 0.0);
+            app.machine.apply_event(DevEvent::Status(device::Status { wco: [5.0, 0.0, 0.0], ..device::Status::default() }));
+
+            for action in [MotionAction::Start, MotionAction::Frame] {
+                app.prepare_motion(action);
+                let generation = app.job_gen.take().unwrap();
+                let result = generation.task.wait(app.rev);
+                app.finish_job_gen(generation.purpose, result);
+            }
+            assert_eq!(app.pending_start.unwrap().warnings.is_empty(), fits);
+            assert_eq!(matches!(commands.try_recv(), Ok(DevCmd::StartJob { .. })), fits);
+        }
     }
 
     #[test]
