@@ -3970,20 +3970,20 @@ impl LayerEditTracker {
     fn track_with_changed(&mut self, field: &'static str, resp: &egui::Response, changed: bool) {
         let active_gesture = if resp.dragged() {
             Some(LayerEditGesture::Drag)
+        } else if resp.drag_stopped() {
+            None
         } else if resp.has_focus() {
             Some(LayerEditGesture::Focus)
         } else {
             None
         };
-        let edit_gesture = active_gesture.or_else(|| {
-            if resp.drag_stopped() {
-                Some(LayerEditGesture::Drag)
-            } else if resp.lost_focus() {
-                Some(LayerEditGesture::Focus)
-            } else {
-                None
-            }
-        });
+        let edit_gesture = if resp.dragged() || resp.drag_stopped() {
+            Some(LayerEditGesture::Drag)
+        } else if resp.has_focus() || resp.lost_focus() {
+            Some(LayerEditGesture::Focus)
+        } else {
+            None
+        };
         if let Some(g) = active_gesture && self.prev_coalesce == Some((field, g)) {
             self.coalesced_active = true;
         }
@@ -5602,10 +5602,12 @@ mod tests {
         assert_eq!(app.undo.len(), 1);
 
         // 2. Click directly on the slider rail while the number field is still focused,
-        //    and drag across one more frame before releasing.
+        //    drag, and move+release in the same frame so the release frame itself edits power
+        //    while the embedded DragValue still holds focus.
         let y = power_label.center().y;
         let rail0 = Pos2::new(power_label.right() + 25.0, y);
         let rail1 = Pos2::new(power_label.right() + 18.0, y);
+        let rail2 = Pos2::new(power_label.right() + 12.0, y);
         let btn = |pos, pressed| egui::Event::PointerButton {
             pos,
             button: egui::PointerButton::Primary,
@@ -5615,7 +5617,7 @@ mod tests {
         layers_frame(&mut app, vec![egui::Event::PointerMoved(rail0)]);
         layers_frame(&mut app, vec![btn(rail0, true)]);
         layers_frame(&mut app, vec![egui::Event::PointerMoved(rail1)]);
-        layers_frame(&mut app, vec![btn(rail1, false)]);
+        layers_frame(&mut app, vec![egui::Event::PointerMoved(rail2), btn(rail2, false)]);
         layers_frame(&mut app, vec![]);
 
         let after_rail = app.project.layer(lid).unwrap().power;
