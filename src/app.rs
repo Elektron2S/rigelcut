@@ -145,7 +145,7 @@ impl JobPlacement {
     }
 
     fn preflight(&self, stats: &Stats) -> BoundsPreflight {
-        BoundsPreflight { design: self.placed_design(), motion: stats.motion_bbox }
+        BoundsPreflight { design: self.placed_design(), motion: stats.motion_bbox, work_offset: self.work_offset }
     }
 }
 
@@ -153,16 +153,30 @@ impl JobPlacement {
 struct BoundsPreflight {
     design: BBox,
     motion: Option<BBox>,
+    work_offset: P,
 }
 
 impl BoundsPreflight {
+    fn fits(&self, bed: &BBox, bounds: &BBox) -> bool {
+        let on_axis = |work: f64, offset: f64, min: f64, max: f64| {
+            let machine = work + offset;
+            // Allow floating-point error from combining the work coordinate and offset.
+            let tolerance = f64::EPSILON * work.abs().max(offset.abs()).max(min.abs()).max(max.abs());
+            machine.is_finite() && (min - tolerance..=max + tolerance).contains(&machine)
+        };
+        [bounds.min, bounds.max].into_iter().all(|p| {
+            on_axis(p.x, self.work_offset.x, bed.min.x, bed.max.x)
+                && on_axis(p.y, self.work_offset.y, bed.min.y, bed.max.y)
+        })
+    }
+
     fn frame_fits(&self, bed: &BBox) -> bool {
         let rounded = |p: P| P::new(gcode::round_output_coordinate(p.x), gcode::round_output_coordinate(p.y));
-        bed.contains(rounded(self.design.min)) && bed.contains(rounded(self.design.max))
+        self.fits(bed, &BBox { min: rounded(self.design.min), max: rounded(self.design.max) })
     }
 
     fn motion_warning(&self, bed: &BBox) -> Option<&'static str> {
-        self.motion.filter(|bbox| !bed.contains_box(bbox))
+        self.motion.filter(|bbox| !self.fits(bed, bbox))
             .map(|_| "Job extends outside the bed area – soft limits will trigger an alarm.")
     }
 }
@@ -1411,7 +1425,7 @@ impl App {
             return;
         }
         let bounds = placement.preflight(&out.stats);
-        let bed = self.bed_bbox().translated(P::new(-placement.work_offset.x, -placement.work_offset.y));
+        let bed = self.bed_bbox();
         let warning = bounds.motion_warning(&bed);
         match action {
             MotionAction::Start => self.confirm_start(out, placement, warning),
@@ -5289,6 +5303,26 @@ mod tests {
                 Err(std::sync::mpsc::TryRecvError::Empty) if !fits => {}
                 other => panic!("unexpected frame result for shift {shift}: {other:?}"),
             }
+        }
+    }
+
+    #[test]
+    fn fractional_work_offset_does_not_reject_an_emitted_bed_edge() {
+        for (shift, fits) in [(15.001, true), (15.002, false)] {
+            let (mut app, commands) = prepared_start(StartFrom::Absolute);
+            app.pending_start = None;
+            app.settings.bed_width = 20.002;
+            app.project.objects[0].transform = Affine::translate(shift, 0.0);
+            app.machine.apply_event(DevEvent::Status(device::Status { wco: [0.001, 0.0, 0.0], ..device::Status::default() }));
+
+            for action in [MotionAction::Start, MotionAction::Frame] {
+                app.prepare_motion(action);
+                let generation = app.job_gen.take().unwrap();
+                let result = generation.task.wait(app.rev);
+                app.finish_job_gen(generation.purpose, result);
+            }
+            assert_eq!(app.pending_start.unwrap().warnings.is_empty(), fits);
+            assert_eq!(matches!(commands.try_recv(), Ok(DevCmd::StartJob { .. })), fits);
         }
     }
 
