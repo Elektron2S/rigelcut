@@ -1023,7 +1023,13 @@ pub fn import_dxf_bytes(project: &mut Project, bytes: &[u8], tolerance: f64) -> 
         let n = seen.entry(key(&g.name)).or_default();
         let name = if *n == 0 { g.name.clone() } else { format!("{} #{:02X}{:02X}{:02X}", g.name, g.color[0], g.color[1], g.color[2]) };
         *n += 1;
-        let layer = match project.layers.iter().find(|l| l.name == name && l.color == g.color && l.mode == LayerMode::Line) {
+        let layer = match project.layers.iter().find(|l| {
+            l.name == name
+                && l.color == g.color
+                && l.mode == LayerMode::Line
+                && l.visible != g.hidden
+                && (!g.hidden || !l.output)
+        }) {
             Some(l) => l.id,
             None => {
                 let id = project.add_named_layer(&name, g.color, LayerMode::Line);
@@ -1757,6 +1763,35 @@ mod tests {
         assert_eq!(p.layers[0].speed, 123.0, "user settings survive a second import");
         assert_eq!(ids.len(), 1);
         assert_eq!(p.objects.len(), 2);
+    }
+
+    #[test]
+    fn layer_visibility_is_independent_of_import_order() {
+        use crate::{gcode, model::Settings};
+
+        let visible = file("", &layer_def("CUT", "1", &[]), "", &on("CUT", &[]));
+        let hidden = file("", &layer_def("CUT", "-1", &[]), "", &on("CUT", &[]));
+        let settings = Settings::default();
+        let cases = [[&visible, &hidden], [&hidden, &visible]].map(|inputs| {
+            let mut p = Project::default();
+            let ids = inputs.map(|dxf| {
+                let (ids, _) = import_dxf_bytes(&mut p, dxf.as_bytes(), TOL).unwrap();
+                ids[0]
+            });
+            let states = ids.map(|id| {
+                let object = p.objects.iter().find(|o| o.id == id).unwrap();
+                let layer = p.layer(object.layer).unwrap();
+                (layer.visible, layer.output)
+            });
+            (gcode::generate_job(&p, &settings, &gcode::JobOptions::default()).gcode, states)
+        });
+
+        let [(visible_first, visible_first_states), (hidden_first, hidden_first_states)] = cases;
+        let burn_mm = [&visible_first, &hidden_first].map(|job| gcode::interpret(job, &settings, 18000.0, 2000.0).1.cut_mm);
+        assert_eq!(burn_mm, [10.0, 10.0], "visible-first, then hidden-first");
+        assert_eq!(visible_first, hidden_first);
+        assert_eq!(visible_first_states, [(true, true), (false, false)]);
+        assert_eq!(hidden_first_states, [(false, false), (true, true)]);
     }
 
     #[test]
