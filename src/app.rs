@@ -194,9 +194,9 @@ pub struct App {
     tool: Tool,
     drag: Drag,
     drag_checkpointed: bool,
-    /// Active continuous layer-setting edit (`(layer_id, widget_id)`) whose undo
+    /// Active continuous layer-setting edit (`(layer_id, field, gesture)`) whose undo
     /// checkpoint has already been recorded for the current drag or text entry.
-    layer_edit_coalesce: Option<(u32, egui::Id)>,
+    layer_edit_coalesce: Option<(u32, &'static str, LayerEditGesture)>,
     // The Weak keeps each cached address reserved without retaining the raster data.
     textures: HashMap<usize, (Weak<RasterImage>, egui::TextureHandle)>,
     dev: Sender<DevCmd>,
@@ -493,14 +493,17 @@ impl App {
     fn finish_layer_edits(&mut self, layer_id: u32, before_layers: Vec<Layer>, tracker: LayerEditTracker) {
         if tracker.discrete_changed {
             self.record_layer_edit(before_layers);
-        } else if let Some((widget_id, active)) = tracker.continuous {
-            let key = (layer_id, widget_id);
-            if self.layer_edit_coalesce == Some(key) {
+        } else if let Some((field, gesture)) = tracker.continuous {
+            let same_gesture = match gesture {
+                Some(g) => self.layer_edit_coalesce == Some((layer_id, field, g)),
+                None => self.layer_edit_coalesce == Some((layer_id, field, LayerEditGesture::Focus)),
+            };
+            if same_gesture {
                 self.changed();
             } else {
                 self.record_layer_edit(before_layers);
             }
-            self.layer_edit_coalesce = active.then_some(key);
+            self.layer_edit_coalesce = gesture.map(|g| (layer_id, field, g));
         } else if !tracker.coalesced_active {
             self.layer_edit_coalesce = None;
         }
@@ -2117,7 +2120,7 @@ impl App {
         let has_sel = !self.sel.is_empty();
         let ids: Vec<u64> = self.project.objects.iter().filter(|o| o.layer == id).map(|o| o.id).collect();
         let mut before_layers = self.project.layers.clone();
-        let mut tracker = LayerEditTracker::new(self.layer_edit_coalesce.filter(|(lid, _)| *lid == id).map(|(_, wid)| wid));
+        let mut tracker = LayerEditTracker::new(self.layer_edit_coalesce.filter(|(lid, _, _)| *lid == id).map(|(_, field, g)| (field, g)));
         let l = self.project.layer_mut(id).unwrap();
         let name_resp = ui
             .horizontal(|ui| {
@@ -2125,7 +2128,7 @@ impl App {
                 ui.text_edit_singleline(&mut l.name)
             })
             .inner;
-        tracker.track(name_resp);
+        tracker.track("name", name_resp);
         let mut apply_preset: Option<Preset> = None;
         ui.horizontal(|ui| {
             apply_preset = self.presets.apply_combo(ui, l.mode);
@@ -2145,18 +2148,18 @@ impl App {
         let l = self.project.layer_mut(id).unwrap();
         egui::Grid::new("layer_settings").num_columns(2).show(ui, |ui| {
             ui.label("Speed");
-            tracker.track(ui.add(egui::DragValue::new(&mut l.speed).speed(10.0).range(1.0..=MAX_RATE).clamp_existing_to_range(false).suffix(" mm/min")));
+            tracker.track("speed", ui.add(egui::DragValue::new(&mut l.speed).speed(10.0).range(1.0..=MAX_RATE).clamp_existing_to_range(false).suffix(" mm/min")));
             ui.end_row();
             ui.label("Max power");
-            tracker.track(ui.add(egui::Slider::new(&mut l.power, 0.0..=100.0).clamping(egui::SliderClamping::Edits).suffix(" %")));
+            tracker.track("power", ui.add(egui::Slider::new(&mut l.power, 0.0..=100.0).clamping(egui::SliderClamping::Edits).suffix(" %")));
             ui.end_row();
             if l.mode == LayerMode::Image && l.dither == Dither::Grayscale {
                 ui.label("Min power");
-                tracker.track(ui.add(egui::Slider::new(&mut l.min_power, 0.0..=100.0).clamping(egui::SliderClamping::Edits).suffix(" %")));
+                tracker.track("min_power", ui.add(egui::Slider::new(&mut l.min_power, 0.0..=100.0).clamping(egui::SliderClamping::Edits).suffix(" %")));
                 ui.end_row();
             }
             ui.label("Passes");
-            tracker.track(ui.add(egui::DragValue::new(&mut l.passes).range(1..=50).clamp_existing_to_range(false)));
+            tracker.track("passes", ui.add(egui::DragValue::new(&mut l.passes).range(1..=50).clamp_existing_to_range(false)));
             ui.end_row();
             ui.label("Air assist");
             tracker.discrete(ui.checkbox(&mut l.air_assist, "M8").changed());
@@ -2166,6 +2169,7 @@ impl App {
                 if cut {
                     ui.label("Kerf offset");
                     tracker.track(
+                        "kerf_offset",
                         ui.add(egui::DragValue::new(&mut l.kerf_offset).speed(0.005).range(-5.0..=5.0).clamp_existing_to_range(false).max_decimals(3).suffix(" mm")).on_hover_text(
                             "Kerf compensation. Positive moves outer contours outward and holes inward so parts come out \
                              to size (use half the measured cut width); negative does the reverse. Open paths are not \
@@ -2188,15 +2192,18 @@ impl App {
                 if cut {
                     ui.label("Tabs");
                     ui.horizontal(|ui| {
-                        tracker.track(ui.add(egui::DragValue::new(&mut l.tab_count).range(0..=20).clamp_existing_to_range(false)).on_hover_text(
-                            "Holding tabs per closed outer contour (0 = off): short uncut bridges that keep the part in the sheet. \
-                             Placed evenly along the contour, moved off corners where possible. Holes and open paths \
-                             never get tabs; contours shorter than 3 × tab width get none, and fewer tabs fit on \
-                             short ones. Turn on Preview to see the gaps.",
-                        ));
+                        tracker.track(
+                            "tab_count",
+                            ui.add(egui::DragValue::new(&mut l.tab_count).range(0..=20).clamp_existing_to_range(false)).on_hover_text(
+                                "Holding tabs per closed outer contour (0 = off): short uncut bridges that keep the part in the sheet. \
+                                 Placed evenly along the contour, moved off corners where possible. Holes and open paths \
+                                 never get tabs; contours shorter than 3 × tab width get none, and fewer tabs fit on \
+                                 short ones. Turn on Preview to see the gaps.",
+                            ),
+                        );
                         ui.add_enabled_ui(l.tab_count > 0, |ui| {
                             ui.label("width");
-                            tracker.track(ui.add(egui::DragValue::new(&mut l.tab_width).speed(0.05).range(0.1..=20.0).clamp_existing_to_range(false).max_decimals(2).suffix(" mm")));
+                            tracker.track("tab_width", ui.add(egui::DragValue::new(&mut l.tab_width).speed(0.05).range(0.1..=20.0).clamp_existing_to_range(false).max_decimals(2).suffix(" mm")));
                         });
                     });
                     ui.end_row();
@@ -2229,6 +2236,7 @@ impl App {
                     ui.label("Lead-in");
                     ui.horizontal(|ui| {
                         tracker.track(
+                            "lead_in",
                             ui.add(egui::DragValue::new(&mut l.lead_in).speed(0.05).range(0.0..=20.0).clamp_existing_to_range(false).max_decimals(2).suffix(" mm")).on_hover_text(
                                 "Start burning this far out in the scrap (outside outer contours, inside holes) and run \
                                  into the contour, so the pierce mark is not on the part (0 = off). Shortened or dropped \
@@ -2246,6 +2254,7 @@ impl App {
                     ui.end_row();
                     ui.label("Overcut");
                     tracker.track(
+                        "overcut",
                         ui.add(egui::DragValue::new(&mut l.overcut).speed(0.05).range(0.0..=10.0).clamp_existing_to_range(false).max_decimals(2).suffix(" mm"))
                             .on_hover_text("Keep cutting this far past the seam after closing a contour so the cut fully closes (0 = off). Never cuts through a tab."),
                     );
@@ -2255,12 +2264,12 @@ impl App {
             if !l.mode.is_path() {
                 ui.label("Interval");
                 ui.horizontal(|ui| {
-                    tracker.track(ui.add(egui::DragValue::new(&mut l.interval).speed(0.005).range(0.02..=2.0).clamp_existing_to_range(false).max_decimals(3).suffix(" mm")));
+                    tracker.track("interval", ui.add(egui::DragValue::new(&mut l.interval).speed(0.005).range(0.02..=2.0).clamp_existing_to_range(false).max_decimals(3).suffix(" mm")));
                     ui.weak(format!("{:.0} DPI", 25.4 / l.interval.max(1e-3)));
                 });
                 ui.end_row();
                 ui.label("Overscan");
-                tracker.track(ui.add(egui::DragValue::new(&mut l.overscan).speed(0.1).range(0.0..=20.0).clamp_existing_to_range(false).suffix(" mm")));
+                tracker.track("overscan", ui.add(egui::DragValue::new(&mut l.overscan).speed(0.1).range(0.0..=20.0).clamp_existing_to_range(false).suffix(" mm")));
                 ui.end_row();
                 ui.label("Bi-directional");
                 tracker.discrete(ui.checkbox(&mut l.bidirectional, "").changed());
@@ -2270,6 +2279,7 @@ impl App {
                 ui.label("Scan angle");
                 ui.horizontal(|ui| {
                     tracker.track(
+                        "scan_angle",
                         ui.add(egui::DragValue::new(&mut l.scan_angle).speed(1.0).range(-180.0..=180.0).clamp_existing_to_range(false).max_decimals(1).suffix("°"))
                             .on_hover_text("Direction of the fill lines, counter-clockwise from +X (0 = horizontal rows)"),
                     );
@@ -2306,7 +2316,7 @@ impl App {
                 ui.end_row();
                 if l.dither == Dither::Threshold {
                     ui.label("Threshold");
-                    tracker.track(ui.add(egui::Slider::new(&mut l.threshold, 0..=255).clamping(egui::SliderClamping::Edits)));
+                    tracker.track("threshold", ui.add(egui::Slider::new(&mut l.threshold, 0..=255).clamping(egui::SliderClamping::Edits)));
                     ui.end_row();
                 }
                 ui.label("Invert");
@@ -3898,28 +3908,40 @@ fn short_port(p: &str) -> String {
     p.rsplit('/').next().unwrap_or(p).to_string()
 }
 
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum LayerEditGesture {
+    Drag,
+    Focus,
+}
+
 /// Tracks direct layer setting edits across one frame of `App::layers_panel` so
 /// continuous drags and text entries coalesce into one undo step while discrete clicks
 /// record their own step immediately.
 struct LayerEditTracker {
-    continuous: Option<(egui::Id, bool)>,
+    continuous: Option<(&'static str, Option<LayerEditGesture>)>,
     discrete_changed: bool,
     coalesced_active: bool,
-    prev_coalesce: Option<egui::Id>,
+    prev_coalesce: Option<(&'static str, LayerEditGesture)>,
 }
 
 impl LayerEditTracker {
-    fn new(prev_coalesce: Option<egui::Id>) -> Self {
+    fn new(prev_coalesce: Option<(&'static str, LayerEditGesture)>) -> Self {
         Self { continuous: None, discrete_changed: false, coalesced_active: false, prev_coalesce }
     }
 
-    fn track(&mut self, resp: egui::Response) {
-        let active = resp.dragged() || resp.has_focus();
-        if self.prev_coalesce == Some(resp.id) && active {
+    fn track(&mut self, field: &'static str, resp: egui::Response) {
+        let gesture = if resp.dragged() {
+            Some(LayerEditGesture::Drag)
+        } else if resp.has_focus() {
+            Some(LayerEditGesture::Focus)
+        } else {
+            None
+        };
+        if let Some(g) = gesture && self.prev_coalesce == Some((field, g)) {
             self.coalesced_active = true;
         }
         if resp.changed() {
-            self.continuous = Some((resp.id, active));
+            self.continuous = Some((field, gesture));
         }
     }
 
@@ -5510,6 +5532,54 @@ mod tests {
         layers_frame(&mut app, vec![]);
         assert_eq!(app.project.layer(lid).unwrap().passes, 60);
         assert!(app.undo.is_empty());
+        assert!(!app.is_dirty());
+    }
+
+    #[test]
+    fn slider_rail_click_after_typing_records_separate_undo_step() {
+        let mut app = headless_app();
+        let lid = app.project.layer_for_color([0, 0, 0], LayerMode::Line);
+        app.cur_layer = Some(lid);
+        app.project.layer_mut(lid).unwrap().power = 80.0;
+        app.mark_clean();
+
+        layers_frame(&mut app, vec![]);
+        let texts = layers_frame(&mut app, vec![]);
+        let power_label = find_text(&texts, "Max power");
+        let power_val = find_text(&texts, "80");
+
+        // 1. Click the slider's number field and type "50" without leaving focus.
+        click_layers(&mut app, power_val.center());
+        layers_frame(&mut app, vec![egui::Event::Text("50".into())]);
+        assert_eq!(app.project.layer(lid).unwrap().power, 50.0);
+        assert_eq!(app.undo.len(), 1);
+
+        // 2. Click directly on the slider rail while the number field is still focused,
+        //    and drag across one more frame before releasing.
+        let y = power_label.center().y;
+        let rail0 = Pos2::new(power_label.right() + 25.0, y);
+        let rail1 = Pos2::new(power_label.right() + 18.0, y);
+        let btn = |pos, pressed| egui::Event::PointerButton {
+            pos,
+            button: egui::PointerButton::Primary,
+            pressed,
+            modifiers: egui::Modifiers::NONE,
+        };
+        layers_frame(&mut app, vec![egui::Event::PointerMoved(rail0)]);
+        layers_frame(&mut app, vec![btn(rail0, true)]);
+        layers_frame(&mut app, vec![egui::Event::PointerMoved(rail1)]);
+        layers_frame(&mut app, vec![btn(rail1, false)]);
+        layers_frame(&mut app, vec![]);
+
+        let after_rail = app.project.layer(lid).unwrap().power;
+        assert_ne!(after_rail, 50.0);
+        assert_eq!(app.undo.len(), 2, "rail drag after typing must be its own Undo step");
+
+        // Undo #1 restores the typed 50%, Undo #2 restores the original 80%.
+        app.do_undo();
+        assert_eq!(app.project.layer(lid).unwrap().power, 50.0);
+        app.do_undo();
+        assert_eq!(app.project.layer(lid).unwrap().power, 80.0);
         assert!(!app.is_dirty());
     }
 }
