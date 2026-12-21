@@ -11,7 +11,8 @@ permissions:
 
 concurrency:
   group: ci-${{ github.ref }}
-  cancel-in-progress: true
+  # Let main runs finish: they save the build caches that every PR restores.
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
 
 env:
   CARGO_TERM_COLOR: always
@@ -37,6 +38,10 @@ jobs:
       - uses: dtolnay/rust-toolchain@stable
 
       - uses: Swatinem/rust-cache@v2
+        with:
+          # Only main saves caches. Pull request caches can't be read by other
+          # branches, and they fill the 10 GB cache limit until main's are evicted.
+          save-if: ${{ github.ref == 'refs/heads/main' }}
 
       - name: Clippy
         if: runner.os == 'Linux'
@@ -68,6 +73,10 @@ jobs:
       - uses: dtolnay/rust-toolchain@1.96.0
 
       - uses: Swatinem/rust-cache@v2
+        with:
+          # Only main saves caches. Pull request caches can't be read by other
+          # branches, and they fill the 10 GB cache limit until main's are evicted.
+          save-if: ${{ github.ref == 'refs/heads/main' }}
 
       - name: Test
         run: cargo test --locked --no-default-features
@@ -89,6 +98,10 @@ jobs:
           components: llvm-tools-preview
 
       - uses: Swatinem/rust-cache@v2
+        with:
+          # Only main saves caches. Pull request caches can't be read by other
+          # branches, and they fill the 10 GB cache limit until main's are evicted.
+          save-if: ${{ github.ref == 'refs/heads/main' }}
 
       - uses: taiki-e/install-action@v2
         with:
