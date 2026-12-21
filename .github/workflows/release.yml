@@ -39,7 +39,7 @@ jobs:
     runs-on: ubuntu-latest
     timeout-minutes: 5
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@v7
 
       - name: Check tag matches Cargo.toml version
         if: github.event_name == 'push' && github.ref_type == 'tag'
@@ -71,7 +71,7 @@ jobs:
           apt-get install -y --no-install-recommends \
             ca-certificates curl git build-essential pkg-config libudev-dev
 
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@v7
 
       - uses: dtolnay/rust-toolchain@stable
 
@@ -97,7 +97,7 @@ jobs:
       - name: Test Linux installer
         run: bash tests/check_linux_installer.sh dist/*.run
 
-      - uses: actions/upload-artifact@v4
+      - uses: actions/upload-artifact@v7
         with:
           name: linux-x86_64
           path: dist/*.run
@@ -121,7 +121,7 @@ jobs:
           - os: macos-15-intel
             platform: macos-x86_64
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@v7
       - uses: dtolnay/rust-toolchain@stable
       - uses: Swatinem/rust-cache@v2
 
@@ -211,7 +211,7 @@ jobs:
             cmp "$file" "$payload/Applications/RigelCut.app/Contents/Resources/$file"
           done
 
-      - uses: actions/upload-artifact@v4
+      - uses: actions/upload-artifact@v7
         with:
           name: ${{ matrix.platform }}
           path: |
@@ -229,7 +229,7 @@ jobs:
       contents: write
     # Actions in the job that holds a write token are pinned to a commit.
     steps:
-      - uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4.3.0
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
         with:
           path: dist
           merge-multiple: true
@@ -239,7 +239,7 @@ jobs:
         run: sha256sum -- *.run *-setup.exe *.pkg > SHA256SUMS
 
       - name: Publish GitHub release
-        uses: softprops/action-gh-release@3bb12739c298aeb8a4eeaf626c5b8d85266b0e65 # v2.6.2
+        uses: softprops/action-gh-release@76df9a0d4636bcedaa4271df5a97749b18adabf5 # v3.0.6
         with:
           generate_release_notes: true
           prerelease: ${{ contains(github.ref_name, '-') }}
