@@ -36,6 +36,8 @@ pub const BAUD_RATES: &[u32] = &[9600, 19200, 38400, 57600, 115200, 230400, 2500
 const AUTO_BAUD_ORDER: &[u32] = &[115200, 250000, 230400, 460800, 500000, 921600, 1000000, 2000000, 57600, 38400, 19200, 9600];
 /// Auto-detection: how long to wait for an answer to `?` before trying the next rate.
 const AUTO_BAUD_WAIT: Duration = Duration::from_millis(700);
+/// How long to hold back G-code after a soft reset while waiting for the controller's banner.
+const RESET_BANNER_WAIT: Duration = Duration::from_secs(2);
 
 #[derive(Debug)]
 pub enum DevCmd {
@@ -322,6 +324,9 @@ struct Worker {
     status: Status,
     last_poll: Instant,
     stop_at: Option<Instant>,
+    /// Set by a soft reset until the controller's banner comes back (or the deadline passes), so
+    /// a job started right after Stop is not streamed into the reset and its banner.
+    reset_until: Option<Instant>,
     self_tx: Sender<DevCmd>,
     /// Host name when connected over WiFi (telnet).
     host: Option<String>,
@@ -367,6 +372,7 @@ impl Worker {
         self.rx_line.clear();
         self.rx_discard = false;
         self.stop_at = None;
+        self.reset_until = None;
     }
 
     fn finish_job(&mut self, ok: bool, msg: String) {
@@ -503,6 +509,10 @@ impl Worker {
         if matches!(self.link, LinkState::Booting { .. }) && (is_banner || line.contains("FluidNC")) {
             self.link_ready();
             self.emit(DevEvent::Connected(line.clone()));
+        } else if is_banner && self.reset_until.take().is_some() {
+            // The banner of our own soft reset: anything still in flight was dropped by it.
+            self.in_flight.clear();
+            self.in_flight_bytes = 0;
         } else if is_banner || is_reset_message {
             if self.job_active && matches!(self.link, LinkState::Ready) {
                 self.link = LinkState::Rehandshaking { probe_sent: false };
@@ -598,6 +608,9 @@ impl Worker {
 
     fn soft_reset(&mut self) {
         self.write(&[0x18]);
+        if self.port.is_some() {
+            self.reset_until = Some(Instant::now() + RESET_BANNER_WAIT);
+        }
         self.in_flight.clear();
         self.in_flight_bytes = 0;
         self.manual.clear();
@@ -610,6 +623,12 @@ impl Worker {
     }
 
     fn pump(&mut self) {
+        if let Some(t) = self.reset_until {
+            if Instant::now() < t {
+                return;
+            }
+            self.reset_until = None;
+        }
         if !matches!(self.link, LinkState::Ready) || self.stop_at.is_some() {
             return;
         }
@@ -951,6 +970,7 @@ impl Worker {
             status: Status::default(),
             last_poll: Instant::now(),
             stop_at: None,
+            reset_until: None,
             self_tx,
             host: None,
             sd_job: false,
@@ -1834,8 +1854,10 @@ mod tests {
     fn disconnect_mid_job_reports_disconnected_not_stopped() {
         let (mut w, ev, cmd_tx, cmd_rx, _) = test_worker(vec![], false);
         start_job(&mut w, 5);
-        let h = run_in_thread(w, cmd_rx);
+        // Queue the Disconnect before the worker runs: the scripted port has nothing to read, so
+        // its first read fails with "connection closed", and that read must not win the race.
         cmd_tx.send(DevCmd::Disconnect).unwrap();
+        let h = run_in_thread(w, cmd_rx);
         let evs = collect_until(&ev, |e| matches!(e, DevEvent::Disconnected(_)));
         assert!(
             evs.iter().any(|e| matches!(e, DevEvent::JobFinished { ok: false, msg } if msg == "Disconnected")),
@@ -1843,6 +1865,44 @@ mod tests {
         );
         assert!(matches!(evs.last(), Some(DevEvent::Disconnected(None))));
         drop((cmd_tx, h));
+    }
+
+    #[test]
+    fn job_started_right_after_stop_waits_for_the_reset_banner() {
+        let (mut w, ev, _cmd_tx, _cmd_rx, written) = test_worker(vec![], false);
+        start_job(&mut w, 5);
+        w.soft_reset();
+        assert!(ev.try_iter().any(|e| matches!(e, DevEvent::JobFinished { ok: false, msg } if msg == "Job stopped")));
+        let after_reset = written.lock().unwrap().len();
+
+        w.command(DevCmd::StartJob { name: "resume".into(), lines: vec!["G1 X9".into()] });
+        w.pump();
+        assert_eq!(written.lock().unwrap().len(), after_reset, "streamed into the reset");
+
+        // The banner of our own reset neither aborts the new job nor is it an unexpected reset.
+        w.feed_rx(b"Grbl 3.7 [FluidNC v4.1.1 (simulator) '$' for help]\n");
+        let evs: Vec<_> = ev.try_iter().collect();
+        assert!(!evs.iter().any(|e| matches!(e, DevEvent::JobFinished { .. } | DevEvent::Rehandshaking)), "{evs:?}");
+        assert!(w.job_active);
+        w.pump();
+        assert!(String::from_utf8_lossy(&written.lock().unwrap()[after_reset..]).contains("G1 X9"));
+
+        // A later banner, with no reset of ours pending, still aborts the job.
+        w.feed_rx(b"Grbl 3.7 [FluidNC v4.1.1 (simulator) '$' for help]\n");
+        assert!(ev.try_iter().any(|e| matches!(e, DevEvent::JobFinished { ok: false, msg } if msg.contains("Controller reset"))));
+    }
+
+    #[test]
+    fn missing_reset_banner_holds_the_stream_only_until_the_deadline() {
+        let (mut w, _ev, _cmd_tx, _cmd_rx, written) = test_worker(vec![], false);
+        w.soft_reset();
+        w.command(DevCmd::StartJob { name: "t".into(), lines: vec!["G1 X9".into()] });
+        w.pump();
+        assert!(!String::from_utf8_lossy(&written.lock().unwrap()).contains("G1 X9"));
+        w.reset_until = Some(Instant::now() - Duration::from_millis(1));
+        w.pump();
+        assert!(String::from_utf8_lossy(&written.lock().unwrap()).contains("G1 X9"));
+        assert!(w.reset_until.is_none());
     }
 
     #[test]
