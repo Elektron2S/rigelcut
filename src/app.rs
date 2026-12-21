@@ -124,10 +124,47 @@ struct PreviewTexture {
     key: preview_raster::CacheKey,
 }
 
+#[derive(Clone, Copy)]
+enum MotionAction {
+    Start,
+    Frame,
+}
+
+#[derive(Clone, Copy, PartialEq)]
+struct JobPlacement {
+    design: BBox,
+    offset: P,
+    bed: (f64, f64),
+    origin: MachineOrigin,
+}
+
+impl JobPlacement {
+    fn placed_design(&self) -> BBox {
+        self.origin.bbox_to_machine(&self.design, self.bed).translated(self.offset)
+    }
+
+    fn preflight(&self, stats: &Stats) -> BoundsPreflight {
+        BoundsPreflight { design: self.placed_design(), motion: stats.motion_bbox }
+    }
+}
+
+/// The design outline and generated motion, both in controller coordinates.
+struct BoundsPreflight {
+    design: BBox,
+    motion: Option<BBox>,
+}
+
+impl BoundsPreflight {
+    fn motion_warning(&self, bed: &BBox) -> Option<&'static str> {
+        self.motion.filter(|bbox| !bed.contains_box(bbox))
+            .map(|_| "Job extends outside the bed area – soft limits will trigger an alarm.")
+    }
+}
+
 /// What a background job-generation run is for.
 enum JobPurpose {
-    /// Start a job: confirm dialog once ready.
-    Start { offset: P },
+    /// Start or frame a job after checking its bounds.
+    Motion { action: MotionAction, placement: JobPlacement },
     /// Write the project's G-code to a file.
     Export(PathBuf),
     /// Material test file (generated from its own project, so edits don't make it stale).
@@ -139,7 +176,8 @@ enum JobPurpose {
 impl JobPurpose {
     fn label(&self) -> &'static str {
         match self {
-            JobPurpose::Start { .. } => "Preparing job",
+            JobPurpose::Motion { action: MotionAction::Start, .. } => "Preparing job",
+            JobPurpose::Motion { action: MotionAction::Frame, .. } => "Preparing frame",
             JobPurpose::Export(_) | JobPurpose::ExportTest(_) => "Exporting G-code",
             JobPurpose::TestEstimate => "Estimating material test",
         }
@@ -156,18 +194,13 @@ const GEN_BAR_DELAY: std::time::Duration = std::time::Duration::from_millis(150)
 
 struct PendingStart {
     rev: u64,
-    offset: P,
+    placement: JobPlacement,
     gcode: String,
     stats: Stats,
     warnings: Vec<String>,
     /// Pre-start checklist items and their tick state (reset for every job).
     checklist: Vec<ChecklistEntry>,
     ticks: Vec<bool>,
-}
-
-fn start_bed_warning(stats: &Stats, bed: &BBox) -> Option<String> {
-    stats.motion_bbox.filter(|bbox| !bed.contains_box(bbox))
-        .map(|_| "Job extends outside the bed area – soft limits will trigger an alarm.".into())
 }
 
 #[derive(Debug, PartialEq, Eq)]
@@ -1072,10 +1105,12 @@ impl App {
             Poll::Stale => {
                 // The design changed while generating: never use the old G-code.
                 match purpose {
-                    JobPurpose::Start { .. } => {
+                    JobPurpose::Motion { action: MotionAction::Start, .. } => {
                         self.info("Design changed while preparing the job – regenerating");
-                        self.prepare_start();
+                        self.prepare_motion(MotionAction::Start);
                     }
+                    JobPurpose::Motion { action: MotionAction::Frame, .. } =>
+                        self.error("Design changed – click Frame again."),
                     JobPurpose::Export(path) => {
                         self.spawn_job_gen(self.project.clone(), JobOptions::default(), JobPurpose::Export(path));
                     }
@@ -1086,7 +1121,7 @@ impl App {
             Poll::Pending => unreachable!(),
         };
         match purpose {
-            JobPurpose::Start { offset } => self.confirm_start(out, offset),
+            JobPurpose::Motion { action, placement } => self.finish_motion(action, placement, out),
             JobPurpose::Export(path) | JobPurpose::ExportTest(path) => match std::fs::write(&path, out.gcode) {
                 Ok(()) => {
                     self.info(format!("Wrote {}", path.display()));
@@ -1297,15 +1332,15 @@ impl App {
 
     // ------------------------------------------------------------ machine
 
-    fn job_offset(&self) -> Option<P> {
-        match self.settings.start_from {
-            StartFrom::Absolute => Some(P::default()),
+    fn job_placement(&self, design: BBox) -> Option<JobPlacement> {
+        let offset = match self.settings.start_from {
+            StartFrom::Absolute => P::default(),
             StartFrom::CurrentPosition => {
                 let st = self.machine.status()?;
-                let bb = self.project.output_bbox();
-                Some(gcode::placement_offset(&bb, self.settings.start_anchor, st.wpos(), &self.settings))
+                gcode::placement_offset(&design, self.settings.start_anchor, st.wpos(), &self.settings)
             }
-        }
+        };
+        Some(JobPlacement { design, offset, bed: self.settings.bed(), origin: self.settings.machine_origin })
     }
 
     /// Where the job lands on the bed (machine coords) for the current start
@@ -1315,7 +1350,7 @@ impl App {
         if bb.is_empty() {
             return None;
         }
-        Some(self.settings.machine_origin.bbox_to_machine(&bb, self.settings.bed()).translated(self.job_offset()?))
+        Some(self.job_placement(bb)?.placed_design())
     }
 
     /// A point of the job (bed coordinates) shifted by the start-from `offset`, as a bed point
@@ -1329,30 +1364,66 @@ impl App {
         BBox { min: P::default(), max: P::new(self.settings.bed_width, self.settings.bed_height) }
     }
 
-    fn prepare_start(&mut self) {
+    fn prepare_motion(&mut self, action: MotionAction) {
         let bb = self.project.output_bbox();
         if bb.is_empty() {
-            self.error("Nothing to burn (no output layers with objects)");
+            self.error(match action {
+                MotionAction::Start => "Nothing to burn (no output layers with objects)",
+                MotionAction::Frame => "Nothing to frame",
+            });
             return;
         }
-        let Some(offset) = self.job_offset() else {
+        let Some(placement) = self.job_placement(bb) else {
             self.error("Current position unknown – wait for a status report");
             return;
         };
-        // Generated on a worker thread; `confirm_start` runs once it's complete and current.
-        self.spawn_job_gen(self.project.clone(), JobOptions { offset }, JobPurpose::Start { offset });
+        self.spawn_job_gen(self.project.clone(), JobOptions { offset: placement.offset }, JobPurpose::Motion { action, placement });
     }
 
-    fn confirm_start(&mut self, out: GenOutput, offset: P) {
-        // Generation can take a while: re-check that we can still start.
+    fn finish_motion(&mut self, action: MotionAction, placement: JobPlacement, out: GenOutput) {
+        let (name, button) = match action {
+            MotionAction::Start => ("Job", "Start"),
+            MotionAction::Frame => ("Frame", "Frame"),
+        };
         if !self.connected() || self.busy() {
-            self.error("Job not started – the controller disconnected or is busy");
+            self.error(format!("{name} not started – the controller disconnected or is busy"));
             return;
         }
+        if self.job_placement(placement.design) != Some(placement) {
+            self.error(format!("Job placement changed or is unknown – click {button} again."));
+            return;
+        }
+        let bounds = placement.preflight(&out.stats);
+        let bed = self.bed_bbox();
+        let warning = bounds.motion_warning(&bed);
+        match action {
+            MotionAction::Start => self.confirm_start(out, placement, warning),
+            MotionAction::Frame if !bed.contains_box(&bounds.design) => {
+                self.error("Frame outline extends outside the bed area – no frame was sent.");
+            }
+            MotionAction::Frame => {
+                if let Some(warning) = warning {
+                    self.push_log(LogKind::Error, warning.into());
+                    self.error(warning);
+                }
+                self.send_frame(placement);
+            }
+        }
+    }
+
+    fn cancel_frame_preflight(&mut self) {
+        if let Some(jg) = &self.job_gen
+            && matches!(jg.purpose, JobPurpose::Motion { action: MotionAction::Frame, .. })
+        {
+            jg.task.cancel();
+        }
+    }
+
+    fn confirm_start(&mut self, out: GenOutput, placement: JobPlacement, warning: Option<&str>) {
         let GenOutput { gcode: g, stats, notices, .. } = out;
         let mut warnings = Vec::new();
-        if let Some(warning) = start_bed_warning(&stats, &self.bed_bbox()) {
-            warnings.push(warning);
+        if let Some(warning) = warning {
+            warnings.push(warning.into());
         }
         if self.machine.is_alarm() {
             warnings.push("Controller is in ALARM state – home ($H) or unlock ($X) first.".into());
@@ -1360,7 +1431,7 @@ impl App {
         warnings.extend(notices.iter().map(ToString::to_string));
         let checklist = self.machine.start_checklist(&self.settings.checklist, self.project.air_assist_layer().as_deref());
         let ticks = vec![false; checklist.len()];
-        self.pending_start = Some(PendingStart { rev: self.rev, offset, gcode: g, stats, warnings, checklist, ticks });
+        self.pending_start = Some(PendingStart { rev: self.rev, placement, gcode: g, stats, warnings, checklist, ticks });
     }
 
     fn over_wifi(&self) -> bool {
@@ -1376,7 +1447,7 @@ impl App {
             self.error("Design changed – click Start again to review the updated job.");
             return;
         }
-        if self.job_offset() != Some(p.offset) {
+        if self.job_placement(p.placement.design) != Some(p.placement) {
             self.error("Job placement changed or is unknown – click Start again to review the updated job.");
             return;
         }
@@ -1405,16 +1476,10 @@ impl App {
         }
     }
 
-    fn frame(&mut self) {
-        let bb = self.project.output_bbox();
-        if bb.is_empty() {
-            self.error("Nothing to frame");
-            return;
-        }
-        let Some(offset) = self.job_offset() else { return };
-        let opts = JobOptions { offset };
+    fn send_frame(&mut self, placement: JobPlacement) {
+        let opts = JobOptions { offset: placement.offset };
         let g = match self.settings.frame_shape {
-            FrameShape::Box => gcode::frame(&bb, &self.settings, &opts),
+            FrameShape::Box => gcode::frame(&placement.design, &self.settings, &opts),
             FrameShape::Hull => gcode::frame_path(&gcode::frame_outline(&self.project, FrameShape::Hull), &self.settings, &opts),
         };
         let lines: Vec<String> = g.lines().map(str::to_string).collect();
@@ -1502,6 +1567,7 @@ impl App {
                 }
             }
             MachineEffect::Disconnected { error, aborted_job } => {
+                self.cancel_frame_preflight();
                 self.pending_start = None;
                 self.log_job(aborted_job, "disconnected".into());
                 if let Some(st) = &mut self.setup {
@@ -1516,6 +1582,7 @@ impl App {
                 }
             }
             MachineEffect::Rehandshaking => {
+                self.cancel_frame_preflight();
                 self.pending_start = None;
             }
             MachineEffect::Log(k, line) => self.push_log(k, line),
@@ -1526,6 +1593,7 @@ impl App {
                 if done.ok { self.info(done.message) } else { self.error(done.message) }
             }
             MachineEffect::WorkerStopped { message, aborted_job } => {
+                self.cancel_frame_preflight();
                 self.log_job(aborted_job, "disconnected".into());
                 self.pending_start = None;
                 self.push_log(LogKind::Error, message.into());
@@ -2319,6 +2387,7 @@ impl App {
                 }
                 _ => {
                     if ui.button("Disconnect").clicked() {
+                        self.cancel_frame_preflight();
                         let _ = self.dev.send(DevCmd::Disconnect);
                     }
                 }
@@ -2374,6 +2443,7 @@ impl App {
         ui.separator();
         let ok = self.connected();
         let busy = self.busy();
+        let generating = self.job_gen.is_some();
         ui.horizontal(|ui| {
             if ui.add_enabled(ok && !busy, egui::Button::new("🏠 Home")).clicked() {
                 self.send("$H");
@@ -2381,17 +2451,16 @@ impl App {
             if ui.add_enabled(ok && !busy, egui::Button::new("🔓 Unlock")).clicked() {
                 self.send("$X");
             }
-            if ui.add_enabled(ok && !busy, egui::Button::new("⬚ Frame")).on_hover_text("Trace the job outline").clicked() {
-                self.frame();
+            if ui.add_enabled(ok && !busy && !generating, egui::Button::new("⬚ Frame")).on_hover_text("Trace the job outline").clicked() {
+                self.prepare_motion(MotionAction::Frame);
             }
         });
         ui.horizontal(|ui| {
             let start = egui::Button::new(RichText::new("▶ Start").strong()).fill(Color32::from_rgb(40, 140, 60));
-            let generating = self.job_gen.is_some();
             let r = ui.add_enabled(ok && !busy && !generating, start);
             let r = if generating { r.on_disabled_hover_text("Generating G-code…") } else { r };
             if r.clicked() {
-                self.prepare_start();
+                self.prepare_motion(MotionAction::Start);
             }
             let held = self.machine.is_held();
             if held {
@@ -2403,6 +2472,7 @@ impl App {
             }
             let stop = egui::Button::new(RichText::new("■ Stop").strong().color(Color32::WHITE)).fill(Color32::from_rgb(190, 30, 30));
             if ui.add_enabled(ok, stop).clicked() {
+                self.cancel_frame_preflight();
                 let _ = self.dev.send(DevCmd::Stop);
             }
         });
@@ -4810,7 +4880,7 @@ mod tests {
         app.machine.apply_event(DevEvent::Connected("Grbl 1.1f".into()));
         app.machine.apply_event(DevEvent::Status(device::Status { mpos: [10.0, 10.0, 0.0], ..device::Status::default() }));
         app.create_shape(P::new(2.0, 2.0), P::new(5.0, 7.0), false);
-        app.prepare_start();
+        app.prepare_motion(MotionAction::Start);
         let generation = app.job_gen.take().unwrap();
         let result = generation.task.wait(app.rev);
         app.finish_job_gen(generation.purpose, result);
@@ -4972,7 +5042,7 @@ mod tests {
         layer.name = "Large cut".into();
         layer.lead_in = 0.5;
         app.changed();
-        app.prepare_start();
+        app.prepare_motion(MotionAction::Start);
         let generation = app.job_gen.take().unwrap();
         let result = generation.task.wait(app.rev);
         app.finish_job_gen(generation.purpose, result);
@@ -5043,9 +5113,70 @@ mod tests {
             project.layers[0].power = power;
             let task = GenTask::spawn(0, project.clone(), Settings::default(), JobOptions { offset }, LIMITS, false, || {});
             let Poll::Done(out) = task.wait(0) else { panic!("expected generated G-code") };
-            let in_bed = out.stats.motion_bbox.map(|_| start_bed_warning(&out.stats, &bed).is_none());
+            let placement = JobPlacement { design: project.output_bbox(), offset, bed: (20.0, 20.0), origin: MachineOrigin::BottomLeft };
+            let in_bed = out.stats.motion_bbox.map(|_| placement.preflight(&out.stats).motion_warning(&bed).is_none());
             assert_eq!(in_bed, within_bed, "kerf={kerf}, offset={offset:?}, output={output}, power={power}");
         }
+    }
+
+    #[test]
+    fn frame_warns_when_kerf_exceeds_the_bed_without_changing_the_outline() {
+        let (mut app, commands) = prepared_start(StartFrom::Absolute);
+        app.pending_start = None;
+        app.settings.bed_width = 20.0;
+        app.settings.bed_height = 20.0;
+        app.project.layers[0].kerf_offset = 3.0;
+        let design = app.project.output_bbox();
+        assert!(app.bed_bbox().contains_box(&design));
+
+        app.prepare_motion(MotionAction::Start);
+        let generation = app.job_gen.take().unwrap();
+        let result = generation.task.wait(app.rev);
+        app.finish_job_gen(generation.purpose, result);
+        let warning = app.pending_start.take().unwrap().warnings.remove(0);
+
+        app.prepare_motion(MotionAction::Frame);
+        let generation = app.job_gen.take().unwrap();
+        let result = generation.task.wait(app.rev);
+        app.finish_job_gen(generation.purpose, result);
+        let Ok(DevCmd::StartJob { name, lines }) = commands.try_recv() else { panic!("expected safe frame") };
+        assert_eq!(name, "frame");
+        assert_eq!(lines, gcode::frame(&design, &app.settings, &JobOptions::default()).lines().collect::<Vec<_>>());
+        assert_eq!(app.message.as_ref().map(|(s, _, _)| s), Some(&warning));
+    }
+
+    #[test]
+    fn frame_rejects_an_outline_outside_the_bed_even_when_cut_motion_fits() {
+        let (mut app, commands) = prepared_start(StartFrom::Absolute);
+        app.pending_start = None;
+        app.settings.machine_origin = MachineOrigin::TopRight;
+        app.settings.frame_shape = FrameShape::Hull;
+        app.project.objects[0].transform = Affine::translate(-2.5, 0.0);
+        app.project.layers[0].kerf_offset = -1.0;
+        let placement = app.job_placement(app.project.output_bbox()).unwrap();
+        assert!(placement.placed_design().max.x > app.settings.bed_width);
+
+        app.prepare_motion(MotionAction::Frame);
+        let generation = app.job_gen.take().unwrap();
+        let result = generation.task.wait(app.rev);
+        let Poll::Done(out) = &result else { panic!("expected generated G-code") };
+        assert!(app.bed_bbox().contains_box(&out.stats.motion_bbox.unwrap()));
+        app.finish_job_gen(generation.purpose, result);
+        assert!(commands.try_recv().is_err());
+        assert!(matches!(&app.message, Some((message, true, _)) if message.contains("Frame outline extends outside")));
+    }
+
+    #[test]
+    fn cancelled_frame_preflight_never_dispatches_motion() {
+        let (mut app, commands) = prepared_start(StartFrom::Absolute);
+        app.pending_start = None;
+        app.prepare_motion(MotionAction::Frame);
+        app.cancel_frame_preflight();
+        let generation = app.job_gen.take().unwrap();
+        let result = generation.task.wait(app.rev);
+        assert!(matches!(result, Poll::Cancelled));
+        app.finish_job_gen(generation.purpose, result);
+        assert!(commands.try_recv().is_err());
     }
 
     #[test]
