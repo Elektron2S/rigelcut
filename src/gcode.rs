@@ -1587,6 +1587,137 @@ pub fn fill_angles(layer: &Layer) -> Vec<f64> {
     if layer.crosshatch { vec![a, a + 90.0] } else { vec![a] }
 }
 
+/// A 2D bounding-volume hierarchy over contour boxes or point-sized group centers.
+struct FillIndex {
+    nodes: Vec<FillNode>,
+    leaves: Vec<usize>,
+}
+
+struct FillNode {
+    bounds: BBox,
+    parent: Option<usize>,
+    kind: FillNodeKind,
+}
+
+#[derive(Clone, Copy)]
+enum FillNodeKind {
+    Leaf(usize),
+    Branch([usize; 2]),
+}
+
+impl FillIndex {
+    fn new(boxes: &[BBox]) -> Self {
+        let mut index = Self { nodes: Vec::with_capacity(boxes.len().saturating_mul(2)), leaves: vec![0; boxes.len()] };
+        if !boxes.is_empty() {
+            index.build(&mut (0..boxes.len()).collect::<Vec<_>>(), boxes);
+        }
+        index
+    }
+
+    fn build(&mut self, ids: &mut [usize], boxes: &[BBox]) -> usize {
+        let mut bounds = BBox::empty();
+        let kind = if let [id] = *ids {
+            bounds = boxes[id];
+            self.leaves[id] = self.nodes.len();
+            FillNodeKind::Leaf(id)
+        } else {
+            for &id in ids.iter() {
+                bounds.union(&boxes[id]);
+            }
+            let split_x = bounds.width() >= bounds.height();
+            let coord = |id: usize| {
+                let b = boxes[id];
+                if split_x { b.min.x + b.max.x } else { b.min.y + b.max.y }
+            };
+            let mid = ids.len() / 2;
+            ids.select_nth_unstable_by(mid, |&a, &b| coord(a).total_cmp(&coord(b)));
+            let (left, right) = ids.split_at_mut(mid);
+            let children = [self.build(left, boxes), self.build(right, boxes)];
+            for child in children {
+                self.nodes[child].parent = Some(self.nodes.len());
+            }
+            FillNodeKind::Branch(children)
+        };
+        let node = self.nodes.len();
+        self.nodes.push(FillNode { bounds, parent: None, kind });
+        node
+    }
+
+    fn overlapping(&self, query: BBox, mut visit: impl FnMut(usize)) {
+        if let Some(root) = self.nodes.len().checked_sub(1) {
+            self.visit_overlapping(root, query, &mut visit);
+        }
+    }
+
+    fn visit_overlapping(&self, node: usize, query: BBox, visit: &mut impl FnMut(usize)) {
+        let FillNode { bounds, kind, .. } = self.nodes[node];
+        if bounds.max.x < query.min.x || query.max.x < bounds.min.x || bounds.max.y < query.min.y || query.max.y < bounds.min.y {
+            return;
+        }
+        match kind {
+            FillNodeKind::Leaf(i) => visit(i),
+            FillNodeKind::Branch([a, b]) => {
+                self.visit_overlapping(a, query, visit);
+                self.visit_overlapping(b, query, visit);
+            }
+        }
+    }
+
+    fn distance2(&self, node: usize, pos: P) -> f64 {
+        let b = self.nodes[node].bounds;
+        let dx = (b.min.x - pos.x).max(pos.x - b.max.x).max(0.0);
+        let dy = (b.min.y - pos.y).max(pos.y - b.max.y).max(0.0);
+        dx.powi(2) + dy.powi(2)
+    }
+
+    fn nearest(&self, node: usize, pos: P, lower: f64, best: &mut Option<(f64, usize)>) {
+        let FillNode { bounds, kind, .. } = self.nodes[node];
+        if bounds.is_empty() || best.is_some_and(|(dist, _)| lower > dist) {
+            return;
+        }
+        match kind {
+            FillNodeKind::Leaf(slot) => {
+                let dist = bounds.min.dist2(pos);
+                if best.is_none_or(|(d, i)| dist.total_cmp(&d).then(slot.cmp(&i)).is_lt()) {
+                    *best = Some((dist, slot));
+                }
+            }
+            FillNodeKind::Branch([a, b]) => {
+                let (da, db) = (self.distance2(a, pos), self.distance2(b, pos));
+                if da <= db {
+                    self.nearest(a, pos, da, best);
+                    self.nearest(b, pos, db, best);
+                } else {
+                    self.nearest(b, pos, db, best);
+                    self.nearest(a, pos, da, best);
+                }
+            }
+        }
+    }
+
+    fn pop_nearest(&mut self, pos: P) -> Option<usize> {
+        let root = self.nodes.len().checked_sub(1)?;
+        let mut best = None;
+        self.nearest(root, pos, self.distance2(root, pos), &mut best);
+        let (_, slot) = best?;
+        let leaf = self.leaves.swap_remove(slot);
+        // Keep distance ties in the same order as the swapped group vector.
+        if let Some(&moved) = self.leaves.get(slot) {
+            self.nodes[moved].kind = FillNodeKind::Leaf(slot);
+        }
+        self.nodes[leaf].bounds = BBox::empty();
+        let mut parent = self.nodes[leaf].parent;
+        while let Some(node) = parent {
+            let FillNodeKind::Branch([a, b]) = self.nodes[node].kind else { unreachable!() };
+            let mut bounds = self.nodes[a].bounds;
+            bounds.union(&self.nodes[b].bounds);
+            self.nodes[node].bounds = bounds;
+            parent = self.nodes[node].parent;
+        }
+        Some(slot)
+    }
+}
+
 fn fill_components(polys: Vec<Vec<P>>) -> Vec<(BBox, Vec<Vec<P>>)> {
     fn root(parents: &mut [usize], mut i: usize) -> usize {
         while parents[i] != i {
@@ -1601,14 +1732,15 @@ fn fill_components(polys: Vec<Vec<P>>) -> Vec<(BBox, Vec<Vec<P>>)> {
     }
 
     let boxes: Vec<_> = polys.iter().map(BBox::of_points).collect();
+    let index = FillIndex::new(&boxes);
     let mut parents: Vec<_> = (0..polys.len()).collect();
     for (i, a) in polys.iter().enumerate() {
         let ab = boxes[i];
-        for (j, b) in polys[..i].iter().enumerate() {
-            let bb = boxes[j];
-            if ab.max.x < bb.min.x || bb.max.x < ab.min.x || ab.max.y < bb.min.y || bb.max.y < ab.min.y {
-                continue;
+        index.overlapping(ab, |j| {
+            if j >= i {
+                return;
             }
+            let (b, bb) = (&polys[j], boxes[j]);
             let (ri, rj) = (root(&mut parents, i), root(&mut parents, j));
             if ri != rj
                 && (a.iter().any(|&p| bb.contains(p) && point_in_polygon(p, b))
@@ -1617,7 +1749,7 @@ fn fill_components(polys: Vec<Vec<P>>) -> Vec<(BBox, Vec<Vec<P>>)> {
             {
                 parents[ri.max(rj)] = ri.min(rj);
             }
-        }
+        });
     }
     let mut groups = vec![(BBox::empty(), Vec::new()); polys.len()];
     for (i, (poly, bb)) in polys.into_iter().zip(boxes).enumerate() {
@@ -1649,12 +1781,17 @@ fn emit_fill(e: &mut Emitter, layer: &Layer, objs: &[&Object]) {
     }
 
     let mut groups = fill_components(polys);
+    let centers: Vec<_> = groups
+        .iter()
+        .map(|(bb, _)| {
+            let center = bb.center();
+            BBox { min: center, max: center }
+        })
+        .collect();
+    let mut index = FillIndex::new(&centers);
     let total = (groups.len() * angles.len()) as f32;
     let mut done = 0.0;
-    while let Some((i, _)) = {
-        let pos = e.pos.unwrap_or_default();
-        groups.iter().enumerate().min_by(|(_, (a, _)), (_, (b, _))| a.center().dist2(pos).total_cmp(&b.center().dist2(pos)))
-    } {
+    while let Some(i) = index.pop_nearest(e.pos.unwrap_or_default()) {
         let (bb, polys) = groups.swap_remove(i);
         for &angle in &angles {
             emit_fill_angle(e, layer, &polys, &bb, angle, |row| (done + row) / total);
@@ -2642,6 +2779,53 @@ mod tests {
     }
 
     #[test]
+    fn fill_individually_groups_touching_and_nested_contours_in_input_order() {
+        let polys = vec![
+            rect(0.0, 20.0, 2.0, 2.0).pts,
+            rect(0.0, 0.0, 2.0, 2.0).pts,
+            rect(2.0, 20.0, 2.0, 2.0).pts,
+            rect(0.0, 40.0, 2.0, 2.0).pts,
+            rect(4.0, 22.0, 2.0, 2.0).pts,
+            rect(0.5, 0.5, 1.0, 1.0).pts,
+            vec![P::new(10.0, 0.0), P::new(14.0, 0.0), P::new(10.0, 4.0)],
+            vec![P::new(14.0, 4.0), P::new(11.0, 4.0), P::new(14.0, 1.0)],
+        ];
+        let expected = [&[0, 2, 4][..], &[1, 5], &[3], &[6], &[7]]
+            .map(|ids| (BBox::of_points(ids.iter().flat_map(|&i| &polys[i])), ids.iter().map(|&i| polys[i].clone()).collect()));
+        assert_eq!(fill_components(polys), expected);
+        assert!(fill_components(vec![]).is_empty());
+    }
+
+    #[test]
+    fn fill_individually_emits_a_vertical_column_in_nearest_order() {
+        let mut p = fill_project((0..24).rev().map(|i| rect(0.0, (i * 4) as f64, 4.0, 1.0)).collect(), 0.0, false);
+        p.layers[0].fill_individually = true;
+        let (_, segs, _) = run(&p, &Settings::default());
+        let rows: Vec<_> = burn_segs(&segs).iter().map(|s| (s.a.y, s.b.y)).collect();
+        let expected: Vec<_> = (0..24)
+            .map(|i| {
+                let y = (i * 4) as f64 + 0.5;
+                (y, y)
+            })
+            .collect();
+        assert_eq!(rows, expected);
+    }
+
+    #[test]
+    fn fill_individually_breaks_distance_ties_in_swap_remove_order() {
+        let mut p = fill_project(
+            vec![rect(0.0, 0.0, 0.0, 0.0), rect(-20.0, 0.0, 4.0, 1.0), rect(16.0, 0.0, 4.0, 1.0)],
+            0.0,
+            false,
+        );
+        p.layers[0].fill_individually = true;
+        let (gcode, segs, _) = run(&p, &Settings::default());
+        let starts: Vec<_> = burn_segs(&segs).iter().map(|s| s.a.x).collect();
+        assert_eq!(starts, [16.0, -20.0]);
+        assert_eq!(run(&p, &Settings::default()).0, gcode);
+    }
+
+    #[test]
     fn fill_individually_keeps_crosshatch_passes_with_each_shape() {
         let paths = vec![rect(0.0, 0.0, 20.0, 20.0), rect(100.0, 0.0, 20.0, 20.0)];
         let mut p = fill_project(paths, 45.0, true);
@@ -2681,6 +2865,55 @@ mod tests {
         });
         assert!(out.is_none());
         assert!((0.6..1.0).contains(&progress.get()));
+    }
+
+    /// cargo test --release --locked --no-default-features --lib fill_individually_measure -- --ignored --nocapture
+    #[test]
+    #[ignore]
+    fn fill_individually_measure() {
+        use std::hint::black_box;
+        use std::time::Instant;
+
+        for (scenario, count) in [("grid", 2_000), ("grid", 4_000), ("grid", 8_000), ("column", 4_000), ("nested pairs", 2_000)] {
+            let paths = (0..count)
+                .map(|i| match scenario {
+                    "column" => rect(0.0, (i * 10) as f64, 6.0, 6.0),
+                    "nested pairs" => {
+                        let (x, y) = (((i / 2) % 100 * 10) as f64, ((i / 2) / 100 * 10) as f64);
+                        if i % 2 == 0 { rect(x, y, 6.0, 6.0) } else { rect(x + 2.0, y + 2.0, 2.0, 2.0) }
+                    }
+                    _ => rect((i % 100 * 10) as f64, (i / 100 * 10) as f64, 6.0, 6.0),
+                })
+                .collect::<Vec<_>>();
+            let polys = paths.iter().map(|p| p.pts.clone()).collect::<Vec<_>>();
+            let mut project = fill_project(paths, 0.0, false);
+            let layer = &mut project.layers[0];
+            layer.fill_individually = true;
+            let objects: Vec<_> = project.objects.iter().collect();
+            let settings = Settings::default();
+            let mut grouping = Vec::new();
+            let mut emission = Vec::new();
+            for _ in 0..7 {
+                let input = polys.clone();
+                let t = Instant::now();
+                let groups = black_box(fill_components(black_box(input)));
+                grouping.push(t.elapsed());
+                drop(groups);
+
+                let mut emitter = Emitter::new(&settings, &JobOptions::default());
+                let t = Instant::now();
+                emit_fill(&mut emitter, black_box(layer), black_box(&objects));
+                emission.push(t.elapsed());
+                black_box(emitter.out);
+            }
+            grouping.sort_unstable();
+            emission.sort_unstable();
+            // Nearest-rank p95 is the largest of seven samples.
+            println!(
+                "{scenario:>12} {count:>5} shapes: fill_components median {:?}, p95 {:?}; emit_fill median {:?}, p95 {:?}",
+                grouping[3], grouping[6], emission[3], emission[6]
+            );
+        }
     }
 
     #[test]
