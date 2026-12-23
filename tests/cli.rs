@@ -1,6 +1,6 @@
 use std::fs;
 use std::path::Path;
-use std::process::Command;
+use std::process::{Command, Output};
 
 use rigelcut::geom::{Affine, P};
 use rigelcut::model::{Layer, LayerMode, ObjKind, Object, PathData, Project};
@@ -103,6 +103,93 @@ fn headless_export_writes_gcode_from_svg() {
     assert!(gcode.lines().any(|line| line == "M5"));
 }
 
+fn run_with_stats(dir: &Path, mode: &str, out: &Path, stats: &Path) -> Output {
+    let fixture =
+        Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/fixtures/nested_squares_line.svg");
+    Command::new(env!("CARGO_BIN_EXE_rigelcut"))
+        .current_dir(dir)
+        .arg(mode)
+        .arg(out)
+        .arg("--stats-json")
+        .arg(stats)
+        .arg("--default-settings")
+        .arg(fixture)
+        .output()
+        .expect("run rigelcut")
+}
+
+fn assert_stats_collision(output: Output, stats_option: &str) {
+    let stderr = String::from_utf8_lossy(&output.stderr);
+    assert_eq!(output.status.code(), Some(1), "{stderr}");
+    assert!(
+        stderr.contains(stats_option) && stderr.contains("same file"),
+        "{stderr}"
+    );
+}
+
+#[test]
+fn headless_export_rejects_stats_json_at_gcode_output() {
+    let dir = std::env::temp_dir().join(format!(
+        "rigelcut-cli-export-collision-{}",
+        std::process::id()
+    ));
+    fs::create_dir_all(&dir).unwrap();
+    let out = dir.join("job.gcode");
+    fs::write(&out, "existing G-code").unwrap();
+
+    let output = run_with_stats(&dir, "--export", &out, &out);
+    let contents = fs::read(&out).unwrap();
+    fs::remove_dir_all(&dir).unwrap();
+
+    assert_stats_collision(output, "--stats-json");
+    assert_eq!(contents, b"existing G-code");
+}
+
+#[test]
+fn headless_preview_rejects_stats_json_at_equivalent_png_output() {
+    let dir = std::env::temp_dir().join(format!(
+        "rigelcut-cli-preview-collision-{}",
+        std::process::id()
+    ));
+    fs::create_dir_all(dir.join("subdir")).unwrap();
+    let out = dir.join("job.png");
+    let stats = Path::new("subdir/../job.png");
+
+    let output = run_with_stats(&dir, "--preview-png", &out, stats);
+    let wrote_png = out.exists();
+    let wrote_sidecar = out.with_extension("stats.json").exists();
+    fs::remove_dir_all(&dir).unwrap();
+
+    assert_stats_collision(output, "--stats-json");
+    assert!(!wrote_png);
+    assert!(!wrote_sidecar);
+}
+
+#[cfg(unix)]
+#[test]
+fn headless_preview_rejects_default_stats_json_linked_to_png_output() {
+    let dir = std::env::temp_dir().join(format!(
+        "rigelcut-cli-sidecar-collision-{}",
+        std::process::id()
+    ));
+    fs::create_dir_all(&dir).unwrap();
+    let out = dir.join("job.png");
+    let sidecar = out.with_extension("stats.json");
+    std::os::unix::fs::symlink("job.png", &sidecar).unwrap();
+    let stats = dir.join("custom.json");
+
+    let output = run_with_stats(&dir, "--preview-png", &out, &stats);
+    let wrote_png = out.exists();
+    let sidecar_target = fs::read_link(&sidecar).unwrap();
+    let wrote_explicit_stats = stats.exists();
+    fs::remove_dir_all(&dir).unwrap();
+
+    assert_stats_collision(output, "default stats JSON");
+    assert!(!wrote_png);
+    assert_eq!(sidecar_target, Path::new("job.png"));
+    assert!(!wrote_explicit_stats);
+}
+
 #[test]
 fn headless_export_warns_and_skips_masked_svg_art() {
     let dir = std::env::temp_dir().join(format!("rigelcut-cli-svg-mask-{}", std::process::id()));
@@ -116,6 +203,7 @@ fn headless_export_warns_and_skips_masked_svg_art() {
           <rect x="1" y="1" width="20" height="20" fill="none" stroke="red" mask="url(#hide)"/>
           <g mask="url(#hide)"><rect x="30" y="1" width="20" height="20" fill="none" stroke="red"/></g>
           <rect x="60" y="1" width="10" height="10" fill="none" stroke="blue"/>
+          <image href="missing-mask-test-image.png" width="10" height="10"/>
         </svg>"#,
     )
     .unwrap();
@@ -131,6 +219,7 @@ fn headless_export_warns_and_skips_masked_svg_art() {
     assert_eq!(output.status.code(), Some(0), "{stderr}");
     assert!(stderr.contains("burn 40 mm,"), "{stderr}");
     assert_eq!(stderr.matches("SVG masks are unsupported; masked artwork was skipped").count(), 1, "{stderr}");
+    assert!(stderr.contains("could not load linked SVG image(s): \"missing-mask-test-image.png\""), "{stderr}");
 }
 
 #[test]
@@ -155,7 +244,7 @@ fn headless_export_warns_when_large_cut_layer_skips_lead_in_and_overcut() {
         .collect();
     Project {
         layers: vec![layer],
-        objects: vec![Object { id: 1, layer: 0, transform: Affine::IDENTITY, kind: ObjKind::Vector(paths), link_base: None }],
+        objects: vec![Object { id: 1, layer: 0, transform: Affine::IDENTITY, kind: ObjKind::Vector(paths), nonzero_fill: false, link_base: None }],
         next_id: 1,
         ..Project::default()
     }

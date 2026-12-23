@@ -378,6 +378,7 @@ fn add_path_open_or_closed(project: &mut Project, layer: u32, pts: Vec<P>, close
         layer,
         transform: Affine::IDENTITY,
         kind: ObjKind::Vector(vec![PathData { pts, closed }]),
+        nonzero_fill: false,
         link_base: None,
     });
     id
@@ -574,12 +575,12 @@ fn generate_group(project: &mut Project, t: &TestParams, bed: (f64, f64), tol: f
             if t.kind == TestKind::Image {
                 let id = project.alloc_id();
                 let transform = Affine::translate(x, y).then_after(&Affine::scale(cw, ch));
-                project.objects.push(Object { id, layer: lid, transform, kind: ObjKind::Image(tower_image()), link_base: None });
+                project.objects.push(Object { id, layer: lid, transform, kind: ObjKind::Image(tower_image()), nonzero_fill: false, link_base: None });
                 ids.push(id);
             } else if t.kind == TestKind::FillText {
                 let id = project.alloc_id();
                 let paths = fill_text.iter().map(|p| PathData { pts: p.pts.iter().map(|q| P::new(q.x + x, q.y + y)).collect(), closed: p.closed }).collect();
-                project.objects.push(Object { id, layer: lid, transform: Affine::IDENTITY, kind: ObjKind::Vector(paths), link_base: None });
+                project.objects.push(Object { id, layer: lid, transform: Affine::IDENTITY, kind: ObjKind::Vector(paths), nonzero_fill: false, link_base: None });
                 ids.push(id);
             } else if spiral_cell {
                 let centre = P::new(x + t.cell / 2.0, y + t.cell / 2.0);
@@ -1373,11 +1374,11 @@ mod multi_tests {
         p.layers.push(Layer::with_mode(fill, [0, 0, 0], LayerMode::Fill));
         // a drawn 300 x 400 sheet outline around everything: the inside stays free
         let id = p.alloc_id();
-        p.objects.push(Object { id, layer, transform: Affine::IDENTITY, kind: ObjKind::Vector(vec![PathData { pts: rect(0.0, 0.0, 300.0, 399.0), closed: true }]), link_base: None });
+        p.objects.push(Object { id, layer, transform: Affine::IDENTITY, kind: ObjKind::Vector(vec![PathData { pts: rect(0.0, 0.0, 300.0, 399.0), closed: true }]), nonzero_fill: false, link_base: None });
         assert_eq!(find_free_origin(&p, &t, BED), Some(t.origin));
         // a filled shape on the default spot pushes the test beside it
         let id = p.alloc_id();
-        p.objects.push(Object { id, layer: fill, transform: Affine::IDENTITY, kind: ObjKind::Vector(vec![PathData { pts: rect(5.0, 5.0, 60.0, 60.0), closed: true }]), link_base: None });
+        p.objects.push(Object { id, layer: fill, transform: Affine::IDENTITY, kind: ObjKind::Vector(vec![PathData { pts: rect(5.0, 5.0, 60.0, 60.0), closed: true }]), nonzero_fill: false, link_base: None });
         let o = find_free_origin(&p, &t, BED).unwrap();
         assert_ne!(o, t.origin);
         let (a, b) = (crate::geom::BBox { min: o, max: P::new(o.x + w, o.y + h) }, crate::geom::BBox { min: P::new(5.0, 5.0), max: P::new(65.0, 65.0) });
