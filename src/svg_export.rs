@@ -166,6 +166,7 @@ mod tests {
             layer: 0,
             transform: Affine::scale(30.0, 10.0),
             kind: ObjKind::Image(Arc::new(img)),
+            nonzero_fill: false,
             link_base: None,
         });
         let svg = to_svg(&p, (400.0, 400.0));
