@@ -13,6 +13,9 @@ mod portscan;
 mod recent;
 mod uiutil;
 
+use std::collections::HashSet;
+use std::path::{Path, PathBuf};
+
 use rigelcut::{
     arrange, device, discover, dxf, gcode, geom, import, jobgen, joblog, machine, machine_state,
     materials, model, nest, preview_png, pulse, resume, svg_export, testgen, viewcache, weld,
@@ -88,7 +91,53 @@ fn write_stats_json(path: &std::path::Path, value: &serde_json::Value) -> anyhow
     Ok(())
 }
 
+fn resolved_output_path(path: &Path) -> Option<PathBuf> {
+    let mut path = path.to_path_buf();
+    let mut seen = HashSet::new();
+    loop {
+        if let Ok(resolved) = std::fs::canonicalize(&path) {
+            return Some(resolved);
+        }
+        let parent = path.parent()?;
+        let parent = if parent.as_os_str().is_empty() {
+            Path::new(".")
+        } else {
+            parent
+        };
+        let resolved = std::fs::canonicalize(parent).ok()?.join(path.file_name()?);
+        let Ok(target) = std::fs::read_link(&path) else {
+            return Some(resolved);
+        };
+        if !seen.insert(resolved) {
+            return None;
+        }
+        path = parent.join(target);
+    }
+}
+
+fn check_stats_path(
+    out: &Path,
+    output_kind: &str,
+    stats: &Path,
+    stats_kind: &str,
+) -> anyhow::Result<()> {
+    let collision = out == stats
+        || resolved_output_path(out)
+            .zip(resolved_output_path(stats))
+            .is_some_and(|(out, stats)| out == stats);
+    anyhow::ensure!(
+        !collision,
+        "{stats_kind} path '{}' and {output_kind} output path '{}' refer to the same file",
+        stats.display(),
+        out.display()
+    );
+    Ok(())
+}
+
 fn export(out: &std::path::Path, inputs: &[std::path::PathBuf], o: &HeadlessOpts) -> anyhow::Result<()> {
+    if let Some(stats) = &o.stats_json {
+        check_stats_path(out, "G-code", stats, "--stats-json")?;
+    }
     let settings = if o.default_settings { model::Settings::default() } else { model::Settings::load()? };
     let project = load_inputs(inputs, &settings)?;
     let gcode::GeneratedJob { gcode: g, notices } = gcode::generate_job(&project, &settings, &gcode::JobOptions::default());
@@ -123,6 +172,11 @@ fn export(out: &std::path::Path, inputs: &[std::path::PathBuf], o: &HeadlessOpts
 }
 
 fn preview(out: &std::path::Path, inputs: &[std::path::PathBuf], o: &HeadlessOpts) -> anyhow::Result<()> {
+    if let Some(stats) = &o.stats_json {
+        check_stats_path(out, "PNG", stats, "--stats-json")?;
+    }
+    let sidecar = out.with_extension("stats.json");
+    check_stats_path(out, "PNG", &sidecar, "default stats JSON")?;
     let settings = if o.default_settings { model::Settings::default() } else { model::Settings::load()? };
     let project = load_inputs(inputs, &settings)?;
     let g = gcode::generate(&project, &settings, &gcode::JobOptions::default());
@@ -140,7 +194,7 @@ fn preview(out: &std::path::Path, inputs: &[std::path::PathBuf], o: &HeadlessOpt
     let img = preview_png::render(&segs, &stats, &spans, &opts);
     img.save(out)?;
     let json = preview_png::stats_json(&stats, g.len(), &project, &names);
-    write_stats_json(&out.with_extension("stats.json"), &json)?;
+    write_stats_json(&sidecar, &json)?;
     if let Some(j) = &o.stats_json {
         write_stats_json(j, &json)?;
     }
