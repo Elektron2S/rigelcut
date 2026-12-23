@@ -5,7 +5,7 @@ use std::collections::{BTreeSet, HashMap, HashSet, VecDeque};
 use std::path::{Path, PathBuf};
 use std::sync::mpsc::{self, Receiver, Sender};
 use std::sync::{Arc, Weak};
-use std::time::Instant;
+use std::time::{Instant, UNIX_EPOCH};
 
 use eframe::egui::{
     self, Align2, Color32, FontId, Key, Modifiers, Pos2, Rect, RichText, Sense, Shape, Stroke, StrokeKind, Vec2,
@@ -25,7 +25,7 @@ use crate::ipc;
 use crate::pulse;
 use crate::materials::{MaterialStore, Preset};
 use crate::materials_ui::{Notice, PresetsUi};
-use crate::model::{Checklist, ChecklistEntry, Dither, FrameShape, LayerMode, LeadKind, MachineOrigin, ObjKind, Object, PathData, Project, RasterImage, Seam, Settings, StartAnchor, StartFrom, PALETTE};
+use crate::model::{Checklist, ChecklistEntry, Dither, FrameShape, LayerMode, LeadKind, LinkedFileStamp, MachineOrigin, ObjKind, Object, PathData, Project, RasterImage, Seam, Settings, StartAnchor, StartFrom, PALETTE};
 use crate::uiutil::{self, BLUE, COOL, ICE, MIDNIGHT, PAPER, SLATE};
 
 mod arrange_ui;
@@ -130,6 +130,15 @@ enum MotionAction {
     Frame,
 }
 
+impl MotionAction {
+    fn name(self) -> &'static str {
+        match self {
+            Self::Start => "Job",
+            Self::Frame => "Frame",
+        }
+    }
+}
+
 #[derive(Clone, Copy, PartialEq)]
 struct JobPlacement {
     design: BBox,
@@ -185,10 +194,8 @@ impl BoundsPreflight {
 enum JobPurpose {
     /// Start or frame a job after checking its bounds.
     Motion { action: MotionAction, placement: JobPlacement },
-    /// Write the project's G-code to a file.
+    /// Write the captured project's G-code to a file.
     Export(PathBuf),
-    /// Material test file (generated from its own project, so edits don't make it stale).
-    ExportTest(PathBuf),
     /// Time estimate message after adding a material test.
     TestEstimate,
 }
@@ -198,7 +205,7 @@ impl JobPurpose {
         match self {
             JobPurpose::Motion { action: MotionAction::Start, .. } => "Preparing job",
             JobPurpose::Motion { action: MotionAction::Frame, .. } => "Preparing frame",
-            JobPurpose::Export(_) | JobPurpose::ExportTest(_) => "Exporting G-code",
+            JobPurpose::Export(_) => "Exporting G-code",
             JobPurpose::TestEstimate => "Estimating material test",
         }
     }
@@ -294,8 +301,8 @@ pub struct App {
     wifi_pass: String,
     wifi_hostname: String,
     ipc: Option<Receiver<ipc::Msg>>,
-    link_seen: Option<(std::time::SystemTime, u64)>,
-    link_pending: Option<((std::time::SystemTime, u64), Instant)>,
+    link_seen: Option<LinkedFileStamp>,
+    link_pending: Option<(LinkedFileStamp, Instant)>,
     link_checked: Instant,
     show_test: bool,
     test: TestParams,
@@ -330,9 +337,13 @@ fn unsaved_designs_dir() -> PathBuf {
         .join("rigelcut/designs")
 }
 
-fn file_key(p: &std::path::Path) -> Option<(std::time::SystemTime, u64)> {
+fn file_key(p: &Path) -> Option<LinkedFileStamp> {
     let m = std::fs::metadata(p).ok()?;
-    Some((m.modified().ok()?, m.len()))
+    let nanos = match m.modified().ok()?.duration_since(UNIX_EPOCH) {
+        Ok(duration) => duration.as_nanos() as i128,
+        Err(error) => -(error.duration().as_nanos() as i128),
+    };
+    Some((nanos, m.len()))
 }
 
 enum SearchMsg {
@@ -680,7 +691,10 @@ impl App {
                 self.sel.clear();
                 self.note_file(&path, false);
                 self.project_path = Some(path);
-                self.link_seen = self.project.linked_file.as_deref().and_then(file_key);
+                self.link_seen = self
+                    .project
+                    .linked_file_stamp
+                    .or_else(|| self.project.linked_file.as_deref().and_then(file_key));
                 self.link_pending = None;
                 self.changed();
                 self.mark_clean();
@@ -744,23 +758,18 @@ impl App {
             project.linked_source_ids.clear();
             project.linked_file = Some(watch.clone());
         }
-        let seen = file_key(&watch);
-        if self.import_link(project, &from) {
-            self.link_seen = seen;
-            self.link_pending = None;
-            if watch.exists() {
-                self.note_file(&watch, false);
-            }
+        if self.import_link(project, &from) && watch.exists() {
+            self.note_file(&watch, false);
         }
     }
 
-    fn reload_link(&mut self, content: &std::path::Path) {
+    fn reload_link(&mut self, content: &Path) {
         self.import_link(self.project.clone(), content);
     }
 
     /// Replace the linked objects with a fresh import of `content`, keeping the
     /// per-object placement applied in RigelCut and the layer settings (by colour and SVG paint mode).
-    fn import_link(&mut self, mut project: Project, content: &std::path::Path) -> bool {
+    fn import_link(&mut self, mut project: Project, content: &Path) -> bool {
         let placements: HashMap<_, _> = project
             .objects
             .iter()
@@ -804,8 +813,9 @@ impl App {
         project.objects.retain(|o| o.link_base.is_none());
         let first_imported = project.objects.len();
         let resources_dir = project.linked_file.as_deref().unwrap_or(content).parent().map(std::path::Path::to_path_buf);
+        let stamp = project.linked_file.as_deref().and_then(file_key);
         match import::import_svg_with_source_ids(&mut project, content, resources_dir.as_deref(), self.settings.curve_tolerance) {
-            Ok(source_ids) => {
+            Ok((source_ids, report)) => {
                 for (o, (_, source_id)) in project.objects[first_imported..].iter_mut().zip(&source_ids) {
                     let key = if legacy_order { None } else { source_id.as_deref() };
                     let placement = by_source
@@ -820,14 +830,22 @@ impl App {
                 let count = source_ids.len();
                 let ids_set: BTreeSet<u64> = source_ids.iter().map(|(id, _)| *id).collect();
                 project.linked_source_ids = source_ids;
+                project.linked_file_stamp = stamp;
                 let before = std::mem::replace(&mut self.project, project);
+                self.link_seen = stamp;
+                self.link_pending = None;
                 self.record_edit(before);
                 self.sel.retain(|i| self.project.objects.iter().any(|o| o.id == *i));
                 if was_selected || !had_linked {
                     self.sel.extend(ids_set);
                 }
                 let name = self.project.linked_file.as_ref().and_then(|p| p.file_name()).map(|f| f.to_string_lossy().into_owned()).unwrap_or_default();
-                self.info(format!("{} {name} ({count} objects)", if had_linked { "Reloaded" } else { "Linked" }));
+                let mut message = format!("{} {name} ({count} objects)", if had_linked { "Reloaded" } else { "Linked" });
+                if let Some(note) = report.notice() {
+                    message.push_str("; ");
+                    message.push_str(&note);
+                }
+                self.info(message);
                 true
             }
             Err(e) => {
@@ -845,6 +863,7 @@ impl App {
             o.link_base = None;
         }
         self.project.linked_source_ids.clear();
+        self.project.linked_file_stamp = None;
         self.link_seen = None;
         self.link_pending = None;
         self.info("Unlinked: objects are now independent of the SVG file");
@@ -941,12 +960,9 @@ impl App {
             }
             project.linked_source_ids.clear();
             project.linked_file = Some(path.clone());
-            let seen = file_key(&path);
             if !self.import_link(project, &path) {
                 return;
             }
-            self.link_seen = seen;
-            self.link_pending = None;
         }
         self.info(format!("Opened {} in Inkscape – save there (Ctrl+S) and it reloads here", path.display()));
     }
@@ -1101,8 +1117,10 @@ impl App {
 
     fn poll_gen(&mut self, ctx: &egui::Context) {
         if let Some(jg) = &self.job_gen {
-            // A material-test file doesn't depend on the canvas, so edits never make it stale.
-            let rev = if matches!(jg.purpose, JobPurpose::ExportTest(_)) { jg.task.rev } else { self.rev };
+            let rev = match jg.purpose {
+                JobPurpose::Export(_) => jg.task.rev,
+                JobPurpose::Motion { .. } | JobPurpose::TestEstimate => self.rev,
+            };
             let r = jg.task.poll(rev);
             if !matches!(r, Poll::Pending) {
                 let purpose = self.job_gen.take().unwrap().purpose;
@@ -1135,10 +1153,7 @@ impl App {
                     }
                     JobPurpose::Motion { action: MotionAction::Frame, .. } =>
                         self.error("Design changed – click Frame again."),
-                    JobPurpose::Export(path) => {
-                        self.spawn_job_gen(self.project.clone(), JobOptions::default(), JobPurpose::Export(path));
-                    }
-                    JobPurpose::ExportTest(_) | JobPurpose::TestEstimate => {}
+                    JobPurpose::Export(_) | JobPurpose::TestEstimate => {}
                 }
                 return;
             }
@@ -1146,7 +1161,7 @@ impl App {
         };
         match purpose {
             JobPurpose::Motion { action, placement } => self.finish_motion(action, placement, out),
-            JobPurpose::Export(path) | JobPurpose::ExportTest(path) => match std::fs::write(&path, out.gcode) {
+            JobPurpose::Export(path) => match std::fs::write(&path, out.gcode) {
                 Ok(()) => {
                     self.info(format!("Wrote {}", path.display()));
                     if let Some(d) = crate::recent::canonical(&path).parent() {
@@ -1242,7 +1257,10 @@ impl App {
         }
         let groups: Vec<Vec<PathData>> = picked.iter().map(|o| o.world_paths()).collect();
         let before: usize = groups.iter().map(|g| crate::weld::closed_count(g)).sum();
-        let paths = crate::weld::weld_objects(&groups);
+        let fill = self.project.layer(layer).is_some_and(|l| l.mode == LayerMode::Fill);
+        let paths = crate::weld::weld_with_fill_rules(
+            groups.iter().zip(&picked).map(|(paths, o)| (paths.as_slice(), fill && o.nonzero_fill)),
+        );
         if crate::weld::closed_count(&paths) == 0 {
             self.error("Weld: the selection has no closed shapes");
             return;
@@ -1255,7 +1273,7 @@ impl App {
         let at = self.project.objects.iter().position(|o| ids.contains(&o.id)).unwrap_or(0);
         self.project.objects.retain(|o| !ids.contains(&o.id));
         let id = self.project.alloc_id();
-        let obj = Object { id, layer, transform: Affine::IDENTITY, kind: ObjKind::Vector(paths), link_base: None };
+        let obj = Object { id, layer, transform: Affine::IDENTITY, kind: ObjKind::Vector(paths), nonzero_fill: false, link_base: None };
         self.project.objects.insert(at.min(self.project.objects.len()), obj);
         self.sel.clear();
         self.sel.insert(id);
@@ -1355,7 +1373,7 @@ impl App {
         self.checkpoint();
         let lid = shape_layer(&mut self.project, self.cur_layer);
         let id = self.project.alloc_id();
-        self.project.objects.push(Object { id, layer: lid, transform: Affine::IDENTITY, kind: ObjKind::Vector(vec![PathData { pts, closed: true }]), link_base: None });
+        self.project.objects.push(Object { id, layer: lid, transform: Affine::IDENTITY, kind: ObjKind::Vector(vec![PathData { pts, closed: true }]), nonzero_fill: false, link_base: None });
         self.sel = [id].into_iter().collect();
     }
 
@@ -1396,6 +1414,10 @@ impl App {
     }
 
     fn prepare_motion(&mut self, action: MotionAction) {
+        if !self.machine.can_start_job() {
+            self.error(format!("{} not started – connect and wait for the controller to report Idle", action.name()));
+            return;
+        }
         let bb = self.project.output_bbox();
         if bb.is_empty() {
             self.error(match action {
@@ -1412,15 +1434,15 @@ impl App {
     }
 
     fn finish_motion(&mut self, action: MotionAction, placement: JobPlacement, out: GenOutput) {
-        let (name, button) = match action {
-            MotionAction::Start => ("Job", "Start"),
-            MotionAction::Frame => ("Frame", "Frame"),
-        };
-        if !self.connected() || self.busy() {
-            self.error(format!("{name} not started – the controller disconnected or is busy"));
+        if !self.machine.can_start_job() {
+            self.error(format!("{} not started – connect and wait for the controller to report Idle", action.name()));
             return;
         }
         if self.job_placement(placement.design) != Some(placement) {
+            let button = match action {
+                MotionAction::Start => "Start",
+                MotionAction::Frame => "Frame",
+            };
             self.error(format!("Job placement changed or is unknown – click {button} again."));
             return;
         }
@@ -1461,9 +1483,6 @@ impl App {
         if let Some(warning) = warning {
             warnings.push(warning.into());
         }
-        if self.machine.is_alarm() {
-            warnings.push("Controller is in ALARM state – home ($H) or unlock ($X) first.".into());
-        }
         warnings.extend(notices.iter().map(ToString::to_string));
         let checklist = self.machine.start_checklist(&self.settings.checklist, self.project.air_assist_layer().as_deref());
         let ticks = vec![false; checklist.len()];
@@ -1475,8 +1494,8 @@ impl App {
     }
 
     fn start_job(&mut self, p: PendingStart) {
-        if !self.connected() || self.busy() {
-            self.error("Job not started – the controller disconnected or is busy");
+        if !self.machine.can_start_job() {
+            self.error("Job not started – connect and wait for the controller to report Idle");
             return;
         }
         if p.rev != self.rev {
@@ -2480,6 +2499,7 @@ impl App {
         let ok = self.connected();
         let busy = self.busy();
         let generating = self.job_gen.is_some();
+        let can_start = self.machine.can_start_job();
         ui.horizontal(|ui| {
             if ui.add_enabled(ok && !busy, egui::Button::new("🏠 Home")).clicked() {
                 self.send("$H");
@@ -2487,13 +2507,13 @@ impl App {
             if ui.add_enabled(ok && !busy, egui::Button::new("🔓 Unlock")).clicked() {
                 self.send("$X");
             }
-            if ui.add_enabled(ok && !busy && !generating, egui::Button::new("⬚ Frame")).on_hover_text("Trace the job outline").clicked() {
+            if ui.add_enabled(can_start && !generating, egui::Button::new("⬚ Frame")).on_hover_text("Trace the job outline").clicked() {
                 self.prepare_motion(MotionAction::Frame);
             }
         });
         ui.horizontal(|ui| {
             let start = egui::Button::new(RichText::new("▶ Start").strong()).fill(Color32::from_rgb(40, 140, 60));
-            let r = ui.add_enabled(ok && !busy && !generating, start);
+            let r = ui.add_enabled(can_start && !generating, start);
             let r = if generating { r.on_disabled_hover_text("Generating G-code…") } else { r };
             if r.clicked() {
                 self.prepare_motion(MotionAction::Start);
@@ -2714,7 +2734,7 @@ impl App {
         ui.weak("Test fire at the current position. Wear laser safety glasses.");
     }
 
-    /// Send one alignment pulse (M3 S.. / G4 P.. / M5 / S0), if the machine is connected and idle.
+    /// Send one alignment pulse (see `pulse::pulse_lines`), if the machine is connected and idle.
     fn fire_pulse(&mut self) {
         let state = self.machine.state_str();
         if let Some(why) = pulse::blocked_reason(self.connected(), self.busy(), state) {
@@ -3306,7 +3326,7 @@ impl App {
             path.set_extension(ext);
         }
         if !svg {
-            self.spawn_job_gen(p, JobOptions::default(), JobPurpose::ExportTest(path));
+            self.spawn_job_gen(p, JobOptions::default(), JobPurpose::Export(path));
             return;
         }
         match std::fs::write(&path, crate::svg_export::to_svg(&p, self.bed())) {
@@ -3829,6 +3849,7 @@ impl App {
 
         if self.pending_start.is_some() {
             let mut action: Option<bool> = None;
+            let can_start = self.machine.can_start_job();
             egui::Modal::new(egui::Id::unique("confirm_start")).show(ctx, |ui| {
                 let p = self.pending_start.as_mut().unwrap();
                 ui.heading("Start job?");
@@ -3856,9 +3877,11 @@ impl App {
                     }
                     ui.separator();
                 }
-                let ready = Checklist::can_start(&p.checklist, &p.ticks);
+                let ready = can_start && Checklist::can_start(&p.checklist, &p.ticks);
                 ui.horizontal(|ui| {
-                    if ui.add_enabled(ready, egui::Button::new(RichText::new("▶ Start").strong())).clicked() {
+                    let start = ui.add_enabled(ready, egui::Button::new(RichText::new("▶ Start").strong()));
+                    let start = if can_start { start } else { start.on_disabled_hover_text("Wait for the controller to report Idle") };
+                    if start.clicked() {
                         action = Some(true);
                     }
                     if ui.button("Cancel").clicked() {
@@ -4113,6 +4136,33 @@ mod tests {
             dev,
             events,
         )
+    }
+
+    #[test]
+    fn weld_preserves_nonzero_svg_fill() {
+        for (inner, expected) in [
+            ("M10 10 H20 V20 H10 Z", 400.0),
+            ("M10 10 V20 H20 V10 Z", 300.0),
+        ] {
+            let mut app = headless_app();
+            let svg = format!(
+                r#"<svg xmlns="http://www.w3.org/2000/svg" width="30mm" height="30mm" viewBox="0 0 30 30">
+                    <path fill-rule="nonzero" d="M5 5 H25 V25 H5 Z {inner}"/>
+                </svg>"#
+            );
+            let ids = crate::import::import_svg_str(&mut app.project, &svg, app.settings.curve_tolerance).unwrap();
+            app.project.layers[0].interval = 1.0;
+            app.sel.extend(ids);
+            let burn_mm = |app: &App| {
+                let gcode = gcode::generate(&app.project, &app.settings, &JobOptions::default());
+                gcode::interpret(&gcode, &app.settings, MAX_RATE, ACCEL).1.cut_mm
+            };
+            assert_eq!(burn_mm(&app), expected, "before welding {inner}");
+            let before = app.project.objects[0].id;
+            app.weld_selection();
+            assert_ne!(app.project.objects[0].id, before);
+            assert_eq!(burn_mm(&app), expected, "after welding {inner}");
+        }
     }
 
     fn history_record(i: usize) -> joblog::JobRecord {
@@ -4406,6 +4456,119 @@ mod tests {
         std::fs::write(path, svg).unwrap();
     }
 
+    fn poll_settled_link(app: &mut App) {
+        let ctx = egui::Context::default();
+        let elapsed = std::time::Duration::from_secs(1);
+        app.link_checked = Instant::now() - elapsed;
+        app.watch_link(&ctx);
+        if let Some((_, since)) = &mut app.link_pending {
+            *since -= elapsed;
+        }
+        app.link_checked -= elapsed;
+        app.watch_link(&ctx);
+    }
+
+    #[test]
+    fn reopening_project_reloads_offline_svg_edits() {
+        let mut app = headless_app();
+        app.settings_load_failed = true;
+        let svg = linked_pair(
+            &mut app,
+            "offline-edit",
+            r#"<rect id="first" x="10" y="20" width="15" height="15"/><rect id="second" x="60" y="20" width="15" height="15"/>"#,
+        );
+        let rcut = svg.with_extension(Project::EXTENSION);
+        let moved = Affine::translate(12.0, 7.0);
+        app.sel = BTreeSet::from([app.project.objects[1].id]);
+        app.transform_selection(moved);
+        let layer = app.project.objects[1].layer;
+        app.project.layer_mut(layer).unwrap().speed = 1234.0;
+        assert!(app.save_project_to(rcut.clone()));
+        let saved_bounds = app.project.objects[1].bbox();
+        let ctx = egui::Context::default();
+        app.request_transition(&ctx, PendingUnsaved::New);
+        write_linked_pair(
+            &svg,
+            r#"<rect id="first" x="10" y="20" width="15" height="15"/><rect id="second" x="60" y="20" width="35" height="15"/><circle id="new" cx="120" cy="45" r="5"/>"#,
+        );
+        app.open_any(rcut.clone());
+        poll_settled_link(&mut app);
+        std::fs::remove_file(svg).unwrap();
+        std::fs::remove_file(rcut).unwrap();
+
+        assert_eq!(app.project.objects.len(), 3, "reopen must pick up the new SVG object");
+        assert_ne!(app.project.objects[1].bbox(), saved_bounds);
+        assert_eq!(app.project.objects[1].transform, moved);
+        assert_eq!(app.project.layer(app.project.objects[1].layer).unwrap().speed, 1234.0);
+        assert!(app.is_dirty());
+    }
+
+    #[test]
+    fn reopening_project_leaves_an_unchanged_svg_clean() {
+        let mut app = headless_app();
+        app.settings_load_failed = true;
+        let svg = linked_pair(
+            &mut app,
+            "unchanged",
+            r#"<rect x="10" y="20" width="15" height="15"/><rect x="60" y="20" width="15" height="15"/>"#,
+        );
+        let rcut = svg.with_extension(Project::EXTENSION);
+        assert!(app.save_project_to(rcut.clone()));
+        let next_id = app.project.next_id;
+        app.open_any(rcut.clone());
+        poll_settled_link(&mut app);
+        std::fs::remove_file(svg).unwrap();
+        std::fs::remove_file(rcut).unwrap();
+
+        assert_eq!(app.project.next_id, next_id);
+        assert!(app.undo.is_empty());
+        assert!(!app.is_dirty());
+    }
+
+    #[test]
+    fn reopening_project_without_a_stamp_keeps_deleted_svg_objects_removed() {
+        let mut app = headless_app();
+        app.settings_load_failed = true;
+        let svg = linked_pair(
+            &mut app,
+            "legacy-deleted",
+            r#"<rect x="10" y="20" width="15" height="15"/><rect x="60" y="20" width="15" height="15"/>"#,
+        );
+        let rcut = svg.with_extension(Project::EXTENSION);
+        app.sel = BTreeSet::from([app.project.objects[1].id]);
+        app.delete_selection();
+        app.project.linked_file_stamp = None;
+        assert!(app.save_project_to(rcut.clone()));
+        let next_id = app.project.next_id;
+        app.open_any(rcut.clone());
+        poll_settled_link(&mut app);
+        std::fs::remove_file(svg).unwrap();
+        std::fs::remove_file(rcut).unwrap();
+
+        assert_eq!(app.project.objects.len(), 1);
+        assert_eq!(app.project.next_id, next_id);
+        assert!(app.project.linked_file_stamp.is_none());
+        assert!(app.undo.is_empty());
+        assert!(!app.is_dirty());
+    }
+
+    #[test]
+    fn svg_import_and_reload_keep_missing_image_warning_in_status() {
+        let mut app = headless_app();
+        app.settings_load_failed = true;
+        let path = std::env::temp_dir().join(format!("rigelcut-link-missing-image-{}.svg", std::process::id()));
+        write_linked_pair(&path, r#"<rect width="30" height="40"/><image href="rigelcut-missing-linked.png" width="30" height="40"/>"#);
+        app.import(path.clone());
+        let (message, is_error, _) = app.message.as_ref().unwrap();
+        assert!(!is_error && message.starts_with("Linked") && message.contains("rigelcut-missing-linked.png"), "{message}");
+        assert_eq!(app.project.objects.len(), 1);
+
+        app.reload_link(&path);
+        let (message, is_error, _) = app.message.as_ref().unwrap();
+        assert!(!is_error && message.starts_with("Reloaded") && message.contains("rigelcut-missing-linked.png"), "{message}");
+        std::fs::remove_file(path).unwrap();
+    }
+
     #[test]
     fn reload_keeps_second_linked_object_transform_without_source_ids() {
         let mut app = headless_app();
@@ -4534,6 +4697,44 @@ mod tests {
         let dir = std::env::temp_dir().join(format!("rigelcut-unsaved-{name}-{}", std::process::id()));
         std::fs::create_dir_all(&dir).unwrap();
         dir
+    }
+
+    #[test]
+    fn export_snapshot_survives_project_switch() {
+        let mut app = headless_app();
+        app.settings_load_failed = true;
+        let dir = unsaved_test_dir("export-snapshot");
+        let path = dir.join("job.gcode");
+        let opts = JobOptions::default();
+
+        app.open_any(fixture("circles_line_kerf.rcut"));
+        let original = gcode::generate(&app.project, &app.settings, &opts);
+        assert!(app.spawn_job_gen(app.project.clone(), opts, JobPurpose::Export(path.clone())));
+
+        let other = fixture("nested_squares_line_kerf.rcut");
+        app.open_any(other.clone());
+        assert_eq!(app.project_path, Some(other));
+        let replacement = gcode::generate(&app.project, &app.settings, &JobOptions::default());
+        assert_ne!(original, replacement);
+
+        let ctx = app.egui_ctx.clone();
+        let deadline = Instant::now() + std::time::Duration::from_secs(5);
+        while app.job_gen.is_some() {
+            assert!(Instant::now() < deadline, "export didn't finish");
+            app.poll_gen(&ctx);
+            std::thread::sleep(std::time::Duration::from_millis(1));
+        }
+        let written = std::fs::read_to_string(&path);
+        std::fs::remove_dir_all(dir).unwrap();
+        let written = written.unwrap();
+        assert!(
+            written != replacement,
+            "export wrote the project opened after export started"
+        );
+        assert!(
+            written == original,
+            "export did not write the original project"
+        );
     }
 
     #[test]
@@ -4914,7 +5115,7 @@ mod tests {
         let mut app = App::with_device(egui::Context::default(), settings, MaterialStore::default(), dev, events);
         app.machine.apply_event(DevEvent::Connecting(device::SIMULATOR.into()));
         app.machine.apply_event(DevEvent::Connected("Grbl 1.1f".into()));
-        app.machine.apply_event(DevEvent::Status(device::Status { mpos: [10.0, 10.0, 0.0], ..device::Status::default() }));
+        app.machine.apply_event(DevEvent::Status(device::Status { state: "Idle".into(), mpos: [10.0, 10.0, 0.0], ..device::Status::default() }));
         app.create_shape(P::new(2.0, 2.0), P::new(5.0, 7.0), false);
         app.prepare_motion(MotionAction::Start);
         let generation = app.job_gen.take().unwrap();
@@ -5088,6 +5289,60 @@ mod tests {
     }
 
     #[test]
+    fn start_confirmation_blocks_external_jobs_until_idle() {
+        for state in ["Run", "Hold:0", "Jog", "Alarm", ""] {
+            let (mut app, commands) = prepared_start(StartFrom::Absolute);
+            let pending = app.pending_start.take().unwrap();
+            app.machine.apply_event(DevEvent::Status(device::Status { state: state.into(), ..device::Status::default() }));
+            assert!(!app.busy(), "{state:?} should not be a RigelCut job");
+            app.start_job(pending);
+            assert!(commands.try_recv().is_err(), "started a job while reporting {state:?}");
+            assert!(!app.busy());
+        }
+        let (mut app, commands) = prepared_start(StartFrom::Absolute);
+        let pending = app.pending_start.take().unwrap();
+        app.start_job(pending);
+        assert!(matches!(commands.try_recv(), Ok(DevCmd::StartJob { .. })));
+    }
+
+    #[test]
+    fn frame_blocks_external_jobs_until_idle() {
+        let (mut app, commands) = prepared_start(StartFrom::Absolute);
+        for state in ["Run", "Hold:0"] {
+            app.machine.apply_event(DevEvent::Status(device::Status { state: state.into(), ..device::Status::default() }));
+            assert!(!app.busy(), "{state} should not be a RigelCut job");
+            app.prepare_motion(MotionAction::Frame);
+            assert!(app.job_gen.is_none());
+            assert!(commands.try_recv().is_err(), "framed while reporting {state}");
+            assert!(!app.busy());
+        }
+        app.machine.apply_event(DevEvent::Status(device::Status { state: "Idle".into(), ..device::Status::default() }));
+        app.prepare_motion(MotionAction::Frame);
+        let generation = app.job_gen.take().unwrap();
+        let result = generation.task.wait(app.rev);
+        app.finish_job_gen(generation.purpose, result);
+        assert!(matches!(commands.try_recv(), Ok(DevCmd::StartJob { name, .. }) if name == "frame"));
+    }
+
+    #[test]
+    fn motion_preflight_rechecks_idle_after_generation() {
+        for action in [MotionAction::Start, MotionAction::Frame] {
+            let (mut app, commands) = prepared_start(StartFrom::Absolute);
+            app.pending_start = None;
+            app.prepare_motion(action);
+            let generation = app.job_gen.take().unwrap();
+            let result = generation.task.wait(app.rev);
+            assert!(matches!(result, Poll::Done(_)));
+
+            app.machine.apply_event(DevEvent::Status(device::Status { state: "Run".into(), ..device::Status::default() }));
+            app.finish_job_gen(generation.purpose, result);
+            assert!(app.pending_start.is_none());
+            assert!(matches!(commands.try_recv(), Err(std::sync::mpsc::TryRecvError::Empty)));
+            assert!(matches!(&app.message, Some((message, true, _)) if message.contains("wait for the controller to report Idle")));
+        }
+    }
+
+    #[test]
     fn start_confirmation_rejects_a_design_updated_by_ipc() {
         let (mut app, commands) = prepared_start(StartFrom::Absolute);
         let from = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("tests/fixtures/circles_line.svg");
@@ -5112,7 +5367,7 @@ mod tests {
             let (mut app, commands) = prepared_start(start_from);
             match status {
                 Some(mpos) => {
-                    app.machine.apply_event(DevEvent::Status(device::Status { mpos, ..device::Status::default() }));
+                    app.machine.apply_event(DevEvent::Status(device::Status { state: "Idle".into(), mpos, ..device::Status::default() }));
                 }
                 None => {
                     app.machine.apply_event(DevEvent::Rehandshaking);
@@ -5133,7 +5388,7 @@ mod tests {
         let mut project = Project::default();
         let layer = shape_layer(&mut project, None);
         let pts = vec![P::new(0.5, 5.0), P::new(10.5, 5.0), P::new(10.5, 15.0), P::new(0.5, 15.0), P::new(0.5, 5.0)];
-        project.objects.push(Object { id: 1, layer, transform: Affine::IDENTITY, kind: ObjKind::Vector(vec![PathData { pts, closed: true }]), link_base: None });
+        project.objects.push(Object { id: 1, layer, transform: Affine::IDENTITY, kind: ObjKind::Vector(vec![PathData { pts, closed: true }]), nonzero_fill: false, link_base: None });
         let bed = BBox { min: P::default(), max: P::new(20.0, 20.0) };
         for (kerf, offset, mode, output, power, within_bed) in [
             (1.0, P::default(), LayerMode::Line, true, 50.0, Some(false)),
@@ -5222,7 +5477,7 @@ mod tests {
             app.pending_start = None;
             app.settings.bed_width = 20.0;
             app.project.objects[0].transform = Affine::translate(shift, 0.0);
-            app.machine.apply_event(DevEvent::Status(device::Status { wco: [5.0, 0.0, 0.0], ..device::Status::default() }));
+            app.machine.apply_event(DevEvent::Status(device::Status { state: "Idle".into(), wco: [5.0, 0.0, 0.0], ..device::Status::default() }));
 
             for action in [MotionAction::Start, MotionAction::Frame] {
                 app.prepare_motion(action);
@@ -5313,7 +5568,7 @@ mod tests {
             app.pending_start = None;
             app.settings.bed_width = 20.002;
             app.project.objects[0].transform = Affine::translate(shift, 0.0);
-            app.machine.apply_event(DevEvent::Status(device::Status { wco: [0.001, 0.0, 0.0], ..device::Status::default() }));
+            app.machine.apply_event(DevEvent::Status(device::Status { state: "Idle".into(), wco: [0.001, 0.0, 0.0], ..device::Status::default() }));
 
             for action in [MotionAction::Start, MotionAction::Frame] {
                 app.prepare_motion(action);
