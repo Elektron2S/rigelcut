@@ -2901,7 +2901,7 @@ mod tests {
         ];
         let expected: [(BBox, Vec<Vec<P>>); 5] = [&[0, 2, 4][..], &[1, 5], &[3], &[6], &[7]]
             .map(|ids| (BBox::of_points(ids.iter().flat_map(|&i| &polys[i])), ids.iter().map(|&i| polys[i].clone()).collect()));
-        let contours = polys.into_iter().map(|pts| FillContour { pts, winding_group: None }).collect();
+        let contours = polys.into_iter().map(|pts| FillContour { pts, object: 0, nonzero_fill: false }).collect();
         let groups: Vec<_> = fill_components(contours)
             .into_iter()
             .map(|(bb, group)| (bb, group.into_iter().map(|p| p.pts).collect::<Vec<_>>()))
@@ -3008,7 +3008,7 @@ mod tests {
             let mut grouping = Vec::new();
             let mut emission = Vec::new();
             for _ in 0..7 {
-                let input = polys.iter().map(|pts| FillContour { pts: pts.clone(), winding_group: None }).collect();
+                let input = polys.iter().map(|pts| FillContour { pts: pts.clone(), object: 0, nonzero_fill: false }).collect();
                 let t = Instant::now();
                 let groups = black_box(fill_components(black_box(input)));
                 grouping.push(t.elapsed());
