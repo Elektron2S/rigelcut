@@ -6,9 +6,10 @@
 //! snapping, robust against collinear / touching / coincident edges). This
 //! module decides *what* gets unioned:
 //!
-//! * **Holes.** Inside one object, a closed contour is a hole when it lies
+//! * **Holes.** For nonzero fills, use the object's original winding. Otherwise,
+//!   a closed contour is a hole when it lies
 //!   entirely inside an odd number of the object's other closed contours (the
-//!   even-odd nesting rule RigelCut uses for Fill and kerf offset). Contours
+//!   even-odd nesting rule also used for kerf offset). Contours
 //!   that *cross* each other are never holes of each other — both are solid —
 //!   so overlapping glyphs of a text span are merged instead of cancelling out
 //!   (which a plain even-odd fill would do). Every object region is then
@@ -101,11 +102,22 @@ fn union_oriented(loops: Vec<Vec<P>>) -> Vec<Vec<P>> {
 /// of the app expects), followed by every open path unchanged. Closed
 /// contours that enclose no area are dropped.
 pub fn weld_objects(objects: &[Vec<PathData>]) -> Vec<PathData> {
+    weld_with_fill_rules(objects.iter().map(|paths| (paths.as_slice(), false)))
+}
+
+/// Weld world-space paths, with a per-object flag for SVG nonzero fills.
+pub fn weld_with_fill_rules<'a>(objects: impl IntoIterator<Item = (&'a [PathData], bool)>) -> Vec<PathData> {
     let mut oriented = Vec::new();
     let mut open = Vec::new();
-    for paths in objects {
+    for (paths, nonzero_fill) in objects {
         let loops: Vec<Vec<P>> = paths.iter().filter(|p| p.closed).filter_map(|p| clean_loop(&p.pts)).collect();
-        oriented.extend(orient_object(&loops));
+        if nonzero_fill {
+            // Normalize this region before mixing it with others, so their
+            // original winding directions cannot cancel one another.
+            oriented.extend(union_oriented(loops));
+        } else {
+            oriented.extend(orient_object(&loops));
+        }
         open.extend(paths.iter().filter(|p| !p.closed).cloned());
     }
     let mut out: Vec<PathData> = union_oriented(oriented)
@@ -377,6 +389,23 @@ mod tests {
         assert_eq!(out.len(), 2);
         assert_eq!(out[1].pts, line.pts);
         assert!(!out[1].closed);
+    }
+
+    #[test]
+    fn fill_rules_leave_overlapping_and_collinear_open_paths_alone() {
+        let nonzero = [
+            PathData { pts: vec![P::new(0.0, 0.0), P::new(10.0, 0.0), P::new(10.0, 10.0)], closed: false },
+            PathData { pts: vec![P::new(0.0, 1.0), P::new(5.0, 1.0), P::new(10.0, 1.0)], closed: false },
+        ];
+        let evenodd = [
+            PathData { pts: vec![P::new(5.0, 0.0), P::new(15.0, 0.0), P::new(15.0, 10.0)], closed: false },
+        ];
+        let out = weld_with_fill_rules([(&nonzero[..], true), (&evenodd[..], false)]);
+        assert_eq!(out.len(), 3, "{out:?}");
+        for (actual, original) in out.iter().zip(nonzero.iter().chain(&evenodd)) {
+            assert!(!actual.closed);
+            assert_eq!(actual.pts, original.pts);
+        }
     }
 
     #[test]
