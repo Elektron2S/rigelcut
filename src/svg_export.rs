@@ -79,11 +79,7 @@ pub fn to_svg(project: &Project, page: (f64, f64)) -> String {
                     }
                 }
                 ObjKind::Image(img) => {
-                    let mut png = Vec::new();
-                    let Some(g) = image::GrayImage::from_raw(img.width, img.height, img.luma.clone()) else { continue };
-                    if g.write_to(&mut std::io::Cursor::new(&mut png), image::ImageFormat::Png).is_err() {
-                        continue;
-                    }
+                    let Ok(png) = img.to_png_bytes() else { continue };
                     // SVG pixel (s,t), t down  ->  unit square (u,v), v up  ->  world  ->  page
                     let (pw, ph) = (img.width as f64, img.height as f64);
                     let px_to_unit = Affine { a: 1.0 / pw, b: 0.0, c: 0.0, d: -1.0 / ph, e: 0.0, f: 1.0 };
@@ -150,6 +146,7 @@ mod tests {
         }
         let ObjKind::Image(i2) = &q.objects[2].kind else { panic!() };
         assert_eq!(i2.luma, vec![0, 50, 100, 150, 200, 250, 255, 10]);
+        assert_eq!(i2.alpha, vec![255; 8]);
         let c1 = p.objects[2].image_corners();
         let c2 = q.objects[2].image_corners();
         for (x, y) in c1.iter().zip(c2.iter()) {
@@ -157,6 +154,27 @@ mod tests {
         }
         assert_eq!(q.layer(q.objects[0].layer).unwrap().color, [255, 0, 0]);
         assert_eq!(q.layer(q.objects[1].layer).unwrap().mode, LayerMode::Fill);
+    }
+
+    #[test]
+    fn roundtrip_preserves_image_alpha() {
+        let mut p = Project::default();
+        p.layers.push(Layer::with_mode(0, [0, 0, 0], LayerMode::Image));
+        let img = RasterImage::with_alpha(3, 1, vec![0, 255, 128], vec![0, 128, 255]);
+        p.objects.push(Object {
+            id: 1,
+            layer: 0,
+            transform: Affine::scale(30.0, 10.0),
+            kind: ObjKind::Image(Arc::new(img)),
+            nonzero_fill: false,
+            link_base: None,
+        });
+        let svg = to_svg(&p, (400.0, 400.0));
+        let mut q = Project::default();
+        crate::import::import_svg_str(&mut q, &svg, 0.01).unwrap();
+        let ObjKind::Image(i2) = &q.objects[0].kind else { panic!() };
+        assert_eq!(i2.luma, vec![0, 255, 128]);
+        assert_eq!(i2.alpha, vec![0, 128, 255]);
     }
 
     #[test]

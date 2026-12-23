@@ -112,7 +112,7 @@ impl App {
             return;
         }
         let name = path.file_name().map_or_else(|| path.display().to_string(), |n| n.to_string_lossy().into_owned());
-        self.fill.last = None;
+        self.fill.last = plan.import_notice.clone();
         self.fill.running = Some(Running { rx, plan, rev: self.rev, started: Instant::now(), name });
     }
 
@@ -147,6 +147,10 @@ impl App {
         if let Some(note) = &run.plan.import_notice {
             msg.push_str("; ");
             msg.push_str(note);
+            if let Some(last) = &mut self.fill.last {
+                last.push_str("; ");
+                last.push_str(note);
+            }
         }
         self.info(msg);
     }

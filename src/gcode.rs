@@ -1680,6 +1680,137 @@ pub fn fill_angles(layer: &Layer) -> Vec<f64> {
     if layer.crosshatch { vec![a, a + 90.0] } else { vec![a] }
 }
 
+/// A 2D bounding-volume hierarchy over contour boxes or point-sized group centers.
+struct FillIndex {
+    nodes: Vec<FillNode>,
+    leaves: Vec<usize>,
+}
+
+struct FillNode {
+    bounds: BBox,
+    parent: Option<usize>,
+    kind: FillNodeKind,
+}
+
+#[derive(Clone, Copy)]
+enum FillNodeKind {
+    Leaf(usize),
+    Branch([usize; 2]),
+}
+
+impl FillIndex {
+    fn new(boxes: &[BBox]) -> Self {
+        let mut index = Self { nodes: Vec::with_capacity(boxes.len().saturating_mul(2)), leaves: vec![0; boxes.len()] };
+        if !boxes.is_empty() {
+            index.build(&mut (0..boxes.len()).collect::<Vec<_>>(), boxes);
+        }
+        index
+    }
+
+    fn build(&mut self, ids: &mut [usize], boxes: &[BBox]) -> usize {
+        let mut bounds = BBox::empty();
+        let kind = if let [id] = *ids {
+            bounds = boxes[id];
+            self.leaves[id] = self.nodes.len();
+            FillNodeKind::Leaf(id)
+        } else {
+            for &id in ids.iter() {
+                bounds.union(&boxes[id]);
+            }
+            let split_x = bounds.width() >= bounds.height();
+            let coord = |id: usize| {
+                let b = boxes[id];
+                if split_x { b.min.x + b.max.x } else { b.min.y + b.max.y }
+            };
+            let mid = ids.len() / 2;
+            ids.select_nth_unstable_by(mid, |&a, &b| coord(a).total_cmp(&coord(b)));
+            let (left, right) = ids.split_at_mut(mid);
+            let children = [self.build(left, boxes), self.build(right, boxes)];
+            for child in children {
+                self.nodes[child].parent = Some(self.nodes.len());
+            }
+            FillNodeKind::Branch(children)
+        };
+        let node = self.nodes.len();
+        self.nodes.push(FillNode { bounds, parent: None, kind });
+        node
+    }
+
+    fn overlapping(&self, query: BBox, mut visit: impl FnMut(usize)) {
+        if let Some(root) = self.nodes.len().checked_sub(1) {
+            self.visit_overlapping(root, query, &mut visit);
+        }
+    }
+
+    fn visit_overlapping(&self, node: usize, query: BBox, visit: &mut impl FnMut(usize)) {
+        let FillNode { bounds, kind, .. } = self.nodes[node];
+        if bounds.max.x < query.min.x || query.max.x < bounds.min.x || bounds.max.y < query.min.y || query.max.y < bounds.min.y {
+            return;
+        }
+        match kind {
+            FillNodeKind::Leaf(i) => visit(i),
+            FillNodeKind::Branch([a, b]) => {
+                self.visit_overlapping(a, query, visit);
+                self.visit_overlapping(b, query, visit);
+            }
+        }
+    }
+
+    fn distance2(&self, node: usize, pos: P) -> f64 {
+        let b = self.nodes[node].bounds;
+        let dx = (b.min.x - pos.x).max(pos.x - b.max.x).max(0.0);
+        let dy = (b.min.y - pos.y).max(pos.y - b.max.y).max(0.0);
+        dx.powi(2) + dy.powi(2)
+    }
+
+    fn nearest(&self, node: usize, pos: P, lower: f64, best: &mut Option<(f64, usize)>) {
+        let FillNode { bounds, kind, .. } = self.nodes[node];
+        if bounds.is_empty() || best.is_some_and(|(dist, _)| lower > dist) {
+            return;
+        }
+        match kind {
+            FillNodeKind::Leaf(slot) => {
+                let dist = bounds.min.dist2(pos);
+                if best.is_none_or(|(d, i)| dist.total_cmp(&d).then(slot.cmp(&i)).is_lt()) {
+                    *best = Some((dist, slot));
+                }
+            }
+            FillNodeKind::Branch([a, b]) => {
+                let (da, db) = (self.distance2(a, pos), self.distance2(b, pos));
+                if da <= db {
+                    self.nearest(a, pos, da, best);
+                    self.nearest(b, pos, db, best);
+                } else {
+                    self.nearest(b, pos, db, best);
+                    self.nearest(a, pos, da, best);
+                }
+            }
+        }
+    }
+
+    fn pop_nearest(&mut self, pos: P) -> Option<usize> {
+        let root = self.nodes.len().checked_sub(1)?;
+        let mut best = None;
+        self.nearest(root, pos, self.distance2(root, pos), &mut best);
+        let (_, slot) = best?;
+        let leaf = self.leaves.swap_remove(slot);
+        // Keep distance ties in the same order as the swapped group vector.
+        if let Some(&moved) = self.leaves.get(slot) {
+            self.nodes[moved].kind = FillNodeKind::Leaf(slot);
+        }
+        self.nodes[leaf].bounds = BBox::empty();
+        let mut parent = self.nodes[leaf].parent;
+        while let Some(node) = parent {
+            let FillNodeKind::Branch([a, b]) = self.nodes[node].kind else { unreachable!() };
+            let mut bounds = self.nodes[a].bounds;
+            bounds.union(&self.nodes[b].bounds);
+            self.nodes[node].bounds = bounds;
+            parent = self.nodes[node].parent;
+        }
+        Some(slot)
+    }
+}
+
 fn fill_components(polys: Vec<FillContour>) -> Vec<(BBox, Vec<FillContour>)> {
     fn root(parents: &mut [usize], mut i: usize) -> usize {
         while parents[i] != i {
@@ -1690,14 +1821,15 @@ fn fill_components(polys: Vec<FillContour>) -> Vec<(BBox, Vec<FillContour>)> {
     }
 
     let boxes: Vec<_> = polys.iter().map(|poly| BBox::of_points(&poly.pts)).collect();
+    let index = FillIndex::new(&boxes);
     let mut parents: Vec<_> = (0..polys.len()).collect();
     for (i, a) in polys.iter().enumerate() {
         let ab = boxes[i];
-        for (j, b) in polys[..i].iter().enumerate() {
-            let bb = boxes[j];
-            if ab.max.x < bb.min.x || bb.max.x < ab.min.x || ab.max.y < bb.min.y || bb.max.y < ab.min.y {
-                continue;
+        index.overlapping(ab, |j| {
+            if j >= i {
+                return;
             }
+            let (b, bb) = (&polys[j], boxes[j]);
             let (ri, rj) = (root(&mut parents, i), root(&mut parents, j));
             if ri != rj
                 && (a.pts.iter().any(|&p| bb.contains(p) && b.contains(p))
@@ -1706,7 +1838,7 @@ fn fill_components(polys: Vec<FillContour>) -> Vec<(BBox, Vec<FillContour>)> {
             {
                 parents[ri.max(rj)] = ri.min(rj);
             }
-        }
+        });
     }
     let mut groups: Vec<_> = (0..polys.len()).map(|_| (BBox::empty(), Vec::new())).collect();
     for (i, (poly, bb)) in polys.into_iter().zip(boxes).enumerate() {
@@ -1743,12 +1875,17 @@ fn emit_fill(e: &mut Emitter, layer: &Layer, objs: &[&Object]) {
     }
 
     let mut groups = fill_components(polys);
+    let centers: Vec<_> = groups
+        .iter()
+        .map(|(bb, _)| {
+            let center = bb.center();
+            BBox { min: center, max: center }
+        })
+        .collect();
+    let mut index = FillIndex::new(&centers);
     let total = (groups.len() * angles.len()) as f32;
     let mut done = 0.0;
-    while let Some((i, _)) = {
-        let pos = e.pos.unwrap_or_default();
-        groups.iter().enumerate().min_by(|(_, (a, _)), (_, (b, _))| a.center().dist2(pos).total_cmp(&b.center().dist2(pos)))
-    } {
+    while let Some(i) = index.pop_nearest(e.pos.unwrap_or_default()) {
         let (bb, polys) = groups.swap_remove(i);
         for &angle in &angles {
             emit_fill_angle(e, layer, &polys, &bb, angle, |row| (done + row) / total);
@@ -1849,21 +1986,27 @@ fn emit_images(e: &mut Emitter, layer: &Layer, objs: &[&Object]) {
             // darkness 0..1 per cell, row-by-row with Floyd-Steinberg error rows
             let mut cur = vec![0f32; cols];
             let mut next = vec![0f32; cols];
-            let sample_row = |r: usize, buf: &mut [f32]| {
+            let mut cur_mask = vec![false; cols];
+            let mut next_mask = vec![false; cols];
+            let sample_row = |r: usize, buf: &mut [f32], mask: &mut [bool]| {
                 let y = bb.min.y + (r as f64 + 0.5) * step;
-                for (c, v) in buf.iter_mut().enumerate() {
+                for (c, (v, m)) in buf.iter_mut().zip(mask.iter_mut()).enumerate() {
                     let x = bb.min.x + (c as f64 + 0.5) * step;
                     let uv = inv.apply(P::new(x, y));
-                    *v = match img.sample(uv.x, uv.y) {
-                        Some(l) => {
-                            let d = 1.0 - l as f32 / 255.0;
-                            if layer.invert { 1.0 - d } else { d }
+                    match img.sample_luma_alpha(uv.x, uv.y) {
+                        Some((l, a)) if a > 0 => {
+                            let d = if layer.invert { l } else { 255 - l } as f32 / 255.0;
+                            *v = d * (a as f32 / 255.0);
+                            *m = true;
                         }
-                        None => 0.0,
-                    };
+                        _ => {
+                            *v = 0.0;
+                            *m = false;
+                        }
+                    }
                 }
             };
-            sample_row(0, &mut cur);
+            sample_row(0, &mut cur, &mut cur_mask);
             let mut svals = vec![0i64; cols];
             let mut clip_xs = Vec::new();
             let mut out_row = 0usize;
@@ -1872,21 +2015,21 @@ fn emit_images(e: &mut Emitter, layer: &Layer, objs: &[&Object]) {
                     return;
                 }
                 if r + 1 < rows {
-                    sample_row(r + 1, &mut next);
+                    sample_row(r + 1, &mut next, &mut next_mask);
                 }
                 // quantise row r
                 let rev_scan = layer.bidirectional && out_row % 2 == 1;
                 match layer.dither {
                     Dither::Threshold => {
-                        let t = 1.0 - layer.threshold as f32 / 255.0;
+                        let t = (255 - layer.threshold) as f32 / 255.0;
                         for c in 0..cols {
-                            svals[c] = if cur[c] > t && cur[c] > 0.0 { smax } else { 0 };
+                            svals[c] = if cur_mask[c] && cur[c] > t && cur[c] > 0.0 { smax } else { 0 };
                         }
                     }
                     Dither::Grayscale => {
                         for c in 0..cols {
                             let d = cur[c].clamp(0.0, 1.0) as f64;
-                            svals[c] = if d < 0.02 { 0 } else { (smin as f64 + (smax - smin) as f64 * d).round() as i64 };
+                            svals[c] = if !cur_mask[c] || d < 0.02 { 0 } else { (smin as f64 + (smax - smin) as f64 * d).round() as i64 };
                         }
                     }
                     Dither::FloydSteinberg => {
@@ -1894,7 +2037,7 @@ fn emit_images(e: &mut Emitter, layer: &Layer, objs: &[&Object]) {
                         let order: Vec<usize> = if rev_scan { (0..cols).rev().collect() } else { (0..cols).collect() };
                         for &c in &order {
                             let old = cur[c];
-                            let new = if old >= 0.5 { 1.0 } else { 0.0 };
+                            let new = if cur_mask[c] && old >= 0.5 { 1.0 } else { 0.0 };
                             svals[c] = if new > 0.0 { smax } else { 0 };
                             let err = old - new;
                             let (fwd, back): (isize, isize) = if rev_scan { (-1, 1) } else { (1, -1) };
@@ -1961,6 +2104,7 @@ fn emit_images(e: &mut Emitter, layer: &Layer, objs: &[&Object]) {
                     out_row += usize::from(!burns.is_empty());
                 }
                 std::mem::swap(&mut cur, &mut next);
+                std::mem::swap(&mut cur_mask, &mut next_mask);
                 next.iter_mut().for_each(|v| *v = 0.0);
             }
         }
@@ -2744,6 +2888,58 @@ mod tests {
     }
 
     #[test]
+    fn fill_individually_groups_touching_and_nested_contours_in_input_order() {
+        let polys = vec![
+            rect(0.0, 20.0, 2.0, 2.0).pts,
+            rect(0.0, 0.0, 2.0, 2.0).pts,
+            rect(2.0, 20.0, 2.0, 2.0).pts,
+            rect(0.0, 40.0, 2.0, 2.0).pts,
+            rect(4.0, 22.0, 2.0, 2.0).pts,
+            rect(0.5, 0.5, 1.0, 1.0).pts,
+            vec![P::new(10.0, 0.0), P::new(14.0, 0.0), P::new(10.0, 4.0)],
+            vec![P::new(14.0, 4.0), P::new(11.0, 4.0), P::new(14.0, 1.0)],
+        ];
+        let expected: [(BBox, Vec<Vec<P>>); 5] = [&[0, 2, 4][..], &[1, 5], &[3], &[6], &[7]]
+            .map(|ids| (BBox::of_points(ids.iter().flat_map(|&i| &polys[i])), ids.iter().map(|&i| polys[i].clone()).collect()));
+        let contours = polys.into_iter().map(|pts| FillContour { pts, winding_group: None }).collect();
+        let groups: Vec<_> = fill_components(contours)
+            .into_iter()
+            .map(|(bb, group)| (bb, group.into_iter().map(|p| p.pts).collect::<Vec<_>>()))
+            .collect();
+        assert_eq!(groups, expected);
+        assert!(fill_components(vec![]).is_empty());
+    }
+
+    #[test]
+    fn fill_individually_emits_a_vertical_column_in_nearest_order() {
+        let mut p = fill_project((0..24).rev().map(|i| rect(0.0, (i * 4) as f64, 4.0, 1.0)).collect(), 0.0, false);
+        p.layers[0].fill_individually = true;
+        let (_, segs, _) = run(&p, &Settings::default());
+        let rows: Vec<_> = burn_segs(&segs).iter().map(|s| (s.a.y, s.b.y)).collect();
+        let expected: Vec<_> = (0..24)
+            .map(|i| {
+                let y = (i * 4) as f64 + 0.5;
+                (y, y)
+            })
+            .collect();
+        assert_eq!(rows, expected);
+    }
+
+    #[test]
+    fn fill_individually_breaks_distance_ties_in_swap_remove_order() {
+        let mut p = fill_project(
+            vec![rect(0.0, 0.0, 0.0, 0.0), rect(-20.0, 0.0, 4.0, 1.0), rect(16.0, 0.0, 4.0, 1.0)],
+            0.0,
+            false,
+        );
+        p.layers[0].fill_individually = true;
+        let (gcode, segs, _) = run(&p, &Settings::default());
+        let starts: Vec<_> = burn_segs(&segs).iter().map(|s| s.a.x).collect();
+        assert_eq!(starts, [16.0, -20.0]);
+        assert_eq!(run(&p, &Settings::default()).0, gcode);
+    }
+
+    #[test]
     fn fill_individually_keeps_crosshatch_passes_with_each_shape() {
         let paths = vec![rect(0.0, 0.0, 20.0, 20.0), rect(100.0, 0.0, 20.0, 20.0)];
         let mut p = fill_project(paths, 45.0, true);
@@ -2783,6 +2979,55 @@ mod tests {
         });
         assert!(out.is_none());
         assert!((0.6..1.0).contains(&progress.get()));
+    }
+
+    /// cargo test --release --locked --no-default-features --lib fill_individually_measure -- --ignored --nocapture
+    #[test]
+    #[ignore]
+    fn fill_individually_measure() {
+        use std::hint::black_box;
+        use std::time::Instant;
+
+        for (scenario, count) in [("grid", 2_000), ("grid", 4_000), ("grid", 8_000), ("column", 4_000), ("nested pairs", 2_000)] {
+            let paths = (0..count)
+                .map(|i| match scenario {
+                    "column" => rect(0.0, (i * 10) as f64, 6.0, 6.0),
+                    "nested pairs" => {
+                        let (x, y) = (((i / 2) % 100 * 10) as f64, ((i / 2) / 100 * 10) as f64);
+                        if i % 2 == 0 { rect(x, y, 6.0, 6.0) } else { rect(x + 2.0, y + 2.0, 2.0, 2.0) }
+                    }
+                    _ => rect((i % 100 * 10) as f64, (i / 100 * 10) as f64, 6.0, 6.0),
+                })
+                .collect::<Vec<_>>();
+            let polys = paths.iter().map(|p| p.pts.clone()).collect::<Vec<_>>();
+            let mut project = fill_project(paths, 0.0, false);
+            let layer = &mut project.layers[0];
+            layer.fill_individually = true;
+            let objects: Vec<_> = project.objects.iter().collect();
+            let settings = Settings::default();
+            let mut grouping = Vec::new();
+            let mut emission = Vec::new();
+            for _ in 0..7 {
+                let input = polys.iter().map(|pts| FillContour { pts: pts.clone(), winding_group: None }).collect();
+                let t = Instant::now();
+                let groups = black_box(fill_components(black_box(input)));
+                grouping.push(t.elapsed());
+                drop(groups);
+
+                let mut emitter = Emitter::new(&settings, &JobOptions::default());
+                let t = Instant::now();
+                emit_fill(&mut emitter, black_box(layer), black_box(&objects));
+                emission.push(t.elapsed());
+                black_box(emitter.out);
+            }
+            grouping.sort_unstable();
+            emission.sort_unstable();
+            // Nearest-rank p95 is the largest of seven samples.
+            println!(
+                "{scenario:>12} {count:>5} shapes: fill_components median {:?}, p95 {:?}; emit_fill median {:?}, p95 {:?}",
+                grouping[3], grouping[6], emission[3], emission[6]
+            );
+        }
     }
 
     #[test]
@@ -3904,6 +4149,86 @@ mod tests {
         for s in &b {
             assert!(s.a.x.min(s.b.x) >= 5.0 - 1e-9, "{s:?}");
         }
+    }
+
+    #[test]
+    fn image_invert_skips_transparent_pixels_in_all_dither_modes() {
+        // 4 columns across x=[0, 20]:
+        //   [0, 5):  transparent black (0, 0)
+        //   [5, 10): transparent white (255, 0)
+        //   [10, 15): opaque black (0, 255) -> inverted: no burn
+        //   [15, 20): opaque white (255, 255) -> inverted: full burn
+        let img = RasterImage::with_alpha(4, 1, vec![0, 255, 0, 255], vec![0, 0, 255, 255]);
+        for dither in [Dither::Threshold, Dither::Grayscale, Dither::FloydSteinberg] {
+            let p = image_project(img.clone(), (20.0, 5.0), |l| {
+                l.dither = dither;
+                l.invert = true;
+                l.interval = 0.5;
+            });
+            let g = generate(&p, &Settings::default(), &JobOptions::default());
+            let b = burns(&g);
+            assert!(!b.is_empty(), "{dither:?}: opaque white should burn when inverted");
+            for s in &b {
+                assert!(
+                    s.a.x.min(s.b.x) >= 15.0 - 1e-9,
+                    "{dither:?}: transparent or opaque-black pixel burned: {s:?}"
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn image_invert_scales_semi_transparent_pixels_by_alpha() {
+        // Left half: semi-transparent white (luma=255, alpha=128)
+        // Right half: semi-transparent black (luma=0, alpha=128)
+        let img = RasterImage::with_alpha(2, 1, vec![255, 0], vec![128, 128]);
+
+        // Inverted: semi-transparent white burns at ~half power; semi-transparent black does not burn.
+        let p_inv = image_project(img.clone(), (10.0, 5.0), |l| {
+            l.dither = Dither::Grayscale;
+            l.invert = true;
+            l.bidirectional = false;
+        });
+        let b_inv = burns(&generate(&p_inv, &Settings::default(), &JobOptions::default()));
+        assert!(!b_inv.is_empty());
+        for s in &b_inv {
+            assert!(s.a.x.max(s.b.x) <= 5.0 + 1e-9, "semi-transparent black should not burn when inverted: {s:?}");
+            assert_eq!(s.s, Some(175), "semi-transparent white should burn at ~half power: {s:?}");
+        }
+
+        // Non-inverted: semi-transparent black burns at ~half power; semi-transparent white does not burn.
+        let p_norm = image_project(img, (10.0, 5.0), |l| {
+            l.dither = Dither::Grayscale;
+            l.invert = false;
+            l.bidirectional = false;
+        });
+        let b_norm = burns(&generate(&p_norm, &Settings::default(), &JobOptions::default()));
+        assert!(!b_norm.is_empty());
+        for s in &b_norm {
+            assert!(s.a.x.min(s.b.x) >= 5.0 - 1e-9, "semi-transparent white should not burn: {s:?}");
+            assert_eq!(s.s, Some(175), "semi-transparent black should burn at ~half power: {s:?}");
+        }
+    }
+
+    #[test]
+    fn image_threshold_exact_cutoff_with_alpha_does_not_burn() {
+        // At threshold 128, darkness cutoff is 127/255: black at alpha 127 (non-inverted)
+        // and white at alpha 127 (inverted) both sit exactly on the cutoff and must not burn.
+        let black = RasterImage::with_alpha(1, 1, vec![0], vec![127]);
+        let p = image_project(black, (5.0, 5.0), |l| {
+            l.dither = Dither::Threshold;
+            l.threshold = 128;
+            l.invert = false;
+        });
+        assert!(burns(&generate(&p, &Settings::default(), &JobOptions::default())).is_empty());
+
+        let white = RasterImage::with_alpha(1, 1, vec![255], vec![127]);
+        let p_inv = image_project(white, (5.0, 5.0), |l| {
+            l.dither = Dither::Threshold;
+            l.threshold = 128;
+            l.invert = true;
+        });
+        assert!(burns(&generate(&p_inv, &Settings::default(), &JobOptions::default())).is_empty());
     }
 
     #[test]

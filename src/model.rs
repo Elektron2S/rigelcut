@@ -280,30 +280,77 @@ pub struct PathData {
     pub closed: bool,
 }
 
-/// Grayscale bitmap (alpha composited onto white). Local object space is the
+/// Grayscale + alpha bitmap. Local object space is the
 /// unit square [0,1]x[0,1] with (0,0) at the bottom-left of the picture.
 #[derive(Clone, Debug)]
 pub struct RasterImage {
     pub width: u32,
     pub height: u32,
     pub luma: Vec<u8>,
+    pub alpha: Vec<u8>,
     /// SVG clip contours in the image's unit-square coordinates.
     pub clip: Option<Vec<Vec<P>>>,
 }
 
+fn composite_luma_on_white(luma: u8, alpha: u8) -> u8 {
+    if alpha == 255 {
+        return luma;
+    }
+    let a = alpha as f64 / 255.0;
+    (luma as f64 * a + 255.0 * (1.0 - a)).round().clamp(0.0, 255.0) as u8
+}
+
 impl RasterImage {
     pub fn new(width: u32, height: u32, luma: Vec<u8>) -> Self {
-        Self { width, height, luma, clip: None }
+        let alpha = vec![255; luma.len()];
+        Self { width, height, luma, alpha, clip: None }
     }
 
-    /// Nearest-neighbour sample at unit-square coords (u right, v up). None outside.
-    pub fn sample(&self, u: f64, v: f64) -> Option<u8> {
-        if !(0.0..1.0).contains(&u) || !(0.0..1.0).contains(&v) {
+    pub fn with_alpha(width: u32, height: u32, luma: Vec<u8>, alpha: Vec<u8>) -> Self {
+        debug_assert_eq!(luma.len(), alpha.len());
+        Self { width, height, luma, alpha, clip: None }
+    }
+
+    pub fn has_transparency(&self) -> bool {
+        self.alpha.iter().any(|&a| a < 255)
+    }
+
+    /// Nearest-neighbour `(luma, alpha)` sample at unit-square coords (u right, v up). None outside.
+    pub fn sample_luma_alpha(&self, u: f64, v: f64) -> Option<(u8, u8)> {
+        if !(0.0..1.0).contains(&u) || !(0.0..1.0).contains(&v) || self.width == 0 || self.height == 0 {
             return None;
         }
         let x = ((u * self.width as f64) as u32).min(self.width - 1);
         let y = (((1.0 - v) * self.height as f64) as u32).min(self.height - 1);
-        Some(self.luma[(y * self.width + x) as usize])
+        let idx = (y * self.width + x) as usize;
+        Some((self.luma[idx], self.alpha[idx]))
+    }
+
+    /// Nearest-neighbour luma sample (composited onto white) at unit-square coords (u right, v up). None outside.
+    pub fn sample(&self, u: f64, v: f64) -> Option<u8> {
+        self.sample_luma_alpha(u, v).map(|(l, a)| composite_luma_on_white(l, a))
+    }
+
+    /// Encode as PNG (grayscale when fully opaque, grayscale+alpha otherwise).
+    pub fn to_png_bytes(&self) -> Result<Vec<u8>, String> {
+        let mut png = Vec::new();
+        if self.has_transparency() {
+            let mut la = Vec::with_capacity(self.luma.len() * 2);
+            for (&l, &a) in self.luma.iter().zip(&self.alpha) {
+                la.push(l);
+                la.push(a);
+            }
+            let img = image::GrayAlphaImage::from_raw(self.width, self.height, la)
+                .ok_or_else(|| "bad image buffer".to_string())?;
+            img.write_to(&mut std::io::Cursor::new(&mut png), image::ImageFormat::Png)
+                .map_err(|e| e.to_string())?;
+        } else {
+            let img = image::GrayImage::from_raw(self.width, self.height, self.luma.clone())
+                .ok_or_else(|| "bad image buffer".to_string())?;
+            img.write_to(&mut std::io::Cursor::new(&mut png), image::ImageFormat::Png)
+                .map_err(|e| e.to_string())?;
+        }
+        Ok(png)
     }
 }
 
@@ -317,11 +364,7 @@ enum StoredRaster {
 impl Serialize for RasterImage {
     fn serialize<S: serde::Serializer>(&self, s: S) -> Result<S::Ok, S::Error> {
         use base64::Engine;
-        let mut png = Vec::new();
-        let img = image::GrayImage::from_raw(self.width, self.height, self.luma.clone())
-            .ok_or_else(|| serde::ser::Error::custom("bad image buffer"))?;
-        img.write_to(&mut std::io::Cursor::new(&mut png), image::ImageFormat::Png)
-            .map_err(serde::ser::Error::custom)?;
+        let png = self.to_png_bytes().map_err(serde::ser::Error::custom)?;
         let png = base64::engine::general_purpose::STANDARD.encode(png);
         match &self.clip {
             Some(clip) => StoredRaster::Clipped { png, clip: clip.clone() },
@@ -338,8 +381,16 @@ impl<'de> Deserialize<'de> for RasterImage {
             StoredRaster::Clipped { png, clip } => (png, Some(clip)),
         };
         let bytes = base64::engine::general_purpose::STANDARD.decode(png).map_err(serde::de::Error::custom)?;
-        let img = image::load_from_memory(&bytes).map_err(serde::de::Error::custom)?.to_luma8();
-        Ok(RasterImage { width: img.width(), height: img.height(), luma: img.into_raw(), clip })
+        let img = image::load_from_memory(&bytes).map_err(serde::de::Error::custom)?.to_luma_alpha8();
+        let (width, height) = img.dimensions();
+        let n = (width as usize).saturating_mul(height as usize);
+        let mut luma = Vec::with_capacity(n);
+        let mut alpha = Vec::with_capacity(n);
+        for p in img.pixels() {
+            luma.push(p.0[0]);
+            alpha.push(p.0[1]);
+        }
+        Ok(RasterImage { width, height, luma, alpha, clip })
     }
 }
 
@@ -1375,8 +1426,21 @@ mod tests {
         let back: RasterImage = serde_json::from_str(&json).unwrap();
         assert_eq!((back.width, back.height), (3, 2));
         assert_eq!(back.luma, img.luma);
+        assert_eq!(back.alpha, vec![255; 6]);
         assert!(serde_json::from_str::<RasterImage>("\"not base64!\"").is_err());
         assert!(serde_json::from_str::<RasterImage>("\"aGVsbG8=\"").is_err(), "valid base64 but not an image");
+    }
+
+    #[test]
+    fn raster_serde_preserves_alpha() {
+        let img = RasterImage::with_alpha(3, 1, vec![76, 0, 255], vec![255, 0, 128]);
+        let json = serde_json::to_string(&img).unwrap();
+        let back: RasterImage = serde_json::from_str(&json).unwrap();
+        assert_eq!((back.width, back.height), (3, 1));
+        assert_eq!(back.luma, vec![76, 0, 255]);
+        assert_eq!(back.alpha, vec![255, 0, 128]);
+        assert_eq!(back.sample_luma_alpha(0.5, 0.5), Some((0, 0)));
+        assert_eq!(back.sample(0.5, 0.5), Some(255));
     }
 
     #[test]
