@@ -2,8 +2,9 @@
 set -euo pipefail
 
 installer=$1
-home=$(mktemp -d)
-trap 'rm -rf "$home"' EXIT
+temp_dir=$(mktemp -d)
+trap 'rm -rf "$temp_dir"' EXIT
+home="$temp_dir/home with spaces"
 export HOME=$home XDG_CONFIG_HOME="$home/.config" XDG_DATA_HOME="$home/.local/share"
 unset DISPLAY WAYLAND_DISPLAY
 mkdir -p "$HOME/.config/inkscape"
@@ -37,12 +38,16 @@ fi
 check_installed() {
   test -x "$HOME/.local/bin/rigelcut"
   test -f "$HOME/.local/share/applications/rigelcut.desktop"
+  grep -Fxq "Exec=\"$HOME/.local/bin/rigelcut\" %U" "$HOME/.local/share/applications/rigelcut.desktop"
   cmp assets/rigelcut.svg "$icons/scalable/apps/rigelcut.svg"
   if [ "$check_icon_cache" = 1 ]; then
     grep -aq 'rigelcut' "$icons/icon-theme.cache"
   fi
   for file in README.md docs/README.md assets/rigelcut.svg CONTRIBUTING.md CLA.md LICENSE LICENSING.md THIRD_PARTY_NOTICES.md; do
     cmp "$file" "$HOME/.local/share/rigelcut/$file"
+  done
+  for screenshot in workspace.png toolpath-preview.png; do
+    cmp "docs/screenshots/$screenshot" "$HOME/.local/share/rigelcut/docs/screenshots/$screenshot"
   done
   cmp inkscape/rigelcut_send.inx "$HOME/.config/inkscape/extensions/rigelcut/rigelcut_send.inx"
   cmp inkscape/rigelcut_send.py "$HOME/.config/inkscape/extensions/rigelcut/rigelcut_send.py"
@@ -93,3 +98,4 @@ printf 'Linux installer: Back, Cancel, unset USER, non-interactive install, Inks
 printf 'Linux installer: warns only when neither file picker is available\n'
 printf 'Linux installer: only explicit purge removes RigelCut settings\n'
 printf 'Linux installer: rebuilds a stale per-user icon cache on install and uninstall\n'
+printf 'Linux installer: includes both README screenshots\n'

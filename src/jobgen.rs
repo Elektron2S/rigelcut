@@ -157,6 +157,7 @@ mod tests {
             layer: 0,
             transform: Affine::scale(mm, mm),
             kind: ObjKind::Image(Arc::new(RasterImage::new(w, h, luma))),
+            nonzero_fill: false,
             link_base: None,
         });
         p

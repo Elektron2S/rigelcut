@@ -107,7 +107,7 @@ mod tests {
 
     fn square(id: u64, layer: u32, x: f64, y: f64) -> Object {
         let pts = vec![P::new(x, y), P::new(x + 10.0, y), P::new(x + 10.0, y + 10.0), P::new(x, y + 10.0)];
-        Object { id, layer, transform: Affine::IDENTITY, kind: ObjKind::Vector(vec![PathData { pts, closed: true }]), link_base: None }
+        Object { id, layer, transform: Affine::IDENTITY, kind: ObjKind::Vector(vec![PathData { pts, closed: true }]), nonzero_fill: false, link_base: None }
     }
 
     fn project() -> Project {
