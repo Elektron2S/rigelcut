@@ -1,8 +1,11 @@
 //! Short stationary test-fire pulse for aligning mirrors and the lens.
 //!
-//! In GRBL / FluidNC laser mode (`$32=1`) `M4` only fires while the head moves, but `M3` fires
-//! immediately, so a stationary pulse is `M3 S<power>`, a dwell, then `M5`. `G4 P` is in
-//! **seconds** on GRBL / FluidNC (not milliseconds as on Marlin).
+//! In GRBL / FluidNC laser mode (`$32=1`) `M4` only fires while the head moves. `M3` also fires
+//! while stationary, but only if the active motion mode is `G1`/`G2`/`G3`: in `G0`, which is the
+//! power-up default and the mode a job ends in, the beam is held off and the controller still
+//! answers `ok`. A stationary pulse is therefore `G1 F<feed> M3 S<power>` without axis words (no
+//! motion), a dwell, then `M5`. `G4 P` is in **seconds** on GRBL / FluidNC (not milliseconds as on
+//! Marlin).
 
 /// Lowest / highest pulse power accepted, in percent.
 pub const MIN_POWER: f64 = 0.5;
@@ -15,6 +18,10 @@ pub const DEFAULT_POWER: f64 = 10.0;
 pub const DEFAULT_MS: u32 = 100;
 /// Extra time after a pulse before the next one is accepted (covers status-report latency).
 pub const COOLDOWN_MS: u32 = 400;
+
+/// Feed sent along with `G1`. Nothing moves, but the controller rejects `G1` (error 22) while no
+/// feed has been set since power-up.
+const PULSE_FEED: u32 = 1000;
 
 /// Clamp the configured power (%) to `MIN_POWER..=MAX_POWER`; a non-finite value becomes the default.
 pub fn clamp_power(pct: f64) -> f64 {
@@ -43,14 +50,17 @@ fn seconds(ms: u32) -> String {
 
 /// The lines (sent one after the other) that fire one stationary pulse.
 ///
-/// Always ends with `M5` and `S0`. It never touches `G90`/`G91`, the units or the position,
-/// so it does not change the controller's motion state.
+/// `G1`, `M3` and `S` share one line so the beam can never come on with an `S` left over from
+/// earlier commands. Always ends with `M5`, `S0` and `G0`; the `G0` makes laser mode hold the beam
+/// off again. There are no axis words, so the head does not move, and `G90`/`G91`, the units and
+/// the work offset are left alone.
 pub fn pulse_lines(power_pct: f64, ms: u32, s_max: u32) -> Vec<String> {
     vec![
-        format!("M3 S{}", power_s(power_pct, s_max)),
+        format!("G1 F{PULSE_FEED} M3 S{}", power_s(power_pct, s_max)),
         format!("G4 P{}", seconds(ms)),
         "M5".into(),
         "S0".into(),
+        "G0".into(),
     ]
 }
 
@@ -80,7 +90,72 @@ mod tests {
     #[test]
     fn default_pulse_sequence() {
         let l = pulse_lines(DEFAULT_POWER, DEFAULT_MS, 1000);
-        assert_eq!(l, ["M3 S100", "G4 P0.1", "M5", "S0"]);
+        assert_eq!(l, ["G1 F1000 M3 S100", "G4 P0.1", "M5", "S0", "G0"]);
+    }
+
+    /// The beam-relevant part of the GRBL 1.1 / FluidNC parser, freshly booted.
+    struct Controller {
+        laser_mode: bool,
+        feed: f64,
+        cutting: bool,
+        spindle_on: bool,
+        s: f64,
+    }
+
+    impl Controller {
+        fn new(laser_mode: bool) -> Self {
+            Controller { laser_mode, feed: 0.0, cutting: false, spindle_on: false, s: 0.0 }
+        }
+
+        fn beam(&self) -> f64 {
+            if self.spindle_on && (self.cutting || !self.laser_mode) { self.s } else { 0.0 }
+        }
+
+        /// Run `line`; `Some((beam power, seconds))` for a dwell.
+        fn exec(&mut self, line: &str) -> Result<Option<(f64, f64)>, u8> {
+            let words: Vec<(&str, f64)> = line.split_whitespace().map(|w| (&w[..1], w[1..].parse().unwrap())).collect();
+            let get = |k| words.iter().find(|w| w.0 == k).map(|w| w.1);
+            let feed = get("F").unwrap_or(self.feed);
+            if words.contains(&("G", 1.0)) && feed == 0.0 {
+                return Err(22); // undefined feed rate; the whole line is ignored
+            }
+            self.feed = feed;
+            self.s = get("S").unwrap_or(self.s);
+            for w in &words {
+                match *w {
+                    ("G", 0.0) => self.cutting = false,
+                    ("G", 1.0) => self.cutting = true,
+                    ("M", 3.0) => self.spindle_on = true,
+                    ("M", 5.0) => self.spindle_on = false,
+                    ("G", 4.0) => return Ok(Some((self.beam(), get("P").unwrap()))),
+                    ("F" | "S", _) => {}
+                    other => panic!("unexpected word {other:?} in {line}"),
+                }
+            }
+            Ok(None)
+        }
+    }
+
+    #[test]
+    fn pulse_fires_while_stationary_with_and_without_laser_mode() {
+        for laser_mode in [true, false] {
+            let mut c = Controller::new(laser_mode);
+            // the second pulse starts from the state the first one leaves behind
+            for _ in 0..2 {
+                let fired: Vec<_> = pulse_lines(10.0, 100, 1000).iter().filter_map(|l| c.exec(l).unwrap()).collect();
+                assert_eq!(fired, [(100.0, 0.1)], "laser_mode={laser_mode}");
+                assert_eq!(c.beam(), 0.0, "off after the pulse");
+                assert!(!c.cutting && !c.spindle_on && c.s == 0.0, "left in G0 / M5 / S0");
+            }
+        }
+    }
+
+    #[test]
+    fn laser_mode_holds_the_beam_off_without_g1() {
+        let mut c = Controller::new(true);
+        c.exec("M3 S100").unwrap();
+        assert_eq!(c.exec("G4 P0.1"), Ok(Some((0.0, 0.1))));
+        assert_eq!(c.exec("G1 M3 S100"), Err(22), "G1 needs a feed after power-up");
     }
 
     #[test]
@@ -90,7 +165,7 @@ mod tests {
         assert_eq!(power_s(10.0, 255), 26); // 25.5 rounds up
         assert_eq!(power_s(50.0, 12000), 6000);
         assert_eq!(power_s(12.5, 1000), 125);
-        assert_eq!(pulse_lines(50.0, 100, 255)[0], "M3 S128");
+        assert_eq!(pulse_lines(50.0, 100, 255)[0], "G1 F1000 M3 S128");
     }
 
     #[test]
@@ -125,20 +200,20 @@ mod tests {
         assert_eq!(clamp_ms(60_000), MAX_MS);
         assert_eq!(clamp_ms(75), 75);
         // out-of-range input still produces a bounded pulse
-        assert_eq!(pulse_lines(500.0, 60_000, 1000), ["M3 S1000", "G4 P1", "M5", "S0"]);
-        assert_eq!(pulse_lines(-1.0, 0, 1000), ["M3 S5", "G4 P0.01", "M5", "S0"]);
+        assert_eq!(pulse_lines(500.0, 60_000, 1000), ["G1 F1000 M3 S1000", "G4 P1", "M5", "S0", "G0"]);
+        assert_eq!(pulse_lines(-1.0, 0, 1000), ["G1 F1000 M3 S5", "G4 P0.01", "M5", "S0", "G0"]);
     }
 
     #[test]
-    fn laser_is_always_switched_off_and_modes_untouched() {
+    fn laser_is_always_switched_off_and_nothing_moves() {
         for (p, ms, smax) in [(0.5, 10, 1), (10.0, 100, 1000), (100.0, 1000, 255), (f64::NAN, 0, 0), (99.9, 7, 65535)] {
             let l = pulse_lines(p, ms, smax);
-            assert_eq!(l.len(), 4, "{l:?}");
-            assert!(l[0].starts_with("M3 S"), "{l:?}");
+            assert_eq!(l.len(), 5, "{l:?}");
+            assert!(l[0].starts_with("G1 F1000 M3 S"), "{l:?}");
             assert!(l[1].starts_with("G4 P"), "{l:?}");
-            assert_eq!(&l[2..], ["M5", "S0"], "pulse must end with M5 then S0: {l:?}");
+            assert_eq!(&l[2..], ["M5", "S0", "G0"], "pulse must end with M5, S0, G0: {l:?}");
             for line in &l {
-                assert!(!line.contains("G90") && !line.contains("G91") && !line.contains("G0") && !line.contains("G1"), "{line}");
+                assert!(!line.contains("G90") && !line.contains("G91") && !line.contains(['X', 'Y', 'Z']), "{line}");
                 assert!(!line.contains("M4"), "M4 does not fire while stationary: {line}");
             }
         }

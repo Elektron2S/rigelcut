@@ -308,7 +308,7 @@ mod tests {
         let mut p = Project::default();
         let sq = PathData { pts: vec![P::new(0.0, 0.0), P::new(10.0, 0.0), P::new(10.0, 10.0), P::new(0.0, 10.0)], closed: true };
         let id = p.alloc_id();
-        p.objects.push(Object { id, layer: 0, transform: Affine::IDENTITY, kind: ObjKind::Vector(vec![sq]), link_base: Some(Affine::IDENTITY) });
+        p.objects.push(Object { id, layer: 0, transform: Affine::IDENTITY, kind: ObjKind::Vector(vec![sq]), nonzero_fill: false, link_base: Some(Affine::IDENTITY) });
         let g = GridArray { cols: 2, rows: 2, dx: 5.0, dy: 5.0, spacing: Spacing::Gap, left: false, down: false };
         let ts = g.transforms((10.0, 10.0));
         let new = apply_array(&mut p, &[id], &ts);
@@ -375,13 +375,13 @@ mod tests {
             closed: true,
         };
         let a = p.alloc_id();
-        p.objects.push(Object { id: a, layer: lid, transform: Affine::translate(30.0, 160.0), kind: ObjKind::Vector(vec![arrow.clone()]), link_base: None });
+        p.objects.push(Object { id: a, layer: lid, transform: Affine::translate(30.0, 160.0), kind: ObjKind::Vector(vec![arrow.clone()]), nonzero_fill: false, link_base: None });
         let g = GridArray { cols: 4, rows: 3, dx: 6.0, dy: 6.0, spacing: Spacing::Gap, left: false, down: true };
         let bb = p.bbox_of([&a]);
         let ts = g.transforms((bb.width(), bb.height()));
         assert_eq!(apply_array(&mut p, &[a], &ts).len(), 11);
         let b = p.alloc_id();
-        p.objects.push(Object { id: b, layer: lid, transform: Affine::translate(196.0, 140.0), kind: ObjKind::Vector(vec![arrow]), link_base: None });
+        p.objects.push(Object { id: b, layer: lid, transform: Affine::translate(196.0, 140.0), kind: ObjKind::Vector(vec![arrow]), nonzero_fill: false, link_base: None });
         let c = CircularArray { count: 8, centre: CircleCentre::Radius(45.0), start_deg: 90.0, rotate: true };
         let ts = c.transforms(p.bbox_of([&b]).center());
         assert_eq!(apply_array(&mut p, &[b], &ts).len(), 7);

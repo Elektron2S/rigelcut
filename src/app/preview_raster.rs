@@ -299,6 +299,7 @@ mod tests {
             layer: 0,
             transform: Affine::translate(40.0, 40.0).then_after(&Affine::scale(320.0, 320.0)),
             kind: ObjKind::Image(Arc::new(RasterImage::new(side, side, luma))),
+            nonzero_fill: false,
             link_base: None,
         });
         let job = gcode::generate(&project, &settings, &JobOptions::default());
