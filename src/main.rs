@@ -91,6 +91,19 @@ fn write_stats_json(path: &std::path::Path, value: &serde_json::Value) -> anyhow
     Ok(())
 }
 
+fn headless_stats(gcode: &str, settings: &model::Settings) -> gcode::Stats {
+    let (_, stats) = gcode::interpret_with(
+        gcode,
+        settings,
+        gcode::EST_MAX_RATE,
+        gcode::EST_ACCEL,
+        false,
+        &|_| true,
+    )
+    .expect("interpretation without a cancel hook cannot be cancelled");
+    stats
+}
+
 fn resolved_output_path(path: &Path) -> Option<PathBuf> {
     let mut path = path.to_path_buf();
     let mut seen = HashSet::new();
@@ -141,7 +154,7 @@ fn export(out: &std::path::Path, inputs: &[std::path::PathBuf], o: &HeadlessOpts
     let settings = if o.default_settings { model::Settings::default() } else { model::Settings::load()? };
     let project = load_inputs(inputs, &settings)?;
     let gcode::GeneratedJob { gcode: g, notices } = gcode::generate_job(&project, &settings, &gcode::JobOptions::default());
-    let (_, stats) = gcode::interpret(&g, &settings, 18000.0, 2000.0);
+    let stats = headless_stats(&g, &settings);
     std::fs::write(out, &g)?;
     if let Some(j) = &o.stats_json {
         write_stats_json(j, &preview_png::stats_json(&stats, g.len(), &project, &file_names(inputs)))?;
@@ -312,10 +325,13 @@ fn main() -> eframe::Result {
                 std::process::exit(1);
             }
         }
-        let svg = out.extension().is_some_and(|e| e == "svg");
-        let data = if svg { svg_export::to_svg(&p, bed) } else { gcode::generate(&p, &settings, &gcode::JobOptions::default()) };
         let g = gcode::generate(&p, &settings, &gcode::JobOptions::default());
-        let (_, st) = gcode::interpret(&g, &settings, 18000.0, 2000.0);
+        let st = headless_stats(&g, &settings);
+        let data = if out.extension().is_some_and(|e| e == "svg") {
+            svg_export::to_svg(&p, bed)
+        } else {
+            g
+        };
         if let Err(e) = std::fs::write(out, data) {
             eprintln!("error: {e}");
             std::process::exit(1);

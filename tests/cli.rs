@@ -4,6 +4,8 @@ use std::process::{Command, Output};
 
 use rigelcut::geom::{Affine, P};
 use rigelcut::model::{Layer, LayerMode, ObjKind, Object, PathData, Project};
+#[cfg(target_os = "linux")]
+use rigelcut::{gcode, model::Settings};
 
 #[test]
 fn help_flags_print_usage_to_stdout_and_succeed() {
@@ -297,4 +299,48 @@ fn headless_export_warns_when_large_cut_layer_skips_lead_in_and_overcut() {
     assert_eq!(output.status.code(), Some(0), "{stderr}");
     assert!(wrote_gcode);
     assert!(stderr.contains("warning: Layer \"Large cut\": skipped lead-in and overcut (4001 prepared paths; limit 4000)."), "{stderr}");
+}
+
+#[cfg(target_os = "linux")]
+#[test]
+fn headless_material_test_reports_the_gcode_estimate_for_both_formats() {
+    let dir =
+        std::env::temp_dir().join(format!("rigelcut-cli-material-test-{}", std::process::id()));
+    fs::create_dir_all(&dir).expect("create material test directory");
+    let gcode_path = dir.join("test.gcode");
+    let svg_path = dir.join("test.svg");
+    let run = |path: &Path| {
+        Command::new(env!("CARGO_BIN_EXE_rigelcut"))
+            .env("XDG_CONFIG_HOME", dir.join("config"))
+            .args(["--test", "engrave,cut"])
+            .arg(path)
+            .output()
+            .expect("run rigelcut --test")
+    };
+    let gcode_output = run(&gcode_path);
+    let svg_output = run(&svg_path);
+    let gcode = fs::read_to_string(&gcode_path);
+    let svg = fs::read_to_string(&svg_path);
+    fs::remove_dir_all(&dir).expect("remove material test directory");
+
+    let gcode = gcode.expect("read material test G-code");
+    assert!(gcode.starts_with("; RigelCut job\nG21\nG90\n"));
+    assert!(svg.expect("read material test SVG").contains("<svg "));
+    let (_, stats) = gcode::interpret(
+        &gcode,
+        &Settings::default(),
+        gcode::EST_MAX_RATE,
+        gcode::EST_ACCEL,
+    );
+    assert!(stats.seconds > 0.0);
+    let duration = gcode::fmt_duration(stats.seconds);
+    for output in [gcode_output, svg_output] {
+        let stderr = String::from_utf8_lossy(&output.stderr);
+        assert_eq!(output.status.code(), Some(0), "{stderr}");
+        assert!(stderr.contains("(2 tests, "), "{stderr}");
+        assert!(
+            stderr.ends_with(&format!(", est. {duration})\n")),
+            "{stderr}"
+        );
+    }
 }
