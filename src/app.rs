@@ -807,8 +807,12 @@ impl App {
                 let name = self.project.linked_file.as_ref().and_then(|p| p.file_name()).map(|f| f.to_string_lossy().into_owned()).unwrap_or_default();
                 let mut message = format!("{} {name} ({count} objects)", if had_linked { "Reloaded" } else { "Linked" });
                 if let Some(note) = report.notice() {
-                    message.push_str("; ");
-                    message.push_str(&note);
+                    if report.masked_artwork_skipped {
+                        message = note;
+                    } else {
+                        message.push_str("; ");
+                        message.push_str(&note);
+                    }
                 }
                 self.info(message);
                 true
@@ -2740,7 +2744,7 @@ impl App {
                 && t.elapsed().as_secs() < 8
             {
                 ui.separator();
-                ui.label(RichText::new(m).color(if *err { Color32::RED } else { ui.visuals().text_color() }));
+                ui.label(RichText::new(m).color(if *err { Color32::RED } else { ui.visuals().text_color() })).on_hover_text(m);
             }
         });
     }
@@ -4590,6 +4594,27 @@ mod tests {
         let (message, is_error, _) = app.message.as_ref().unwrap();
         assert!(!is_error && message.starts_with("Reloaded") && message.contains("rigelcut-missing-linked.png"), "{message}");
         std::fs::remove_file(path).unwrap();
+    }
+
+    #[test]
+    fn reload_warns_and_removes_newly_masked_svg_art() {
+        let mut app = headless_app();
+        let path = linked_pair(
+            &mut app,
+            "masked",
+            r#"<rect id="first" x="10" y="20" width="15" height="15"/><rect id="second" x="60" y="20" width="15" height="15"/>"#,
+        );
+        write_linked_pair(
+            &path,
+            r#"<defs><mask id="hide"><rect width="160" height="100" fill="black"/></mask></defs>
+            <rect id="first" x="10" y="20" width="15" height="15" mask="url(#hide)"/>
+            <rect id="second" x="60" y="20" width="15" height="15"/>"#,
+        );
+        app.reload_link(&path);
+        std::fs::remove_file(path).unwrap();
+        assert_eq!(app.project.objects.len(), 1);
+        assert_eq!(app.project.linked_source_ids[0].1.as_deref(), Some("second"));
+        assert!(app.message.as_ref().unwrap().0.contains("SVG masks are unsupported; masked artwork was skipped"));
     }
 
     #[test]

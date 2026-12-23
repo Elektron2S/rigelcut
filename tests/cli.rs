@@ -191,6 +191,38 @@ fn headless_preview_rejects_default_stats_json_linked_to_png_output() {
 }
 
 #[test]
+fn headless_export_warns_and_skips_masked_svg_art() {
+    let dir = std::env::temp_dir().join(format!("rigelcut-cli-svg-mask-{}", std::process::id()));
+    fs::create_dir_all(&dir).unwrap();
+    let input = dir.join("masked.svg");
+    let output_path = dir.join("job.gcode");
+    fs::write(
+        &input,
+        r#"<svg xmlns="http://www.w3.org/2000/svg" width="100mm" height="100mm" viewBox="0 0 100 100">
+          <defs><mask id="hide"><rect width="100" height="100" fill="black"/></mask></defs>
+          <rect x="1" y="1" width="20" height="20" fill="none" stroke="red" mask="url(#hide)"/>
+          <g mask="url(#hide)"><rect x="30" y="1" width="20" height="20" fill="none" stroke="red"/></g>
+          <rect x="60" y="1" width="10" height="10" fill="none" stroke="blue"/>
+          <image href="missing-mask-test-image.png" width="10" height="10"/>
+        </svg>"#,
+    )
+    .unwrap();
+    let output = Command::new(env!("CARGO_BIN_EXE_rigelcut"))
+        .arg("--export")
+        .arg(&output_path)
+        .arg("--default-settings")
+        .arg(&input)
+        .output()
+        .expect("run rigelcut");
+    fs::remove_dir_all(&dir).unwrap();
+    let stderr = String::from_utf8_lossy(&output.stderr);
+    assert_eq!(output.status.code(), Some(0), "{stderr}");
+    assert!(stderr.contains("burn 40 mm,"), "{stderr}");
+    assert_eq!(stderr.matches("SVG masks are unsupported; masked artwork was skipped").count(), 1, "{stderr}");
+    assert!(stderr.contains("could not load linked SVG image(s): \"missing-mask-test-image.png\""), "{stderr}");
+}
+
+#[test]
 fn headless_export_warns_when_large_cut_layer_skips_lead_in_and_overcut() {
     let dir = std::env::temp_dir().join(format!("rigelcut-cli-large-cut-{}", std::process::id()));
     fs::create_dir_all(&dir).expect("create export directory");
