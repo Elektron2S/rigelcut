@@ -5,7 +5,7 @@ use std::collections::{BTreeSet, HashMap, HashSet, VecDeque};
 use std::path::{Path, PathBuf};
 use std::sync::mpsc::{self, Receiver, Sender};
 use std::sync::{Arc, Weak};
-use std::time::Instant;
+use std::time::{Instant, UNIX_EPOCH};
 
 use eframe::egui::{
     self, Align2, Color32, FontId, Key, Modifiers, Pos2, Rect, RichText, Sense, Shape, Stroke, StrokeKind, Vec2,
@@ -25,7 +25,7 @@ use crate::ipc;
 use crate::pulse;
 use crate::materials::{MaterialStore, Preset};
 use crate::materials_ui::{Notice, PresetsUi};
-use crate::model::{Checklist, ChecklistEntry, Dither, FrameShape, LayerMode, LeadKind, MachineOrigin, ObjKind, Object, PathData, Project, RasterImage, Seam, Settings, StartAnchor, StartFrom, PALETTE};
+use crate::model::{Checklist, ChecklistEntry, Dither, FrameShape, LayerMode, LeadKind, LinkedFileStamp, MachineOrigin, ObjKind, Object, PathData, Project, RasterImage, Seam, Settings, StartAnchor, StartFrom, PALETTE};
 use crate::uiutil::{self, BLUE, COOL, ICE, MIDNIGHT, PAPER, SLATE};
 
 mod arrange_ui;
@@ -241,8 +241,8 @@ pub struct App {
     wifi_pass: String,
     wifi_hostname: String,
     ipc: Option<Receiver<ipc::Msg>>,
-    link_seen: Option<(std::time::SystemTime, u64)>,
-    link_pending: Option<((std::time::SystemTime, u64), Instant)>,
+    link_seen: Option<LinkedFileStamp>,
+    link_pending: Option<(LinkedFileStamp, Instant)>,
     link_checked: Instant,
     show_test: bool,
     test: TestParams,
@@ -277,9 +277,13 @@ fn unsaved_designs_dir() -> PathBuf {
         .join("rigelcut/designs")
 }
 
-fn file_key(p: &std::path::Path) -> Option<(std::time::SystemTime, u64)> {
+fn file_key(p: &Path) -> Option<LinkedFileStamp> {
     let m = std::fs::metadata(p).ok()?;
-    Some((m.modified().ok()?, m.len()))
+    let nanos = match m.modified().ok()?.duration_since(UNIX_EPOCH) {
+        Ok(duration) => duration.as_nanos() as i128,
+        Err(error) => -(error.duration().as_nanos() as i128),
+    };
+    Some((nanos, m.len()))
 }
 
 enum SearchMsg {
@@ -627,7 +631,10 @@ impl App {
                 self.sel.clear();
                 self.note_file(&path, false);
                 self.project_path = Some(path);
-                self.link_seen = self.project.linked_file.as_deref().and_then(file_key);
+                self.link_seen = self
+                    .project
+                    .linked_file_stamp
+                    .or_else(|| self.project.linked_file.as_deref().and_then(file_key));
                 self.link_pending = None;
                 self.changed();
                 self.mark_clean();
@@ -691,23 +698,18 @@ impl App {
             project.linked_source_ids.clear();
             project.linked_file = Some(watch.clone());
         }
-        let seen = file_key(&watch);
-        if self.import_link(project, &from) {
-            self.link_seen = seen;
-            self.link_pending = None;
-            if watch.exists() {
-                self.note_file(&watch, false);
-            }
+        if self.import_link(project, &from) && watch.exists() {
+            self.note_file(&watch, false);
         }
     }
 
-    fn reload_link(&mut self, content: &std::path::Path) {
+    fn reload_link(&mut self, content: &Path) {
         self.import_link(self.project.clone(), content);
     }
 
     /// Replace the linked objects with a fresh import of `content`, keeping the
     /// per-object placement applied in RigelCut and the layer settings (by colour and SVG paint mode).
-    fn import_link(&mut self, mut project: Project, content: &std::path::Path) -> bool {
+    fn import_link(&mut self, mut project: Project, content: &Path) -> bool {
         let placements: HashMap<_, _> = project
             .objects
             .iter()
@@ -751,6 +753,7 @@ impl App {
         project.objects.retain(|o| o.link_base.is_none());
         let first_imported = project.objects.len();
         let resources_dir = project.linked_file.as_deref().unwrap_or(content).parent().map(std::path::Path::to_path_buf);
+        let stamp = project.linked_file.as_deref().and_then(file_key);
         match import::import_svg_with_source_ids(&mut project, content, resources_dir.as_deref(), self.settings.curve_tolerance) {
             Ok(source_ids) => {
                 for (o, (_, source_id)) in project.objects[first_imported..].iter_mut().zip(&source_ids) {
@@ -767,7 +770,10 @@ impl App {
                 let count = source_ids.len();
                 let ids_set: BTreeSet<u64> = source_ids.iter().map(|(id, _)| *id).collect();
                 project.linked_source_ids = source_ids;
+                project.linked_file_stamp = stamp;
                 let before = std::mem::replace(&mut self.project, project);
+                self.link_seen = stamp;
+                self.link_pending = None;
                 self.record_edit(before);
                 self.sel.retain(|i| self.project.objects.iter().any(|o| o.id == *i));
                 if was_selected || !had_linked {
@@ -792,6 +798,7 @@ impl App {
             o.link_base = None;
         }
         self.project.linked_source_ids.clear();
+        self.project.linked_file_stamp = None;
         self.link_seen = None;
         self.link_pending = None;
         self.info("Unlinked: objects are now independent of the SVG file");
@@ -888,12 +895,9 @@ impl App {
             }
             project.linked_source_ids.clear();
             project.linked_file = Some(path.clone());
-            let seen = file_key(&path);
             if !self.import_link(project, &path) {
                 return;
             }
-            self.link_seen = seen;
-            self.link_pending = None;
         }
         self.info(format!("Opened {} in Inkscape – save there (Ctrl+S) and it reloads here", path.display()));
     }
@@ -4328,6 +4332,102 @@ mod tests {
     fn write_linked_pair(path: &Path, shapes: &str) {
         let svg = format!(r#"<svg xmlns="http://www.w3.org/2000/svg" width="160" height="100">{shapes}</svg>"#);
         std::fs::write(path, svg).unwrap();
+    }
+
+    fn poll_settled_link(app: &mut App) {
+        let ctx = egui::Context::default();
+        let elapsed = std::time::Duration::from_secs(1);
+        app.link_checked = Instant::now() - elapsed;
+        app.watch_link(&ctx);
+        if let Some((_, since)) = &mut app.link_pending {
+            *since -= elapsed;
+        }
+        app.link_checked -= elapsed;
+        app.watch_link(&ctx);
+    }
+
+    #[test]
+    fn reopening_project_reloads_offline_svg_edits() {
+        let mut app = headless_app();
+        app.settings_load_failed = true;
+        let svg = linked_pair(
+            &mut app,
+            "offline-edit",
+            r#"<rect id="first" x="10" y="20" width="15" height="15"/><rect id="second" x="60" y="20" width="15" height="15"/>"#,
+        );
+        let rcut = svg.with_extension(Project::EXTENSION);
+        let moved = Affine::translate(12.0, 7.0);
+        app.sel = BTreeSet::from([app.project.objects[1].id]);
+        app.transform_selection(moved);
+        let layer = app.project.objects[1].layer;
+        app.project.layer_mut(layer).unwrap().speed = 1234.0;
+        assert!(app.save_project_to(rcut.clone()));
+        let saved_bounds = app.project.objects[1].bbox();
+        let ctx = egui::Context::default();
+        app.request_transition(&ctx, PendingUnsaved::New);
+        write_linked_pair(
+            &svg,
+            r#"<rect id="first" x="10" y="20" width="15" height="15"/><rect id="second" x="60" y="20" width="35" height="15"/><circle id="new" cx="120" cy="45" r="5"/>"#,
+        );
+        app.open_any(rcut.clone());
+        poll_settled_link(&mut app);
+        std::fs::remove_file(svg).unwrap();
+        std::fs::remove_file(rcut).unwrap();
+
+        assert_eq!(app.project.objects.len(), 3, "reopen must pick up the new SVG object");
+        assert_ne!(app.project.objects[1].bbox(), saved_bounds);
+        assert_eq!(app.project.objects[1].transform, moved);
+        assert_eq!(app.project.layer(app.project.objects[1].layer).unwrap().speed, 1234.0);
+        assert!(app.is_dirty());
+    }
+
+    #[test]
+    fn reopening_project_leaves_an_unchanged_svg_clean() {
+        let mut app = headless_app();
+        app.settings_load_failed = true;
+        let svg = linked_pair(
+            &mut app,
+            "unchanged",
+            r#"<rect x="10" y="20" width="15" height="15"/><rect x="60" y="20" width="15" height="15"/>"#,
+        );
+        let rcut = svg.with_extension(Project::EXTENSION);
+        assert!(app.save_project_to(rcut.clone()));
+        let next_id = app.project.next_id;
+        app.open_any(rcut.clone());
+        poll_settled_link(&mut app);
+        std::fs::remove_file(svg).unwrap();
+        std::fs::remove_file(rcut).unwrap();
+
+        assert_eq!(app.project.next_id, next_id);
+        assert!(app.undo.is_empty());
+        assert!(!app.is_dirty());
+    }
+
+    #[test]
+    fn reopening_project_without_a_stamp_keeps_deleted_svg_objects_removed() {
+        let mut app = headless_app();
+        app.settings_load_failed = true;
+        let svg = linked_pair(
+            &mut app,
+            "legacy-deleted",
+            r#"<rect x="10" y="20" width="15" height="15"/><rect x="60" y="20" width="15" height="15"/>"#,
+        );
+        let rcut = svg.with_extension(Project::EXTENSION);
+        app.sel = BTreeSet::from([app.project.objects[1].id]);
+        app.delete_selection();
+        app.project.linked_file_stamp = None;
+        assert!(app.save_project_to(rcut.clone()));
+        let next_id = app.project.next_id;
+        app.open_any(rcut.clone());
+        poll_settled_link(&mut app);
+        std::fs::remove_file(svg).unwrap();
+        std::fs::remove_file(rcut).unwrap();
+
+        assert_eq!(app.project.objects.len(), 1);
+        assert_eq!(app.project.next_id, next_id);
+        assert!(app.project.linked_file_stamp.is_none());
+        assert!(app.undo.is_empty());
+        assert!(!app.is_dirty());
     }
 
     #[test]

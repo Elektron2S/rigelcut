@@ -407,6 +407,8 @@ impl Object {
     }
 }
 
+pub type LinkedFileStamp = (i128, u64);
+
 #[derive(Clone, Debug, Default, Serialize, Deserialize)]
 pub struct Project {
     pub layers: Vec<Layer>,
@@ -415,6 +417,9 @@ pub struct Project {
     /// SVG file that is live-linked (edited in Inkscape, reloaded on save).
     #[serde(default)]
     pub linked_file: Option<std::path::PathBuf>,
+    /// Modification time (Unix nanoseconds) and size at the last successful linked import.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub linked_file_stamp: Option<LinkedFileStamp>,
     /// Objects from the last linked import in source order, with SVG IDs when available.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub linked_source_ids: Vec<(u64, Option<String>)>,
