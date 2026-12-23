@@ -755,7 +755,7 @@ impl App {
         let resources_dir = project.linked_file.as_deref().unwrap_or(content).parent().map(std::path::Path::to_path_buf);
         let stamp = project.linked_file.as_deref().and_then(file_key);
         match import::import_svg_with_source_ids(&mut project, content, resources_dir.as_deref(), self.settings.curve_tolerance) {
-            Ok(source_ids) => {
+            Ok((source_ids, report)) => {
                 for (o, (_, source_id)) in project.objects[first_imported..].iter_mut().zip(&source_ids) {
                     let key = if legacy_order { None } else { source_id.as_deref() };
                     let placement = by_source
@@ -780,7 +780,12 @@ impl App {
                     self.sel.extend(ids_set);
                 }
                 let name = self.project.linked_file.as_ref().and_then(|p| p.file_name()).map(|f| f.to_string_lossy().into_owned()).unwrap_or_default();
-                self.info(format!("{} {name} ({count} objects)", if had_linked { "Reloaded" } else { "Linked" }));
+                let mut message = format!("{} {name} ({count} objects)", if had_linked { "Reloaded" } else { "Linked" });
+                if let Some(note) = report.notice() {
+                    message.push_str("; ");
+                    message.push_str(&note);
+                }
+                self.info(message);
                 true
             }
             Err(e) => {
@@ -4437,6 +4442,23 @@ mod tests {
         assert!(app.project.linked_file_stamp.is_none());
         assert!(app.undo.is_empty());
         assert!(!app.is_dirty());
+    }
+
+    #[test]
+    fn svg_import_and_reload_keep_missing_image_warning_in_status() {
+        let mut app = headless_app();
+        app.settings_load_failed = true;
+        let path = std::env::temp_dir().join(format!("rigelcut-link-missing-image-{}.svg", std::process::id()));
+        write_linked_pair(&path, r#"<rect width="30" height="40"/><image href="rigelcut-missing-linked.png" width="30" height="40"/>"#);
+        app.import(path.clone());
+        let (message, is_error, _) = app.message.as_ref().unwrap();
+        assert!(!is_error && message.starts_with("Linked") && message.contains("rigelcut-missing-linked.png"), "{message}");
+        assert_eq!(app.project.objects.len(), 1);
+
+        app.reload_link(&path);
+        let (message, is_error, _) = app.message.as_ref().unwrap();
+        assert!(!is_error && message.starts_with("Reloaded") && message.contains("rigelcut-missing-linked.png"), "{message}");
+        std::fs::remove_file(path).unwrap();
     }
 
     #[test]
