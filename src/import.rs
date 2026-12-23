@@ -775,7 +775,7 @@ mod tests {
     }
 
     #[test]
-    fn svg_nonzero_fill_cancels_opposing_edges_but_keeps_layer_parity() {
+    fn svg_nonzero_fill_cancels_opposing_edges_and_unions_separate_objects() {
         use crate::gcode::{JobOptions, generate, interpret};
         use crate::model::Settings;
 
@@ -791,7 +791,7 @@ mod tests {
         assert_eq!(
             burn(r#"<path d="M 5 5 H 25 V 25 H 5 Z M 10 10 H 20 V 20 H 10 Z"/>
                     <path fill-rule="evenodd" d="M 10 10 H 20 V 20 H 10 Z"/>"#),
-            300.0
+            400.0
         );
     }
 

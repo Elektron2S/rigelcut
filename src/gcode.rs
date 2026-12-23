@@ -1539,7 +1539,7 @@ fn scan_x(polys: &[Vec<P>], y: f64, xs: &mut Vec<f64>) {
     for poly in polys {
         xs.extend(scan_edges(poly, y).map(|(a, b)| edge_x(a, b, y)));
     }
-    xs.sort_by(|a, b| a.partial_cmp(b).unwrap());
+    xs.sort_by(f64::total_cmp);
 }
 
 fn polygon_edges(poly: &[P]) -> impl Iterator<Item = (P, P)> + '_ {
@@ -1558,12 +1558,13 @@ fn edge_x(a: P, b: P, y: f64) -> f64 {
 
 struct FillContour {
     pts: Vec<P>,
-    winding_group: Option<usize>,
+    object: usize,
+    nonzero_fill: bool,
 }
 
 impl FillContour {
     fn contains(&self, p: P) -> bool {
-        if self.winding_group.is_none() {
+        if !self.nonzero_fill {
             return point_in_polygon(p, &self.pts);
         }
         scan_edges(&self.pts, p.y)
@@ -1574,42 +1575,71 @@ impl FillContour {
     }
 }
 
-type WindingCrossing = (usize, f64, i32);
-
 fn winding_crossing(a: P, b: P, y: f64) -> (f64, i32) {
     // Interpolate shared edges in the same direction so opposing
     // crossings land on exactly the same x.
     if a.y < b.y { (edge_x(a, b, y), 1) } else { (edge_x(b, a, y), -1) }
 }
 
-fn scan_fill_x(polys: &[FillContour], y: f64, xs: &mut Vec<f64>, crossings: &mut Vec<WindingCrossing>) {
-    xs.clear();
-    crossings.clear();
-    for poly in polys {
-        let edges = scan_edges(&poly.pts, y);
-        if let Some(group) = poly.winding_group {
-            crossings.extend(edges.map(|(a, b)| {
-                let (x, delta) = winding_crossing(a, b, y);
-                (group, x, delta)
-            }));
-        } else {
-            xs.extend(edges.map(|(a, b)| edge_x(a, b, y)));
-        }
-    }
-    crossings.sort_unstable_by(|a, b| a.0.cmp(&b.0).then_with(|| a.1.total_cmp(&b.1)));
-    // Resolve winding within each SVG object, then use its filled boundaries
-    // as parity crossings so separate objects retain the layer's even-odd composition.
-    for group in crossings.chunk_by(|a, b| a.0 == b.0) {
-        let mut winding = 0;
-        for at_x in group.chunk_by(|a, b| a.1 == b.1) {
-            let next = winding + at_x.iter().map(|c| c.2).sum::<i32>();
-            if (winding == 0) != (next == 0) {
-                xs.push(at_x[0].1);
+/// Filled scanline spans at height `y`: apply each object's fill rule
+/// (nonzero or even-odd), then union the resulting spans across objects.
+fn scan_fill_spans(
+    polys: &[FillContour],
+    y: f64,
+    xs: &mut Vec<f64>,
+    crossings: &mut Vec<(f64, i32)>,
+    segs: &mut Vec<(f64, f64)>,
+) {
+    debug_assert!(polys.is_sorted_by_key(|c| c.object));
+    segs.clear();
+    for obj in polys.chunk_by(|a, b| a.object == b.object) {
+        xs.clear();
+        if obj[0].nonzero_fill {
+            crossings.clear();
+            for poly in obj {
+                crossings.extend(scan_edges(&poly.pts, y).map(|(a, b)| winding_crossing(a, b, y)));
             }
-            winding = next;
+            if crossings.len() < 2 {
+                continue;
+            }
+            crossings.sort_unstable_by(|a, b| a.0.total_cmp(&b.0));
+            let mut winding = 0;
+            for at_x in crossings.chunk_by(|a, b| a.0 == b.0) {
+                let next = winding + at_x.iter().map(|c| c.1).sum::<i32>();
+                if (winding == 0) != (next == 0) {
+                    xs.push(at_x[0].0);
+                }
+                winding = next;
+            }
+        } else {
+            for poly in obj {
+                xs.extend(scan_edges(&poly.pts, y).map(|(a, b)| edge_x(a, b, y)));
+            }
+            if xs.len() < 2 {
+                continue;
+            }
+            xs.sort_by(f64::total_cmp);
+        }
+        for c in xs.as_chunks::<2>().0 {
+            if c[1] - c[0] > 1e-6 {
+                segs.push((c[0], c[1]));
+            }
         }
     }
-    xs.sort_by(|a, b| a.partial_cmp(b).unwrap());
+    if segs.len() > 1 {
+        segs.sort_by(|a, b| a.0.total_cmp(&b.0).then_with(|| a.1.total_cmp(&b.1)));
+        let mut write = 0;
+        for i in 1..segs.len() {
+            let (a, b) = segs[i];
+            if a <= segs[write].1 + 1e-6 {
+                segs[write].1 = segs[write].1.max(b);
+            } else {
+                write += 1;
+                segs[write] = (a, b);
+            }
+        }
+        segs.truncate(write + 1);
+    }
 }
 
 /// Rotation used by an angled fill pass: points are turned by `-angle` around `c` into
@@ -1824,10 +1854,11 @@ fn emit_fill(e: &mut Emitter, layer: &Layer, objs: &[&Object]) {
     let polys: Vec<_> = objs
         .iter()
         .enumerate()
-        .flat_map(|(i, o)| {
+        .flat_map(|(object, o)| {
             o.world_paths().into_iter().filter(|p| p.pts.len() >= 3).map(move |p| FillContour {
                 pts: p.pts,
-                winding_group: o.nonzero_fill.then_some(i),
+                object,
+                nonzero_fill: o.nonzero_fill,
             })
         })
         .collect();
@@ -1870,10 +1901,14 @@ fn emit_fill_angle(e: &mut Emitter, layer: &Layer, polys: &[FillContour], bb: &B
     match ScanFrame::new(angle, bb.center()) {
         None => fill_pass(e, layer, polys, bb, None, progress),
         Some(f) => {
-            let rp: Vec<_> = polys.iter().map(|p| FillContour {
-                pts: p.pts.iter().map(|q| f.to_scan(*q)).collect(),
-                winding_group: p.winding_group,
-            }).collect();
+            let rp: Vec<_> = polys
+                .iter()
+                .map(|p| FillContour {
+                    pts: p.pts.iter().map(|q| f.to_scan(*q)).collect(),
+                    object: p.object,
+                    nonzero_fill: p.nonzero_fill,
+                })
+                .collect();
             let rbb = BBox::of_points(rp.iter().flat_map(|p| &p.pts));
             fill_pass(e, layer, &rp, &rbb, Some(f), progress);
         }
@@ -1892,41 +1927,39 @@ fn fill_pass(e: &mut Emitter, layer: &Layer, polys: &[FillContour], bb: &BBox, f
     let s = e.power_s(layer.power);
     let mut xs = Vec::new();
     let mut crossings = Vec::new();
+    let mut segs = Vec::new();
     let mut row = 0usize;
     let mut y = bb.min.y + step * 0.5;
     while y < bb.max.y {
         if !e.tick(progress(((y - bb.min.y) / bb.height().max(1e-9)) as f32)) {
             return;
         }
-        scan_fill_x(polys, y, &mut xs, &mut crossings);
-        if xs.len() >= 2 {
-            let mut segs: Vec<(f64, f64)> = xs.as_chunks::<2>().0.iter().map(|c| (c[0], c[1])).filter(|(a, b)| b - a > 1e-6).collect();
-            if !segs.is_empty() {
-                let rev = layer.bidirectional && row % 2 == 1;
-                if rev {
-                    segs.reverse();
-                    for s in &mut segs {
-                        *s = (s.1, s.0);
-                    }
+        scan_fill_spans(polys, y, &mut xs, &mut crossings, &mut segs);
+        if !segs.is_empty() {
+            let rev = layer.bidirectional && row % 2 == 1;
+            if rev {
+                segs.reverse();
+                for seg in &mut segs {
+                    *seg = (seg.1, seg.0);
                 }
-                let dir = if rev { -1.0 } else { 1.0 };
-                for span in split_spans(&segs, |g| e.rapid_pays(layer, g), |s| s.0, |s| s.1) {
-                    let first = span[0].0;
-                    let last = span.last().unwrap().1;
-                    e.rapid(w(first - dir * layer.overscan, y));
-                    if layer.overscan > 0.0 {
-                        e.cut(w(first, y), 0, layer.speed);
-                    }
-                    for (a, b) in span {
-                        e.cut(w(*a, y), 0, layer.speed);
-                        e.cut(w(*b, y), s, layer.speed);
-                    }
-                    if layer.overscan > 0.0 {
-                        e.cut(w(last + dir * layer.overscan, y), 0, layer.speed);
-                    }
-                }
-                row += 1;
             }
+            let dir = if rev { -1.0 } else { 1.0 };
+            for span in split_spans(&segs, |g| e.rapid_pays(layer, g), |s| s.0, |s| s.1) {
+                let first = span[0].0;
+                let last = span.last().unwrap().1;
+                e.rapid(w(first - dir * layer.overscan, y));
+                if layer.overscan > 0.0 {
+                    e.cut(w(first, y), 0, layer.speed);
+                }
+                for (a, b) in span {
+                    e.cut(w(*a, y), 0, layer.speed);
+                    e.cut(w(*b, y), s, layer.speed);
+                }
+                if layer.overscan > 0.0 {
+                    e.cut(w(last + dir * layer.overscan, y), 0, layer.speed);
+                }
+            }
+            row += 1;
         }
         y += step;
     }
@@ -2849,7 +2882,7 @@ mod tests {
             rect(3.0, 0.0, 2.0, 12.0),
             rect(0.0, 8.0, 12.0, 2.0),
         ];
-        let contours = paths.into_iter().map(|p| FillContour { pts: p.pts, winding_group: None }).collect();
+        let contours = paths.into_iter().map(|p| FillContour { pts: p.pts, object: 0, nonzero_fill: false }).collect();
         let groups = fill_components(contours);
         assert_eq!(groups.iter().map(|(_, polys)| polys.len()).collect::<Vec<_>>(), [3, 1]);
     }
@@ -2868,7 +2901,7 @@ mod tests {
         ];
         let expected: [(BBox, Vec<Vec<P>>); 5] = [&[0, 2, 4][..], &[1, 5], &[3], &[6], &[7]]
             .map(|ids| (BBox::of_points(ids.iter().flat_map(|&i| &polys[i])), ids.iter().map(|&i| polys[i].clone()).collect()));
-        let contours = polys.into_iter().map(|pts| FillContour { pts, winding_group: None }).collect();
+        let contours = polys.into_iter().map(|pts| FillContour { pts, object: 0, nonzero_fill: false }).collect();
         let groups: Vec<_> = fill_components(contours)
             .into_iter()
             .map(|(bb, group)| (bb, group.into_iter().map(|p| p.pts).collect::<Vec<_>>()))
@@ -2975,7 +3008,7 @@ mod tests {
             let mut grouping = Vec::new();
             let mut emission = Vec::new();
             for _ in 0..7 {
-                let input = polys.iter().map(|pts| FillContour { pts: pts.clone(), winding_group: None }).collect();
+                let input = polys.iter().map(|pts| FillContour { pts: pts.clone(), object: 0, nonzero_fill: false }).collect();
                 let t = Instant::now();
                 let groups = black_box(fill_components(black_box(input)));
                 grouping.push(t.elapsed());
@@ -2995,6 +3028,97 @@ mod tests {
                 grouping[3], grouping[6], emission[3], emission[6]
             );
         }
+    }
+
+    #[test]
+    fn fill_unions_overlapping_same_color_svg_shapes() {
+        let svg = r##"<svg xmlns="http://www.w3.org/2000/svg" width="30mm" height="20mm" viewBox="0 0 30 20">
+            <rect x="5" y="5" width="10" height="10" fill="#000000"/>
+            <rect x="10" y="5" width="10" height="10" fill="#000000"/>
+        </svg>"##;
+        let mut p = Project::default();
+        crate::import::import_svg_str(&mut p, svg, Settings::default().curve_tolerance).unwrap();
+        let (_, segs, stats) = run(&p, &Settings::default());
+        assert!((stats.cut_mm - 1500.0).abs() < 1e-6, "expected 1500 mm union burn, got {}", stats.cut_mm);
+        let burn = burn_segs(&segs);
+        assert_eq!(burn.len(), 100);
+        for seg in burn {
+            let (lo, hi) = (seg.a.x.min(seg.b.x), seg.a.x.max(seg.b.x));
+            assert!((lo - 5.0).abs() < 1e-3 && (hi - 20.0).abs() < 1e-3, "{seg:?}");
+        }
+    }
+
+    #[test]
+    fn fill_unions_nested_and_partial_overlaps_while_preserving_object_holes() {
+        // Nested + triple-overlapping separate objects stay solid.
+        let mut p = Project::default();
+        let mut l = Layer::with_mode(0, [0, 0, 0], LayerMode::Fill);
+        l.interval = 1.0;
+        p.layers.push(l);
+        for (id, r) in [(1, rect(0.0, 0.0, 30.0, 30.0)), (2, rect(5.0, 5.0, 20.0, 20.0)), (3, rect(10.0, 10.0, 10.0, 10.0))] {
+            p.objects.push(Object { id, layer: 0, transform: Affine::IDENTITY, kind: ObjKind::Vector(vec![r]), nonzero_fill: false, link_base: None });
+        }
+        let (_, _, stats) = run(&p, &Settings::default());
+        assert!((stats.cut_mm - 900.0).abs() < 1e-6, "nested/triple overlap: {}", stats.cut_mm);
+
+        // Object 1 has a hole; object 2 overlaps part of object 1 and part of its hole.
+        p.objects.clear();
+        p.objects.push(Object {
+            id: 1,
+            layer: 0,
+            transform: Affine::IDENTITY,
+            kind: ObjKind::Vector(vec![rect(0.0, 0.0, 40.0, 40.0), rect(10.0, 10.0, 20.0, 20.0)]),
+            nonzero_fill: false,
+            link_base: None,
+        });
+        p.objects.push(Object {
+            id: 2,
+            layer: 0,
+            transform: Affine::IDENTITY,
+            kind: ObjKind::Vector(vec![rect(20.0, 0.0, 30.0, 40.0)]),
+            nonzero_fill: false,
+            link_base: None,
+        });
+        let (_, segs, stats) = run(&p, &Settings::default());
+        assert!((stats.cut_mm - 1800.0).abs() < 1e-6, "hole + overlapping object: {}", stats.cut_mm);
+        for seg in burn_segs(&segs).into_iter().filter(|seg| seg.a.y > 10.0 && seg.a.y < 30.0) {
+            let (lo, hi) = (seg.a.x.min(seg.b.x), seg.a.x.max(seg.b.x));
+            assert!(hi <= 10.0 + 1e-6 || lo >= 20.0 - 1e-6, "burned uncovered hole: {seg:?}");
+        }
+    }
+
+    #[test]
+    fn fill_unions_overlapping_objects_with_fill_individually_and_touching_angled_edges() {
+        let mut p = Project::default();
+        let mut l = Layer::with_mode(0, [0, 0, 0], LayerMode::Fill);
+        l.interval = 1.0;
+        l.fill_individually = true;
+        p.layers.push(l);
+        for (id, r) in [(1, rect(100.0, 0.0, 20.0, 20.0)), (2, rect(0.0, 0.0, 20.0, 20.0)), (3, rect(10.0, 0.0, 20.0, 20.0))] {
+            p.objects.push(Object { id, layer: 0, transform: Affine::IDENTITY, kind: ObjKind::Vector(vec![r]), nonzero_fill: false, link_base: None });
+        }
+        let (_, segs, stats) = run(&p, &Settings::default());
+        assert!((stats.cut_mm - 1000.0).abs() < 1e-6, "fill_individually overlap: {}", stats.cut_mm);
+        let burn = burn_segs(&segs);
+        assert_eq!(burn.len(), 40);
+        for (i, seg) in burn.iter().enumerate() {
+            let (lo, hi) = if i < 20 { (0.0, 30.0) } else { (100.0, 120.0) };
+            assert!((seg.a.x.min(seg.b.x) - lo).abs() < 1e-3 && (seg.a.x.max(seg.b.x) - hi).abs() < 1e-3, "{i}: {seg:?}");
+        }
+
+        // Adjacent touching objects rotated by 45 degrees merge cleanly without a seam gap.
+        let mut q = Project::default();
+        let mut l = Layer::with_mode(0, [0, 0, 0], LayerMode::Fill);
+        l.interval = 1.0;
+        l.scan_angle = 45.0;
+        q.layers.push(l);
+        q.objects.push(Object { id: 1, layer: 0, transform: Affine::IDENTITY, kind: ObjKind::Vector(vec![rect(0.0, 0.0, 10.0, 10.0)]), nonzero_fill: false, link_base: None });
+        q.objects.push(Object { id: 2, layer: 0, transform: Affine::IDENTITY, kind: ObjKind::Vector(vec![rect(10.0, 0.0, 10.0, 10.0)]), nonzero_fill: false, link_base: None });
+        let (_, segs, stats) = run(&q, &Settings::default());
+        assert!((stats.cut_mm - 200.0).abs() < 5.0, "touching 45 deg: {}", stats.cut_mm);
+        // Each scanline crossing the convex 20x10 rectangle should produce at most one burn segment.
+        let burn = burn_segs(&segs);
+        assert!(burn.len() <= 22, "expected merged spans across shared edge, got {} segments", burn.len());
     }
 
     #[test]
