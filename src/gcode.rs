@@ -1816,21 +1816,27 @@ fn emit_images(e: &mut Emitter, layer: &Layer, objs: &[&Object]) {
             // darkness 0..1 per cell, row-by-row with Floyd-Steinberg error rows
             let mut cur = vec![0f32; cols];
             let mut next = vec![0f32; cols];
-            let sample_row = |r: usize, buf: &mut [f32]| {
+            let mut cur_mask = vec![false; cols];
+            let mut next_mask = vec![false; cols];
+            let sample_row = |r: usize, buf: &mut [f32], mask: &mut [bool]| {
                 let y = bb.min.y + (r as f64 + 0.5) * step;
-                for (c, v) in buf.iter_mut().enumerate() {
+                for (c, (v, m)) in buf.iter_mut().zip(mask.iter_mut()).enumerate() {
                     let x = bb.min.x + (c as f64 + 0.5) * step;
                     let uv = inv.apply(P::new(x, y));
-                    *v = match img.sample(uv.x, uv.y) {
-                        Some(l) => {
-                            let d = 1.0 - l as f32 / 255.0;
-                            if layer.invert { 1.0 - d } else { d }
+                    match img.sample_luma_alpha(uv.x, uv.y) {
+                        Some((l, a)) if a > 0 => {
+                            let d = if layer.invert { l } else { 255 - l } as f32 / 255.0;
+                            *v = d * (a as f32 / 255.0);
+                            *m = true;
                         }
-                        None => 0.0,
-                    };
+                        _ => {
+                            *v = 0.0;
+                            *m = false;
+                        }
+                    }
                 }
             };
-            sample_row(0, &mut cur);
+            sample_row(0, &mut cur, &mut cur_mask);
             let mut svals = vec![0i64; cols];
             let mut clip_xs = Vec::new();
             let mut out_row = 0usize;
@@ -1839,21 +1845,21 @@ fn emit_images(e: &mut Emitter, layer: &Layer, objs: &[&Object]) {
                     return;
                 }
                 if r + 1 < rows {
-                    sample_row(r + 1, &mut next);
+                    sample_row(r + 1, &mut next, &mut next_mask);
                 }
                 // quantise row r
                 let rev_scan = layer.bidirectional && out_row % 2 == 1;
                 match layer.dither {
                     Dither::Threshold => {
-                        let t = 1.0 - layer.threshold as f32 / 255.0;
+                        let t = (255 - layer.threshold) as f32 / 255.0;
                         for c in 0..cols {
-                            svals[c] = if cur[c] > t && cur[c] > 0.0 { smax } else { 0 };
+                            svals[c] = if cur_mask[c] && cur[c] > t && cur[c] > 0.0 { smax } else { 0 };
                         }
                     }
                     Dither::Grayscale => {
                         for c in 0..cols {
                             let d = cur[c].clamp(0.0, 1.0) as f64;
-                            svals[c] = if d < 0.02 { 0 } else { (smin as f64 + (smax - smin) as f64 * d).round() as i64 };
+                            svals[c] = if !cur_mask[c] || d < 0.02 { 0 } else { (smin as f64 + (smax - smin) as f64 * d).round() as i64 };
                         }
                     }
                     Dither::FloydSteinberg => {
@@ -1861,7 +1867,7 @@ fn emit_images(e: &mut Emitter, layer: &Layer, objs: &[&Object]) {
                         let order: Vec<usize> = if rev_scan { (0..cols).rev().collect() } else { (0..cols).collect() };
                         for &c in &order {
                             let old = cur[c];
-                            let new = if old >= 0.5 { 1.0 } else { 0.0 };
+                            let new = if cur_mask[c] && old >= 0.5 { 1.0 } else { 0.0 };
                             svals[c] = if new > 0.0 { smax } else { 0 };
                             let err = old - new;
                             let (fwd, back): (isize, isize) = if rev_scan { (-1, 1) } else { (1, -1) };
@@ -1928,6 +1934,7 @@ fn emit_images(e: &mut Emitter, layer: &Layer, objs: &[&Object]) {
                     out_row += usize::from(!burns.is_empty());
                 }
                 std::mem::swap(&mut cur, &mut next);
+                std::mem::swap(&mut cur_mask, &mut next_mask);
                 next.iter_mut().for_each(|v| *v = 0.0);
             }
         }
@@ -3780,6 +3787,86 @@ mod tests {
         for s in &b {
             assert!(s.a.x.min(s.b.x) >= 5.0 - 1e-9, "{s:?}");
         }
+    }
+
+    #[test]
+    fn image_invert_skips_transparent_pixels_in_all_dither_modes() {
+        // 4 columns across x=[0, 20]:
+        //   [0, 5):  transparent black (0, 0)
+        //   [5, 10): transparent white (255, 0)
+        //   [10, 15): opaque black (0, 255) -> inverted: no burn
+        //   [15, 20): opaque white (255, 255) -> inverted: full burn
+        let img = RasterImage::with_alpha(4, 1, vec![0, 255, 0, 255], vec![0, 0, 255, 255]);
+        for dither in [Dither::Threshold, Dither::Grayscale, Dither::FloydSteinberg] {
+            let p = image_project(img.clone(), (20.0, 5.0), |l| {
+                l.dither = dither;
+                l.invert = true;
+                l.interval = 0.5;
+            });
+            let g = generate(&p, &Settings::default(), &JobOptions::default());
+            let b = burns(&g);
+            assert!(!b.is_empty(), "{dither:?}: opaque white should burn when inverted");
+            for s in &b {
+                assert!(
+                    s.a.x.min(s.b.x) >= 15.0 - 1e-9,
+                    "{dither:?}: transparent or opaque-black pixel burned: {s:?}"
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn image_invert_scales_semi_transparent_pixels_by_alpha() {
+        // Left half: semi-transparent white (luma=255, alpha=128)
+        // Right half: semi-transparent black (luma=0, alpha=128)
+        let img = RasterImage::with_alpha(2, 1, vec![255, 0], vec![128, 128]);
+
+        // Inverted: semi-transparent white burns at ~half power; semi-transparent black does not burn.
+        let p_inv = image_project(img.clone(), (10.0, 5.0), |l| {
+            l.dither = Dither::Grayscale;
+            l.invert = true;
+            l.bidirectional = false;
+        });
+        let b_inv = burns(&generate(&p_inv, &Settings::default(), &JobOptions::default()));
+        assert!(!b_inv.is_empty());
+        for s in &b_inv {
+            assert!(s.a.x.max(s.b.x) <= 5.0 + 1e-9, "semi-transparent black should not burn when inverted: {s:?}");
+            assert_eq!(s.s, Some(175), "semi-transparent white should burn at ~half power: {s:?}");
+        }
+
+        // Non-inverted: semi-transparent black burns at ~half power; semi-transparent white does not burn.
+        let p_norm = image_project(img, (10.0, 5.0), |l| {
+            l.dither = Dither::Grayscale;
+            l.invert = false;
+            l.bidirectional = false;
+        });
+        let b_norm = burns(&generate(&p_norm, &Settings::default(), &JobOptions::default()));
+        assert!(!b_norm.is_empty());
+        for s in &b_norm {
+            assert!(s.a.x.min(s.b.x) >= 5.0 - 1e-9, "semi-transparent white should not burn: {s:?}");
+            assert_eq!(s.s, Some(175), "semi-transparent black should burn at ~half power: {s:?}");
+        }
+    }
+
+    #[test]
+    fn image_threshold_exact_cutoff_with_alpha_does_not_burn() {
+        // At threshold 128, darkness cutoff is 127/255: black at alpha 127 (non-inverted)
+        // and white at alpha 127 (inverted) both sit exactly on the cutoff and must not burn.
+        let black = RasterImage::with_alpha(1, 1, vec![0], vec![127]);
+        let p = image_project(black, (5.0, 5.0), |l| {
+            l.dither = Dither::Threshold;
+            l.threshold = 128;
+            l.invert = false;
+        });
+        assert!(burns(&generate(&p, &Settings::default(), &JobOptions::default())).is_empty());
+
+        let white = RasterImage::with_alpha(1, 1, vec![255], vec![127]);
+        let p_inv = image_project(white, (5.0, 5.0), |l| {
+            l.dither = Dither::Threshold;
+            l.threshold = 128;
+            l.invert = true;
+        });
+        assert!(burns(&generate(&p_inv, &Settings::default(), &JobOptions::default())).is_empty());
     }
 
     #[test]
