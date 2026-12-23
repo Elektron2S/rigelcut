@@ -1337,6 +1337,10 @@ impl App {
     }
 
     fn prepare_start(&mut self) {
+        if !self.machine.can_start_job() {
+            self.error("Job not started – connect and wait for the controller to report Idle");
+            return;
+        }
         let bb = self.project.output_bbox();
         if bb.is_empty() {
             self.error("Nothing to burn (no output layers with objects)");
@@ -1352,17 +1356,14 @@ impl App {
 
     fn confirm_start(&mut self, out: GenOutput, offset: P) {
         // Generation can take a while: re-check that we can still start.
-        if !self.connected() || self.busy() {
-            self.error("Job not started – the controller disconnected or is busy");
+        if !self.machine.can_start_job() {
+            self.error("Job not started – connect and wait for the controller to report Idle");
             return;
         }
         let GenOutput { gcode: g, stats, notices, .. } = out;
         let mut warnings = Vec::new();
         if let Some(warning) = start_bed_warning(&stats, &self.bed_bbox()) {
             warnings.push(warning);
-        }
-        if self.machine.is_alarm() {
-            warnings.push("Controller is in ALARM state – home ($H) or unlock ($X) first.".into());
         }
         warnings.extend(notices.iter().map(ToString::to_string));
         let checklist = self.machine.start_checklist(&self.settings.checklist, self.project.air_assist_layer().as_deref());
@@ -1375,8 +1376,8 @@ impl App {
     }
 
     fn start_job(&mut self, p: PendingStart) {
-        if !self.connected() || self.busy() {
-            self.error("Job not started – the controller disconnected or is busy");
+        if !self.machine.can_start_job() {
+            self.error("Job not started – connect and wait for the controller to report Idle");
             return;
         }
         if p.rev != self.rev {
@@ -1413,6 +1414,10 @@ impl App {
     }
 
     fn frame(&mut self) {
+        if !self.machine.can_start_job() {
+            self.error("Frame not started – connect and wait for the controller to report Idle");
+            return;
+        }
         let bb = self.project.output_bbox();
         if bb.is_empty() {
             self.error("Nothing to frame");
@@ -2381,6 +2386,7 @@ impl App {
         ui.separator();
         let ok = self.connected();
         let busy = self.busy();
+        let can_start = self.machine.can_start_job();
         ui.horizontal(|ui| {
             if ui.add_enabled(ok && !busy, egui::Button::new("🏠 Home")).clicked() {
                 self.send("$H");
@@ -2388,14 +2394,14 @@ impl App {
             if ui.add_enabled(ok && !busy, egui::Button::new("🔓 Unlock")).clicked() {
                 self.send("$X");
             }
-            if ui.add_enabled(ok && !busy, egui::Button::new("⬚ Frame")).on_hover_text("Trace the job outline").clicked() {
+            if ui.add_enabled(can_start, egui::Button::new("⬚ Frame")).on_hover_text("Trace the job outline").clicked() {
                 self.frame();
             }
         });
         ui.horizontal(|ui| {
             let start = egui::Button::new(RichText::new("▶ Start").strong()).fill(Color32::from_rgb(40, 140, 60));
             let generating = self.job_gen.is_some();
-            let r = ui.add_enabled(ok && !busy && !generating, start);
+            let r = ui.add_enabled(can_start && !generating, start);
             let r = if generating { r.on_disabled_hover_text("Generating G-code…") } else { r };
             if r.clicked() {
                 self.prepare_start();
@@ -3730,6 +3736,7 @@ impl App {
 
         if self.pending_start.is_some() {
             let mut action: Option<bool> = None;
+            let can_start = self.machine.can_start_job();
             egui::Modal::new(egui::Id::unique("confirm_start")).show(ctx, |ui| {
                 let p = self.pending_start.as_mut().unwrap();
                 ui.heading("Start job?");
@@ -3757,9 +3764,11 @@ impl App {
                     }
                     ui.separator();
                 }
-                let ready = Checklist::can_start(&p.checklist, &p.ticks);
+                let ready = can_start && Checklist::can_start(&p.checklist, &p.ticks);
                 ui.horizontal(|ui| {
-                    if ui.add_enabled(ready, egui::Button::new(RichText::new("▶ Start").strong())).clicked() {
+                    let start = ui.add_enabled(ready, egui::Button::new(RichText::new("▶ Start").strong()));
+                    let start = if can_start { start } else { start.on_disabled_hover_text("Wait for the controller to report Idle") };
+                    if start.clicked() {
                         action = Some(true);
                     }
                     if ui.button("Cancel").clicked() {
@@ -4938,7 +4947,7 @@ mod tests {
         let mut app = App::with_device(egui::Context::default(), settings, MaterialStore::default(), dev, events);
         app.machine.apply_event(DevEvent::Connecting(device::SIMULATOR.into()));
         app.machine.apply_event(DevEvent::Connected("Grbl 1.1f".into()));
-        app.machine.apply_event(DevEvent::Status(device::Status { mpos: [10.0, 10.0, 0.0], ..device::Status::default() }));
+        app.machine.apply_event(DevEvent::Status(device::Status { state: "Idle".into(), mpos: [10.0, 10.0, 0.0], ..device::Status::default() }));
         app.create_shape(P::new(2.0, 2.0), P::new(5.0, 7.0), false);
         app.prepare_start();
         let generation = app.job_gen.take().unwrap();
@@ -5112,6 +5121,38 @@ mod tests {
     }
 
     #[test]
+    fn start_confirmation_blocks_external_jobs_until_idle() {
+        for state in ["Run", "Hold:0", "Jog", "Alarm", ""] {
+            let (mut app, commands) = prepared_start(StartFrom::Absolute);
+            let pending = app.pending_start.take().unwrap();
+            app.machine.apply_event(DevEvent::Status(device::Status { state: state.into(), ..device::Status::default() }));
+            assert!(!app.busy(), "{state:?} should not be a RigelCut job");
+            app.start_job(pending);
+            assert!(commands.try_recv().is_err(), "started a job while reporting {state:?}");
+            assert!(!app.busy());
+        }
+        let (mut app, commands) = prepared_start(StartFrom::Absolute);
+        let pending = app.pending_start.take().unwrap();
+        app.start_job(pending);
+        assert!(matches!(commands.try_recv(), Ok(DevCmd::StartJob { .. })));
+    }
+
+    #[test]
+    fn frame_blocks_external_jobs_until_idle() {
+        let (mut app, commands) = prepared_start(StartFrom::Absolute);
+        for state in ["Run", "Hold:0"] {
+            app.machine.apply_event(DevEvent::Status(device::Status { state: state.into(), ..device::Status::default() }));
+            assert!(!app.busy(), "{state} should not be a RigelCut job");
+            app.frame();
+            assert!(commands.try_recv().is_err(), "framed while reporting {state}");
+            assert!(!app.busy());
+        }
+        app.machine.apply_event(DevEvent::Status(device::Status { state: "Idle".into(), ..device::Status::default() }));
+        app.frame();
+        assert!(matches!(commands.try_recv(), Ok(DevCmd::StartJob { name, .. }) if name == "frame"));
+    }
+
+    #[test]
     fn start_confirmation_rejects_a_design_updated_by_ipc() {
         let (mut app, commands) = prepared_start(StartFrom::Absolute);
         let from = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("tests/fixtures/circles_line.svg");
@@ -5136,7 +5177,7 @@ mod tests {
             let (mut app, commands) = prepared_start(start_from);
             match status {
                 Some(mpos) => {
-                    app.machine.apply_event(DevEvent::Status(device::Status { mpos, ..device::Status::default() }));
+                    app.machine.apply_event(DevEvent::Status(device::Status { state: "Idle".into(), mpos, ..device::Status::default() }));
                 }
                 None => {
                     app.machine.apply_event(DevEvent::Rehandshaking);
