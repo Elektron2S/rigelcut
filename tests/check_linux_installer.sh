@@ -2,8 +2,9 @@
 set -euo pipefail
 
 installer=$1
-home=$(mktemp -d)
-trap 'rm -rf "$home"' EXIT
+temp_dir=$(mktemp -d)
+trap 'rm -rf "$temp_dir"' EXIT
+home="$temp_dir/home with spaces"
 export HOME=$home XDG_CONFIG_HOME="$home/.config" XDG_DATA_HOME="$home/.local/share"
 unset DISPLAY WAYLAND_DISPLAY
 mkdir -p "$HOME/.config/inkscape"
@@ -37,6 +38,7 @@ fi
 check_installed() {
   test -x "$HOME/.local/bin/rigelcut"
   test -f "$HOME/.local/share/applications/rigelcut.desktop"
+  grep -Fxq "Exec=\"$HOME/.local/bin/rigelcut\" %U" "$HOME/.local/share/applications/rigelcut.desktop"
   cmp assets/rigelcut.svg "$icons/scalable/apps/rigelcut.svg"
   if [ "$check_icon_cache" = 1 ]; then
     grep -aq 'rigelcut' "$icons/icon-theme.cache"
