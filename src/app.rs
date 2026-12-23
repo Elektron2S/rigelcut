@@ -2608,7 +2608,7 @@ impl App {
         ui.weak("Test fire at the current position. Wear laser safety glasses.");
     }
 
-    /// Send one alignment pulse (M3 S.. / G4 P.. / M5 / S0), if the machine is connected and idle.
+    /// Send one alignment pulse (see `pulse::pulse_lines`), if the machine is connected and idle.
     fn fire_pulse(&mut self) {
         let state = self.machine.state_str();
         if let Some(why) = pulse::blocked_reason(self.connected(), self.busy(), state) {
