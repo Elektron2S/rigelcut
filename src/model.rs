@@ -355,6 +355,9 @@ pub struct Object {
     pub layer: u32,
     pub transform: Affine,
     pub kind: ObjKind,
+    /// Whether Fill uses nonzero winding within this object's contours.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub nonzero_fill: bool,
     /// Set for objects that came from the linked SVG file: their transform as imported,
     /// so a reload can re-apply whatever move/scale the user did in RigelCut.
     #[serde(default)]
@@ -404,6 +407,8 @@ impl Object {
     }
 }
 
+pub type LinkedFileStamp = (i128, u64);
+
 #[derive(Clone, Debug, Default, Serialize, Deserialize)]
 pub struct Project {
     pub layers: Vec<Layer>,
@@ -412,6 +417,9 @@ pub struct Project {
     /// SVG file that is live-linked (edited in Inkscape, reloaded on save).
     #[serde(default)]
     pub linked_file: Option<std::path::PathBuf>,
+    /// Modification time (Unix nanoseconds) and size at the last successful linked import.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub linked_file_stamp: Option<LinkedFileStamp>,
     /// Objects from the last linked import in source order, with SVG IDs when available.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub linked_source_ids: Vec<(u64, Option<String>)>,
@@ -1119,7 +1127,7 @@ mod checklist_tests {
         assert!(p.air_assist_layer().is_none());
         let id = p.layer_for_color([255, 0, 0], LayerMode::Line);
         let oid = p.alloc_id();
-        p.objects.push(Object { id: oid, layer: id, transform: Affine::IDENTITY, kind: ObjKind::Vector(vec![]), link_base: None });
+        p.objects.push(Object { id: oid, layer: id, transform: Affine::IDENTITY, kind: ObjKind::Vector(vec![]), nonzero_fill: false, link_base: None });
         assert!(p.air_assist_layer().is_some());
         p.layers.iter_mut().for_each(|l| l.air_assist = false);
         assert!(p.air_assist_layer().is_none());
@@ -1135,7 +1143,7 @@ mod tests {
     }
 
     fn vec_obj(id: u64, layer: u32, transform: Affine, paths: Vec<PathData>) -> Object {
-        Object { id, layer, transform, kind: ObjKind::Vector(paths), link_base: None }
+        Object { id, layer, transform, kind: ObjKind::Vector(paths), nonzero_fill: false, link_base: None }
     }
 
     const BED: (f64, f64) = (300.0, 200.0);
@@ -1380,7 +1388,7 @@ mod tests {
         p.objects.push(vec_obj(id, 0, Affine::translate(5.0, 6.0), vec![sq(0.0, 0.0, 10.0)]));
         let id = p.alloc_id();
         let img = RasterImage::new(1, 1, vec![77]);
-        p.objects.push(Object { id, layer: 1, transform: Affine::scale(4.0, 2.0), kind: ObjKind::Image(Arc::new(img)), link_base: Some(Affine::IDENTITY) });
+        p.objects.push(Object { id, layer: 1, transform: Affine::scale(4.0, 2.0), kind: ObjKind::Image(Arc::new(img)), nonzero_fill: false, link_base: Some(Affine::IDENTITY) });
         p.linked_file = Some("/tmp/x.svg".into());
 
         let back: Project = serde_json::from_str(&serde_json::to_string(&p).unwrap()).unwrap();
@@ -1472,6 +1480,7 @@ mod tests {
             layer: 0,
             transform: Affine::rotate_deg(90.0).then_after(&Affine::scale(10.0, 4.0)),
             kind: ObjKind::Image(Arc::new(RasterImage::new(1, 1, vec![0]))),
+            nonzero_fill: false,
             link_base: None,
         };
         assert!(img.world_paths().is_empty());
@@ -1490,6 +1499,7 @@ mod tests {
                 layer: 0,
                 transform: Affine::translate(x, 0.0),
                 kind: ObjKind::Vector(vec![PathData { pts: vec![P::new(0.0, 0.0), P::new(10.0, 5.0)], closed: false }]),
+                nonzero_fill: false,
                 link_base: None,
             });
         }
@@ -1580,6 +1590,7 @@ mod persistence_tests {
                 pts: vec![P::new(0.0, 0.0), P::new(10.0, 0.0), P::new(10.0, 10.0)],
                 closed: true,
             }]),
+            nonzero_fill: false,
             link_base: None,
         });
 

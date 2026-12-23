@@ -198,13 +198,20 @@ bold "3/6  Installing the program"
 mkdir -p "$BIN_DIR" "$APP_DIR" "$ICON_DIR"
 install -m 755 "$BIN" "$BIN_DIR/rigelcut"
 install -m 644 "$SRC/assets/rigelcut.svg" "$ICON_DIR/rigelcut.svg"
+# Escape the executable for both the desktop entry string and the quoted Exec argument.
+desktop_exec="$BIN_DIR/rigelcut"
+desktop_exec=${desktop_exec//\\/\\\\\\\\}
+desktop_exec=${desktop_exec//\"/\\\\\"}
+desktop_exec=${desktop_exec//\`/\\\\\`}
+desktop_exec=${desktop_exec//\$/\\\\\$}
+desktop_exec=${desktop_exec//%/%%}
 cat > "$APP_DIR/rigelcut.desktop" <<DESK
 [Desktop Entry]
 Type=Application
 Name=RigelCut
 GenericName=Laser Cutter Control
 Comment=Laser engraving software compatible with FluidNC and GRBL
-Exec=$BIN_DIR/rigelcut %U
+Exec="$desktop_exec" %U
 Icon=rigelcut
 Terminal=false
 Categories=Graphics;Engineering;
@@ -222,6 +229,7 @@ mkdir -p "$DATA_DIR"
 install -m 755 "$SRC/install.sh" "$DATA_DIR/uninstall.sh"
 install -m 644 "$SRC/README.md" "$SRC/CONTRIBUTING.md" "$SRC/CLA.md" "$DATA_DIR/"
 install -Dm 644 "$SRC/docs/README.md" "$DATA_DIR/docs/README.md"
+install -Dm 644 -t "$DATA_DIR/docs/screenshots" "$SRC/docs/screenshots/"{workspace,toolpath-preview}.png
 install -Dm 644 "$SRC/assets/rigelcut.svg" "$DATA_DIR/assets/rigelcut.svg"
 install -m 644 "$SRC/LICENSE" "$SRC/LICENSING.md" "$SRC/THIRD_PARTY_NOTICES.md" "$DATA_DIR/"
 case ":$PATH:" in *":$BIN_DIR:"*) ;; *) warn "$BIN_DIR is not on your PATH – add it to use 'rigelcut' in a terminal (the app menu works anyway)";; esac
