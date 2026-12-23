@@ -30,6 +30,40 @@ fn malformed_export_prints_usage_to_stderr_and_exits_with_code_2() {
     assert!(output.stderr.starts_with(b"usage: rigelcut"));
 }
 
+#[test]
+fn preview_rejects_invalid_widths_and_writes_png_for_valid_width() {
+    let dir = std::env::temp_dir().join(format!("rigelcut-cli-preview-width-{}", std::process::id()));
+    fs::create_dir(&dir).expect("create preview directory");
+    let png = dir.join("preview.png");
+    let stats = png.with_extension("stats.json");
+    let fixture = Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/fixtures/nested_squares_line.svg");
+    let run = |width| {
+        Command::new(env!("CARGO_BIN_EXE_rigelcut"))
+            .arg("--preview-png")
+            .arg(&png)
+            .args(["--width", width, "--default-settings"])
+            .arg(&fixture)
+            .output()
+            .expect("run rigelcut --preview-png")
+    };
+
+    for width in ["0", "10000"] {
+        let output = run(width);
+        let stderr = String::from_utf8_lossy(&output.stderr);
+        assert_eq!(output.status.code(), Some(1), "{stderr}");
+        assert!(stderr.starts_with("error: preview --width"), "{stderr}");
+        assert!(stderr.contains(&format!("got {width}")), "{stderr}");
+        assert!(!png.exists());
+        assert!(!stats.exists());
+    }
+
+    let output = run("320");
+    assert_eq!(output.status.code(), Some(0), "{}", String::from_utf8_lossy(&output.stderr));
+    assert_eq!(image::open(&png).unwrap().width(), 320);
+    assert!(stats.is_file());
+    fs::remove_dir_all(&dir).expect("remove preview directory");
+}
+
 #[cfg(target_os = "linux")]
 #[test]
 fn corrupt_settings_fails_export_instead_of_resetting_to_defaults() {

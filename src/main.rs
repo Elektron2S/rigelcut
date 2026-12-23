@@ -172,6 +172,7 @@ fn export(out: &std::path::Path, inputs: &[std::path::PathBuf], o: &HeadlessOpts
 }
 
 fn preview(out: &std::path::Path, inputs: &[std::path::PathBuf], o: &HeadlessOpts) -> anyhow::Result<()> {
+    preview_png::validate_width(o.width)?;
     if let Some(stats) = &o.stats_json {
         check_stats_path(out, "PNG", stats, "--stats-json")?;
     }
@@ -191,7 +192,7 @@ fn preview(out: &std::path::Path, inputs: &[std::path::PathBuf], o: &HeadlessOpt
         gcode_bytes: g.len(),
     };
     let spans = preview_png::layer_spans_from_offsets(&project, &layer_offsets);
-    let img = preview_png::render(&segs, &stats, &spans, &opts);
+    let img = preview_png::render(&segs, &stats, &spans, &opts)?;
     img.save(out)?;
     let json = preview_png::stats_json(&stats, g.len(), &project, &names);
     write_stats_json(&sidecar, &json)?;
