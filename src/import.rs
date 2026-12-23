@@ -74,7 +74,7 @@ pub fn import_bitmap(project: &mut Project, path: &Path, bed: (f64, f64)) -> Res
     let layer = project.layer_for_color([0, 0, 0], LayerMode::Image);
     let id = project.alloc_id();
     let transform = Affine::translate((bed.0 - w) / 2.0, (bed.1 - h) / 2.0).then_after(&Affine::scale(w, h));
-    project.objects.push(Object { id, layer, transform, kind: ObjKind::Image(Arc::new(img)), link_base: None });
+    project.objects.push(Object { id, layer, transform, kind: ObjKind::Image(Arc::new(img)), nonzero_fill: false, link_base: None });
     project.place_new_layers(first_new);
     Ok(vec![id])
 }
@@ -297,10 +297,10 @@ fn walk_group(
                 if !p.is_visible() {
                     continue;
                 }
-                let (color, mode) = if let Some(s) = p.stroke() {
-                    (paint_color(s.paint()), LayerMode::Line)
+                let (color, mode, nonzero_fill) = if let Some(s) = p.stroke() {
+                    (paint_color(s.paint()), LayerMode::Line, false)
                 } else if let Some(f) = p.fill() {
-                    (paint_color(f.paint()), LayerMode::Fill)
+                    (paint_color(f.paint()), LayerMode::Fill, clip.is_none() && f.rule() == usvg::FillRule::NonZero)
                 } else {
                     continue;
                 };
@@ -314,7 +314,7 @@ fn walk_group(
                 }
                 let layer = project.layer_for_svg_color(color, mode, source_layer);
                 let id = project.alloc_id();
-                project.objects.push(Object { id, layer, transform: Affine::IDENTITY, kind: ObjKind::Vector(paths), link_base: None });
+                project.objects.push(Object { id, layer, transform: Affine::IDENTITY, kind: ObjKind::Vector(paths), nonzero_fill, link_base: None });
                 ids.push((id, (!p.id().is_empty()).then(|| p.id().to_owned())));
             }
             usvg::Node::Image(img) => {
@@ -344,7 +344,7 @@ fn walk_group(
                 }
                 let layer = project.layer_for_color([0, 0, 0], LayerMode::Image);
                 let id = project.alloc_id();
-                project.objects.push(Object { id, layer, transform, kind: ObjKind::Image(Arc::new(raster)), link_base: None });
+                project.objects.push(Object { id, layer, transform, kind: ObjKind::Image(Arc::new(raster)), nonzero_fill: false, link_base: None });
                 ids.push((id, (!img.id().is_empty()).then(|| img.id().to_owned())));
             }
         }
@@ -460,6 +460,90 @@ mod tests {
 
     fn page(body: &str) -> String {
         format!(r#"<svg xmlns="http://www.w3.org/2000/svg" width="100mm" height="100mm" viewBox="0 0 100 100">{body}</svg>"#)
+    }
+
+    #[test]
+    fn svg_unclipped_fill_rule_controls_burn() {
+        use crate::gcode::{JobOptions, generate, interpret};
+        use crate::model::Settings;
+
+        let settings = Settings::default();
+        let mut measured = Vec::new();
+        for (rule, inner) in [
+            (r#"fill-rule="nonzero""#, "M 10 10 H 20 V 20 H 10 Z"),
+            (r#"fill-rule="evenodd""#, "M 10 10 H 20 V 20 H 10 Z"),
+            (r#"fill-rule="nonzero""#, "M 10 10 V 20 H 20 V 10 Z"),
+            ("", "M 10 10 H 20 V 20 H 10 Z"),
+        ] {
+            let mut project = Project::default();
+            import_svg_str(
+                &mut project,
+                &page(&format!(r#"<path {rule} d="M 5 5 H 25 V 25 H 5 Z {inner}"/>"#)),
+                settings.curve_tolerance,
+            )
+            .unwrap();
+            project.layers[0].interval = 1.0;
+            let gcode = generate(&project, &settings, &JobOptions::default());
+            let (segments, stats) = interpret(&gcode, &settings, 18000.0, 2000.0);
+            let burns: Vec<_> = segments.iter().filter(|s| s.s.is_some()).collect();
+            let center_spans = burns
+                .iter()
+                .filter(|s| s.a.x.min(s.b.x) < 15.0 && s.a.x.max(s.b.x) > 15.0 && (80.0..90.0).contains(&s.a.y))
+                .count();
+            measured.push((stats.cut_mm, burns.len(), center_spans));
+        }
+        assert_eq!(measured, [(400.0, 20, 10), (300.0, 30, 0), (300.0, 30, 0), (400.0, 20, 10)]);
+    }
+
+    #[test]
+    fn svg_nonzero_fill_survives_rotation_and_round_trips() {
+        use crate::gcode::{JobOptions, generate};
+        use crate::model::Settings;
+
+        let settings = Settings::default();
+        let job = |paths: &str, round_trip: bool| {
+            let mut p = Project::default();
+            import_svg_str(&mut p, &page(paths), settings.curve_tolerance).unwrap();
+            if round_trip {
+                p = serde_json::from_str(&serde_json::to_string(&p).unwrap()).unwrap();
+                let svg = crate::svg_export::to_svg(&p, (100.0, 100.0));
+                assert!(svg.contains("fill-rule:nonzero"), "{svg}");
+                p.objects.clear();
+                import_svg_str(&mut p, &svg, settings.curve_tolerance).unwrap();
+            }
+            p.layers[0].interval = 1.0;
+            p.layers[0].scan_angle = 37.0;
+            p.layers[0].crosshatch = true;
+            p.layers[0].fill_individually = true;
+            generate(&p, &settings, &JobOptions::default())
+        };
+        let outer = r#"<path d="M 5 5 H 25 V 25 H 5 Z"/>"#;
+        // The outer contour winds twice; the implicitly closed inner contour
+        // removes one winding but must not make a hole or a separate component.
+        let double_outer = r#"<path d="M 5 5 H 25 V 25 H 5 V 5 H 25 V 25 H 5 Z M 10 10 V 20 H 20 V 10"/>"#;
+        assert_eq!(job(double_outer, false), job(outer, false));
+        assert_eq!(job(double_outer, true), job(outer, false));
+    }
+
+    #[test]
+    fn svg_nonzero_fill_cancels_opposing_edges_but_keeps_layer_parity() {
+        use crate::gcode::{JobOptions, generate, interpret};
+        use crate::model::Settings;
+
+        let settings = Settings::default();
+        let burn = |paths: &str| {
+            let mut p = Project::default();
+            import_svg_str(&mut p, &page(paths), settings.curve_tolerance).unwrap();
+            p.layers[0].interval = 1.0;
+            let gcode = generate(&p, &settings, &JobOptions::default());
+            interpret(&gcode, &settings, 18000.0, 2000.0).1.cut_mm
+        };
+        assert_eq!(burn(r#"<path d="M 5 5 H 25 V 25 H 5 Z M 5 5 V 25 H 25 V 5 Z"/>"#), 0.0);
+        assert_eq!(
+            burn(r#"<path d="M 5 5 H 25 V 25 H 5 Z M 10 10 H 20 V 20 H 10 Z"/>
+                    <path fill-rule="evenodd" d="M 10 10 H 20 V 20 H 10 Z"/>"#),
+            300.0
+        );
     }
 
     #[test]
@@ -964,7 +1048,7 @@ mod tests {
         p.layers.push(Layer::with_mode(2, [30, 30, 30], Mark));
         for layer in 0..3 {
             let id = p.alloc_id();
-            p.objects.push(Object { id, layer, transform: Affine::IDENTITY, kind: ObjKind::Vector(vec![]), link_base: None });
+            p.objects.push(Object { id, layer, transform: Affine::IDENTITY, kind: ObjKind::Vector(vec![]), nonzero_fill: false, link_base: None });
         }
         let svg = page(
             r##"<rect x="1" y="1" width="10" height="10" fill="none" stroke="#ff0000"/>
@@ -1011,7 +1095,7 @@ mod tests {
         let mut p = Project::default();
         p.layers.push(Layer::with_mode(0, [255, 0, 0], LayerMode::Line));
         let id = p.alloc_id();
-        p.objects.push(Object { id, layer: 0, transform: Affine::IDENTITY, kind: ObjKind::Vector(vec![]), link_base: None });
+        p.objects.push(Object { id, layer: 0, transform: Affine::IDENTITY, kind: ObjKind::Vector(vec![]), nonzero_fill: false, link_base: None });
         let ids = import_bitmap(&mut p, &file, (400.0, 400.0)).unwrap();
         let _ = std::fs::remove_dir_all(&dir);
         assert_eq!(layer_modes(&p), vec![LayerMode::Image, LayerMode::Line]);

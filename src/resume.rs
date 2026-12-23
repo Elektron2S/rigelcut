@@ -346,7 +346,7 @@ M9
         l.air_assist = true;
         proj.layers.push(l);
         // Two shapes side by side: each row has two burning segments with a gap.
-        proj.objects.push(Object { id: 1, layer: 0, transform: Affine::IDENTITY, kind: ObjKind::Vector(vec![square(0.0, 0.0, 10.0), square(20.0, 0.0, 10.0)]), link_base: None });
+        proj.objects.push(Object { id: 1, layer: 0, transform: Affine::IDENTITY, kind: ObjKind::Vector(vec![square(0.0, 0.0, 10.0), square(20.0, 0.0, 10.0)]), nonzero_fill: false, link_base: None });
         let g = generate(&proj, &Settings::default(), &JobOptions::default());
         let p = Program::new(&g);
         let lines: Vec<&str> = g.lines().collect();
@@ -377,8 +377,8 @@ M9
         let mut proj = Project::default();
         proj.layers.push(Layer::with_mode(0, [0, 0, 0], LayerMode::Fill));
         proj.layers.push(Layer::with_mode(1, [255, 0, 0], LayerMode::Line));
-        proj.objects.push(Object { id: 1, layer: 0, transform: Affine::IDENTITY, kind: ObjKind::Vector(vec![square(0.0, 0.0, 5.0)]), link_base: None });
-        proj.objects.push(Object { id: 2, layer: 1, transform: Affine::IDENTITY, kind: ObjKind::Vector(vec![square(20.0, 0.0, 10.0)]), link_base: None });
+        proj.objects.push(Object { id: 1, layer: 0, transform: Affine::IDENTITY, kind: ObjKind::Vector(vec![square(0.0, 0.0, 5.0)]), nonzero_fill: false, link_base: None });
+        proj.objects.push(Object { id: 2, layer: 1, transform: Affine::IDENTITY, kind: ObjKind::Vector(vec![square(20.0, 0.0, 10.0)]), nonzero_fill: false, link_base: None });
         let g = generate(&proj, &Settings::default(), &JobOptions::default());
         let p = Program::new(&g);
         let m3 = line_of(&g, "M3 S0");
@@ -434,7 +434,7 @@ M9
         l.interval = 0.5;
         l.speed = 6000.0;
         proj.layers.push(l);
-        proj.objects.push(Object { id: 1, layer: 0, transform: Affine::IDENTITY, kind: ObjKind::Vector(vec![PathData { pts: vec![P::new(0.0, 0.0), P::new(40.0, 0.0), P::new(40.0, 8.0), P::new(0.0, 8.0), P::new(0.0, 0.0)], closed: true }]), link_base: None });
+        proj.objects.push(Object { id: 1, layer: 0, transform: Affine::IDENTITY, kind: ObjKind::Vector(vec![PathData { pts: vec![P::new(0.0, 0.0), P::new(40.0, 0.0), P::new(40.0, 8.0), P::new(0.0, 8.0), P::new(0.0, 0.0)], closed: true }]), nonzero_fill: false, link_base: None });
         let g = generate(&proj, &Settings::default(), &JobOptions::default());
         let p = Program::new(&g);
         let lines = |s: &str| s.lines().map(str::to_string).collect::<Vec<_>>();

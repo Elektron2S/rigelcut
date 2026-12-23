@@ -1178,7 +1178,10 @@ impl App {
         }
         let groups: Vec<Vec<PathData>> = picked.iter().map(|o| o.world_paths()).collect();
         let before: usize = groups.iter().map(|g| crate::weld::closed_count(g)).sum();
-        let paths = crate::weld::weld_objects(&groups);
+        let fill = self.project.layer(layer).is_some_and(|l| l.mode == LayerMode::Fill);
+        let paths = crate::weld::weld_with_fill_rules(
+            groups.iter().zip(&picked).map(|(paths, o)| (paths.as_slice(), fill && o.nonzero_fill)),
+        );
         if crate::weld::closed_count(&paths) == 0 {
             self.error("Weld: the selection has no closed shapes");
             return;
@@ -1191,7 +1194,7 @@ impl App {
         let at = self.project.objects.iter().position(|o| ids.contains(&o.id)).unwrap_or(0);
         self.project.objects.retain(|o| !ids.contains(&o.id));
         let id = self.project.alloc_id();
-        let obj = Object { id, layer, transform: Affine::IDENTITY, kind: ObjKind::Vector(paths), link_base: None };
+        let obj = Object { id, layer, transform: Affine::IDENTITY, kind: ObjKind::Vector(paths), nonzero_fill: false, link_base: None };
         self.project.objects.insert(at.min(self.project.objects.len()), obj);
         self.sel.clear();
         self.sel.insert(id);
@@ -1291,7 +1294,7 @@ impl App {
         self.checkpoint();
         let lid = shape_layer(&mut self.project, self.cur_layer);
         let id = self.project.alloc_id();
-        self.project.objects.push(Object { id, layer: lid, transform: Affine::IDENTITY, kind: ObjKind::Vector(vec![PathData { pts, closed: true }]), link_base: None });
+        self.project.objects.push(Object { id, layer: lid, transform: Affine::IDENTITY, kind: ObjKind::Vector(vec![PathData { pts, closed: true }]), nonzero_fill: false, link_base: None });
         self.sel = [id].into_iter().collect();
     }
 
@@ -4009,6 +4012,33 @@ mod tests {
         )
     }
 
+    #[test]
+    fn weld_preserves_nonzero_svg_fill() {
+        for (inner, expected) in [
+            ("M10 10 H20 V20 H10 Z", 400.0),
+            ("M10 10 V20 H20 V10 Z", 300.0),
+        ] {
+            let mut app = headless_app();
+            let svg = format!(
+                r#"<svg xmlns="http://www.w3.org/2000/svg" width="30mm" height="30mm" viewBox="0 0 30 30">
+                    <path fill-rule="nonzero" d="M5 5 H25 V25 H5 Z {inner}"/>
+                </svg>"#
+            );
+            let ids = crate::import::import_svg_str(&mut app.project, &svg, app.settings.curve_tolerance).unwrap();
+            app.project.layers[0].interval = 1.0;
+            app.sel.extend(ids);
+            let burn_mm = |app: &App| {
+                let gcode = gcode::generate(&app.project, &app.settings, &JobOptions::default());
+                gcode::interpret(&gcode, &app.settings, MAX_RATE, ACCEL).1.cut_mm
+            };
+            assert_eq!(burn_mm(&app), expected, "before welding {inner}");
+            let before = app.project.objects[0].id;
+            app.weld_selection();
+            assert_ne!(app.project.objects[0].id, before);
+            assert_eq!(burn_mm(&app), expected, "after welding {inner}");
+        }
+    }
+
     fn history_record(i: usize) -> joblog::JobRecord {
         let start = std::time::UNIX_EPOCH + std::time::Duration::from_secs(1_700_000_000 + i as u64);
         JobStart {
@@ -5027,7 +5057,7 @@ mod tests {
         let mut project = Project::default();
         let layer = shape_layer(&mut project, None);
         let pts = vec![P::new(0.5, 5.0), P::new(10.5, 5.0), P::new(10.5, 15.0), P::new(0.5, 15.0), P::new(0.5, 5.0)];
-        project.objects.push(Object { id: 1, layer, transform: Affine::IDENTITY, kind: ObjKind::Vector(vec![PathData { pts, closed: true }]), link_base: None });
+        project.objects.push(Object { id: 1, layer, transform: Affine::IDENTITY, kind: ObjKind::Vector(vec![PathData { pts, closed: true }]), nonzero_fill: false, link_base: None });
         let bed = BBox { min: P::default(), max: P::new(20.0, 20.0) };
         for (kerf, offset, mode, output, power, within_bed) in [
             (1.0, P::default(), LayerMode::Line, true, 50.0, Some(false)),

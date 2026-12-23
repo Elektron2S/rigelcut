@@ -212,7 +212,7 @@ fn headless_export_warns_when_large_cut_layer_skips_lead_in_and_overcut() {
         .collect();
     Project {
         layers: vec![layer],
-        objects: vec![Object { id: 1, layer: 0, transform: Affine::IDENTITY, kind: ObjKind::Vector(paths), link_base: None }],
+        objects: vec![Object { id: 1, layer: 0, transform: Affine::IDENTITY, kind: ObjKind::Vector(paths), nonzero_fill: false, link_base: None }],
         next_id: 1,
         ..Project::default()
     }
