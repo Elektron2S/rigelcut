@@ -17,14 +17,14 @@ fn esc(s: &str) -> String {
     s.replace('&', "&amp;").replace('<', "&lt;").replace('"', "&quot;")
 }
 
-fn has_fillable_area(points: &[P]) -> bool {
+fn has_fillable_area(points: &[P], rule: FillRule) -> bool {
     if points.len() < 3 {
         return false;
     }
     let contour: Vec<_> = points.iter().map(|p| [p.x, p.y]).collect();
     let mut options = OverlayOptions::default();
     options.min_output_area = 1e-9;
-    !contour.simplify_shape_custom_as::<i64>(FillRule::EvenOdd, options, Default::default()).is_empty()
+    !contour.simplify_shape_custom_as::<i64>(rule, options, Default::default()).is_empty()
 }
 
 /// `page` = (width, height) in mm; the page's bottom-left is the bed origin.
@@ -49,10 +49,11 @@ pub fn to_svg(project: &Project, page: (f64, f64)) -> String {
             match &o.kind {
                 ObjKind::Vector(_) => {
                     let fill = layer.svg_mode.unwrap_or(layer.mode) == LayerMode::Fill;
+                    let (rule, rule_name) = if o.nonzero_fill { (FillRule::NonZero, "nonzero") } else { (FillRule::EvenOdd, "evenodd") };
                     let mut d = String::new();
                     let mut stroke_fallback = String::new();
                     for p in o.world_paths() {
-                        let data = if fill && !p.closed && !has_fillable_area(&p.pts) { &mut stroke_fallback } else { &mut d };
+                        let data = if fill && !p.closed && !has_fillable_area(&p.pts, rule) { &mut stroke_fallback } else { &mut d };
                         let mut pts = p.pts;
                         if p.closed && pts.len() > 1 && pts[0].dist(*pts.last().unwrap()) < 1e-9 {
                             pts.pop();
@@ -70,7 +71,7 @@ pub fn to_svg(project: &Project, page: (f64, f64)) -> String {
                             continue;
                         }
                         let style = if fill {
-                            format!("fill:{color};fill-rule:evenodd;stroke:none")
+                            format!("fill:{color};fill-rule:{rule_name};stroke:none")
                         } else {
                             format!("fill:none;stroke:{color};stroke-width:0.2")
                         };
@@ -78,11 +79,7 @@ pub fn to_svg(project: &Project, page: (f64, f64)) -> String {
                     }
                 }
                 ObjKind::Image(img) => {
-                    let mut png = Vec::new();
-                    let Some(g) = image::GrayImage::from_raw(img.width, img.height, img.luma.clone()) else { continue };
-                    if g.write_to(&mut std::io::Cursor::new(&mut png), image::ImageFormat::Png).is_err() {
-                        continue;
-                    }
+                    let Ok(png) = img.to_png_bytes() else { continue };
                     // SVG pixel (s,t), t down  ->  unit square (u,v), v up  ->  world  ->  page
                     let (pw, ph) = (img.width as f64, img.height as f64);
                     let px_to_unit = Affine { a: 1.0 / pw, b: 0.0, c: 0.0, d: -1.0 / ph, e: 0.0, f: 1.0 };
@@ -133,11 +130,11 @@ mod tests {
         p.layers.push(Layer::with_mode(1, [0, 0, 255], LayerMode::Fill));
         p.layers.push(Layer::with_mode(2, [0, 0, 0], LayerMode::Image));
         let sq = PathData { pts: vec![P::new(0.0, 0.0), P::new(10.0, 0.0), P::new(10.0, 5.0), P::new(0.0, 5.0), P::new(0.0, 0.0)], closed: true };
-        p.objects.push(Object { id: 1, layer: 0, transform: Affine::translate(20.0, 30.0), kind: ObjKind::Vector(vec![sq.clone()]), link_base: None });
-        p.objects.push(Object { id: 2, layer: 1, transform: Affine::translate(100.0, 200.0), kind: ObjKind::Vector(vec![sq]), link_base: None });
+        p.objects.push(Object { id: 1, layer: 0, transform: Affine::translate(20.0, 30.0), kind: ObjKind::Vector(vec![sq.clone()]), nonzero_fill: false, link_base: None });
+        p.objects.push(Object { id: 2, layer: 1, transform: Affine::translate(100.0, 200.0), kind: ObjKind::Vector(vec![sq]), nonzero_fill: false, link_base: None });
         let img = RasterImage::new(4, 2, vec![0, 50, 100, 150, 200, 250, 255, 10]);
         let t = Affine::translate(50.0, 60.0).then_after(&Affine::rotate_deg(30.0)).then_after(&Affine::scale(40.0, 20.0));
-        p.objects.push(Object { id: 3, layer: 2, transform: t, kind: ObjKind::Image(Arc::new(img)), link_base: None });
+        p.objects.push(Object { id: 3, layer: 2, transform: t, kind: ObjKind::Image(Arc::new(img)), nonzero_fill: false, link_base: None });
 
         let svg = to_svg(&p, (400.0, 400.0));
         let mut q = Project::default();
@@ -149,6 +146,7 @@ mod tests {
         }
         let ObjKind::Image(i2) = &q.objects[2].kind else { panic!() };
         assert_eq!(i2.luma, vec![0, 50, 100, 150, 200, 250, 255, 10]);
+        assert_eq!(i2.alpha, vec![255; 8]);
         let c1 = p.objects[2].image_corners();
         let c2 = q.objects[2].image_corners();
         for (x, y) in c1.iter().zip(c2.iter()) {
@@ -156,6 +154,27 @@ mod tests {
         }
         assert_eq!(q.layer(q.objects[0].layer).unwrap().color, [255, 0, 0]);
         assert_eq!(q.layer(q.objects[1].layer).unwrap().mode, LayerMode::Fill);
+    }
+
+    #[test]
+    fn roundtrip_preserves_image_alpha() {
+        let mut p = Project::default();
+        p.layers.push(Layer::with_mode(0, [0, 0, 0], LayerMode::Image));
+        let img = RasterImage::with_alpha(3, 1, vec![0, 255, 128], vec![0, 128, 255]);
+        p.objects.push(Object {
+            id: 1,
+            layer: 0,
+            transform: Affine::scale(30.0, 10.0),
+            kind: ObjKind::Image(Arc::new(img)),
+            nonzero_fill: false,
+            link_base: None,
+        });
+        let svg = to_svg(&p, (400.0, 400.0));
+        let mut q = Project::default();
+        crate::import::import_svg_str(&mut q, &svg, 0.01).unwrap();
+        let ObjKind::Image(i2) = &q.objects[0].kind else { panic!() };
+        assert_eq!(i2.luma, vec![0, 255, 128]);
+        assert_eq!(i2.alpha, vec![0, 128, 255]);
     }
 
     #[test]
@@ -252,7 +271,7 @@ mod tests {
         let fill = p.objects[0].layer;
         let paths = p.objects[0].world_paths();
         assert_eq!(paths.len(), 2);
-        assert!(paths[1].closed && !has_fillable_area(&paths[1].pts));
+        assert!(paths[1].closed && !has_fillable_area(&paths[1].pts, FillRule::EvenOdd));
 
         let svg = to_svg(&p, (50.0, 50.0));
         p.objects.clear();
@@ -268,7 +287,7 @@ mod tests {
     fn open_path_on_an_edited_fill_layer_exports_with_a_stroke() {
         let mut p = Project::default();
         let original = r##"<svg xmlns="http://www.w3.org/2000/svg" width="50" height="50">
-            <rect x="5" y="5" width="10" height="10" fill="#ff0000"/>
+            <rect x="5" y="5" width="10" height="10" fill="#ff0000" fill-rule="evenodd"/>
             <path d="M25 5 L35 5" fill="none" stroke="black"/>
             <path d="M25 20 L30 25 L35 30" fill="none" stroke="black"/>
         </svg>"##;
@@ -292,8 +311,8 @@ mod tests {
         p.layers.push(Layer::with_mode(2, [9, 9, 9], LayerMode::Line)); // no objects
         let open = PathData { pts: vec![P::new(0.0, 0.0), P::new(10.0, 0.0)], closed: false };
         let closed = PathData { pts: vec![P::new(0.0, 0.0), P::new(10.0, 0.0), P::new(10.0, 10.0), P::new(0.0, 0.0)], closed: true };
-        p.objects.push(Object { id: 7, layer: 0, transform: Affine::IDENTITY, kind: ObjKind::Vector(vec![closed]), link_base: None });
-        p.objects.push(Object { id: 8, layer: 1, transform: Affine::IDENTITY, kind: ObjKind::Vector(vec![open]), link_base: None });
+        p.objects.push(Object { id: 7, layer: 0, transform: Affine::IDENTITY, kind: ObjKind::Vector(vec![closed]), nonzero_fill: false, link_base: None });
+        p.objects.push(Object { id: 8, layer: 1, transform: Affine::IDENTITY, kind: ObjKind::Vector(vec![open]), nonzero_fill: false, link_base: None });
         let svg = to_svg(&p, (100.0, 50.0));
         assert!(svg.contains(r#"inkscape:label="A&amp;B &lt;&quot;x&quot;>""#), "{svg}");
         assert!(svg.contains("fill:#123456;fill-rule:evenodd;stroke:none"));

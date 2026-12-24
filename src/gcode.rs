@@ -100,6 +100,11 @@ fn fmt(v: f64) -> String {
     s
 }
 
+/// A coordinate at the precision used in emitted G-code.
+pub fn round_output_coordinate(v: f64) -> f64 {
+    fmt(v).parse::<f64>().unwrap_or(v)
+}
+
 impl Emitter<'_> {
     fn new(settings: &Settings, opts: &JobOptions) -> Self {
         Emitter {
@@ -197,9 +202,8 @@ impl Emitter<'_> {
         if from.dist(p) < 1e-4 {
             return;
         }
-        let round = |v: f64| fmt(v).parse::<f64>().unwrap_or(v);
         let f = self.machine(from);
-        let (sx, sy) = (round(f.x), round(f.y));
+        let (sx, sy) = (round_output_coordinate(f.x), round_output_coordinate(f.y));
         let q = self.machine(p);
         let c = self.machine(center);
         // mirroring exactly one axis turns a counter-clockwise arc clockwise
@@ -1537,16 +1541,109 @@ fn split_spans<T: Copy>(
 fn scan_x(polys: &[Vec<P>], y: f64, xs: &mut Vec<f64>) {
     xs.clear();
     for poly in polys {
-        let n = poly.len();
-        for i in 0..n {
-            let a = poly[i];
-            let b = poly[(i + 1) % n];
-            if (a.y > y) != (b.y > y) {
-                xs.push(a.x + (y - a.y) * (b.x - a.x) / (b.y - a.y));
+        xs.extend(scan_edges(poly, y).map(|(a, b)| edge_x(a, b, y)));
+    }
+    xs.sort_by(f64::total_cmp);
+}
+
+fn polygon_edges(poly: &[P]) -> impl Iterator<Item = (P, P)> + '_ {
+    poly.iter().copied().zip(poly.iter().copied().cycle().skip(1))
+}
+
+// Half-open in y: horizontal edges do not cross, and a shared vertex is
+// counted only by its incident edges extending above the row.
+fn scan_edges(poly: &[P], y: f64) -> impl Iterator<Item = (P, P)> + '_ {
+    polygon_edges(poly).filter(move |(a, b)| (a.y > y) != (b.y > y))
+}
+
+fn edge_x(a: P, b: P, y: f64) -> f64 {
+    a.x + (y - a.y) * (b.x - a.x) / (b.y - a.y)
+}
+
+struct FillContour {
+    pts: Vec<P>,
+    object: usize,
+    nonzero_fill: bool,
+}
+
+impl FillContour {
+    fn contains(&self, p: P) -> bool {
+        if !self.nonzero_fill {
+            return point_in_polygon(p, &self.pts);
+        }
+        scan_edges(&self.pts, p.y)
+            .map(|(a, b)| winding_crossing(a, b, p.y))
+            .filter(|&(x, _)| x > p.x)
+            .map(|(_, delta)| delta)
+            .sum::<i32>() != 0
+    }
+}
+
+fn winding_crossing(a: P, b: P, y: f64) -> (f64, i32) {
+    // Interpolate shared edges in the same direction so opposing
+    // crossings land on exactly the same x.
+    if a.y < b.y { (edge_x(a, b, y), 1) } else { (edge_x(b, a, y), -1) }
+}
+
+/// Filled scanline spans at height `y`: apply each object's fill rule
+/// (nonzero or even-odd), then union the resulting spans across objects.
+fn scan_fill_spans(
+    polys: &[FillContour],
+    y: f64,
+    xs: &mut Vec<f64>,
+    crossings: &mut Vec<(f64, i32)>,
+    segs: &mut Vec<(f64, f64)>,
+) {
+    debug_assert!(polys.is_sorted_by_key(|c| c.object));
+    segs.clear();
+    for obj in polys.chunk_by(|a, b| a.object == b.object) {
+        xs.clear();
+        if obj[0].nonzero_fill {
+            crossings.clear();
+            for poly in obj {
+                crossings.extend(scan_edges(&poly.pts, y).map(|(a, b)| winding_crossing(a, b, y)));
+            }
+            if crossings.len() < 2 {
+                continue;
+            }
+            crossings.sort_unstable_by(|a, b| a.0.total_cmp(&b.0));
+            let mut winding = 0;
+            for at_x in crossings.chunk_by(|a, b| a.0 == b.0) {
+                let next = winding + at_x.iter().map(|c| c.1).sum::<i32>();
+                if (winding == 0) != (next == 0) {
+                    xs.push(at_x[0].0);
+                }
+                winding = next;
+            }
+        } else {
+            for poly in obj {
+                xs.extend(scan_edges(&poly.pts, y).map(|(a, b)| edge_x(a, b, y)));
+            }
+            if xs.len() < 2 {
+                continue;
+            }
+            xs.sort_by(f64::total_cmp);
+        }
+        for c in xs.as_chunks::<2>().0 {
+            if c[1] - c[0] > 1e-6 {
+                segs.push((c[0], c[1]));
             }
         }
     }
-    xs.sort_by(|a, b| a.partial_cmp(b).unwrap());
+    if segs.len() > 1 {
+        segs.sort_by(|a, b| a.0.total_cmp(&b.0).then_with(|| a.1.total_cmp(&b.1)));
+        let mut write = 0;
+        for i in 1..segs.len() {
+            let (a, b) = segs[i];
+            if a <= segs[write].1 + 1e-6 {
+                segs[write].1 = segs[write].1.max(b);
+            } else {
+                write += 1;
+                segs[write] = (a, b);
+            }
+        }
+        segs.truncate(write + 1);
+    }
 }
 
 /// Rotation used by an angled fill pass: points are turned by `-angle` around `c` into
@@ -1587,7 +1684,138 @@ pub fn fill_angles(layer: &Layer) -> Vec<f64> {
     if layer.crosshatch { vec![a, a + 90.0] } else { vec![a] }
 }
 
-fn fill_components(polys: Vec<Vec<P>>) -> Vec<(BBox, Vec<Vec<P>>)> {
+/// A 2D bounding-volume hierarchy over contour boxes or point-sized group centers.
+struct FillIndex {
+    nodes: Vec<FillNode>,
+    leaves: Vec<usize>,
+}
+
+struct FillNode {
+    bounds: BBox,
+    parent: Option<usize>,
+    kind: FillNodeKind,
+}
+
+#[derive(Clone, Copy)]
+enum FillNodeKind {
+    Leaf(usize),
+    Branch([usize; 2]),
+}
+
+impl FillIndex {
+    fn new(boxes: &[BBox]) -> Self {
+        let mut index = Self { nodes: Vec::with_capacity(boxes.len().saturating_mul(2)), leaves: vec![0; boxes.len()] };
+        if !boxes.is_empty() {
+            index.build(&mut (0..boxes.len()).collect::<Vec<_>>(), boxes);
+        }
+        index
+    }
+
+    fn build(&mut self, ids: &mut [usize], boxes: &[BBox]) -> usize {
+        let mut bounds = BBox::empty();
+        let kind = if let [id] = *ids {
+            bounds = boxes[id];
+            self.leaves[id] = self.nodes.len();
+            FillNodeKind::Leaf(id)
+        } else {
+            for &id in ids.iter() {
+                bounds.union(&boxes[id]);
+            }
+            let split_x = bounds.width() >= bounds.height();
+            let coord = |id: usize| {
+                let b = boxes[id];
+                if split_x { b.min.x + b.max.x } else { b.min.y + b.max.y }
+            };
+            let mid = ids.len() / 2;
+            ids.select_nth_unstable_by(mid, |&a, &b| coord(a).total_cmp(&coord(b)));
+            let (left, right) = ids.split_at_mut(mid);
+            let children = [self.build(left, boxes), self.build(right, boxes)];
+            for child in children {
+                self.nodes[child].parent = Some(self.nodes.len());
+            }
+            FillNodeKind::Branch(children)
+        };
+        let node = self.nodes.len();
+        self.nodes.push(FillNode { bounds, parent: None, kind });
+        node
+    }
+
+    fn overlapping(&self, query: BBox, mut visit: impl FnMut(usize)) {
+        if let Some(root) = self.nodes.len().checked_sub(1) {
+            self.visit_overlapping(root, query, &mut visit);
+        }
+    }
+
+    fn visit_overlapping(&self, node: usize, query: BBox, visit: &mut impl FnMut(usize)) {
+        let FillNode { bounds, kind, .. } = self.nodes[node];
+        if bounds.max.x < query.min.x || query.max.x < bounds.min.x || bounds.max.y < query.min.y || query.max.y < bounds.min.y {
+            return;
+        }
+        match kind {
+            FillNodeKind::Leaf(i) => visit(i),
+            FillNodeKind::Branch([a, b]) => {
+                self.visit_overlapping(a, query, visit);
+                self.visit_overlapping(b, query, visit);
+            }
+        }
+    }
+
+    fn distance2(&self, node: usize, pos: P) -> f64 {
+        let b = self.nodes[node].bounds;
+        let dx = (b.min.x - pos.x).max(pos.x - b.max.x).max(0.0);
+        let dy = (b.min.y - pos.y).max(pos.y - b.max.y).max(0.0);
+        dx.powi(2) + dy.powi(2)
+    }
+
+    fn nearest(&self, node: usize, pos: P, lower: f64, best: &mut Option<(f64, usize)>) {
+        let FillNode { bounds, kind, .. } = self.nodes[node];
+        if bounds.is_empty() || best.is_some_and(|(dist, _)| lower > dist) {
+            return;
+        }
+        match kind {
+            FillNodeKind::Leaf(slot) => {
+                let dist = bounds.min.dist2(pos);
+                if best.is_none_or(|(d, i)| dist.total_cmp(&d).then(slot.cmp(&i)).is_lt()) {
+                    *best = Some((dist, slot));
+                }
+            }
+            FillNodeKind::Branch([a, b]) => {
+                let (da, db) = (self.distance2(a, pos), self.distance2(b, pos));
+                if da <= db {
+                    self.nearest(a, pos, da, best);
+                    self.nearest(b, pos, db, best);
+                } else {
+                    self.nearest(b, pos, db, best);
+                    self.nearest(a, pos, da, best);
+                }
+            }
+        }
+    }
+
+    fn pop_nearest(&mut self, pos: P) -> Option<usize> {
+        let root = self.nodes.len().checked_sub(1)?;
+        let mut best = None;
+        self.nearest(root, pos, self.distance2(root, pos), &mut best);
+        let (_, slot) = best?;
+        let leaf = self.leaves.swap_remove(slot);
+        // Keep distance ties in the same order as the swapped group vector.
+        if let Some(&moved) = self.leaves.get(slot) {
+            self.nodes[moved].kind = FillNodeKind::Leaf(slot);
+        }
+        self.nodes[leaf].bounds = BBox::empty();
+        let mut parent = self.nodes[leaf].parent;
+        while let Some(node) = parent {
+            let FillNodeKind::Branch([a, b]) = self.nodes[node].kind else { unreachable!() };
+            let mut bounds = self.nodes[a].bounds;
+            bounds.union(&self.nodes[b].bounds);
+            self.nodes[node].bounds = bounds;
+            parent = self.nodes[node].parent;
+        }
+        Some(slot)
+    }
+}
+
+fn fill_components(polys: Vec<FillContour>) -> Vec<(BBox, Vec<FillContour>)> {
     fn root(parents: &mut [usize], mut i: usize) -> usize {
         while parents[i] != i {
             parents[i] = parents[parents[i]];
@@ -1596,30 +1824,27 @@ fn fill_components(polys: Vec<Vec<P>>) -> Vec<(BBox, Vec<Vec<P>>)> {
         i
     }
 
-    fn edges(poly: &[P]) -> impl Iterator<Item = (P, P)> + '_ {
-        poly.iter().copied().zip(poly.iter().copied().cycle().skip(1))
-    }
-
-    let boxes: Vec<_> = polys.iter().map(BBox::of_points).collect();
+    let boxes: Vec<_> = polys.iter().map(|poly| BBox::of_points(&poly.pts)).collect();
+    let index = FillIndex::new(&boxes);
     let mut parents: Vec<_> = (0..polys.len()).collect();
     for (i, a) in polys.iter().enumerate() {
         let ab = boxes[i];
-        for (j, b) in polys[..i].iter().enumerate() {
-            let bb = boxes[j];
-            if ab.max.x < bb.min.x || bb.max.x < ab.min.x || ab.max.y < bb.min.y || bb.max.y < ab.min.y {
-                continue;
+        index.overlapping(ab, |j| {
+            if j >= i {
+                return;
             }
+            let (b, bb) = (&polys[j], boxes[j]);
             let (ri, rj) = (root(&mut parents, i), root(&mut parents, j));
             if ri != rj
-                && (a.iter().any(|&p| bb.contains(p) && point_in_polygon(p, b))
-                    || b.iter().any(|&p| ab.contains(p) && point_in_polygon(p, a))
-                    || edges(a).any(|(p, q)| edges(b).any(|(r, s)| segments_touch(p, q, r, s))))
+                && (a.pts.iter().any(|&p| bb.contains(p) && b.contains(p))
+                    || b.pts.iter().any(|&p| ab.contains(p) && a.contains(p))
+                    || polygon_edges(&a.pts).any(|(p, q)| polygon_edges(&b.pts).any(|(r, s)| segments_touch(p, q, r, s))))
             {
                 parents[ri.max(rj)] = ri.min(rj);
             }
-        }
+        });
     }
-    let mut groups = vec![(BBox::empty(), Vec::new()); polys.len()];
+    let mut groups: Vec<_> = (0..polys.len()).map(|_| (BBox::empty(), Vec::new())).collect();
     for (i, (poly, bb)) in polys.into_iter().zip(boxes).enumerate() {
         let (group_bb, group_polys) = &mut groups[root(&mut parents, i)];
         group_bb.union(&bb);
@@ -1630,18 +1855,23 @@ fn fill_components(polys: Vec<Vec<P>>) -> Vec<(BBox, Vec<Vec<P>>)> {
 }
 
 fn emit_fill(e: &mut Emitter, layer: &Layer, objs: &[&Object]) {
-    let polys: Vec<Vec<P>> = objs
+    let polys: Vec<_> = objs
         .iter()
-        .flat_map(|o| o.world_paths())
-        .filter(|p| p.pts.len() >= 3)
-        .map(|p| p.pts)
+        .enumerate()
+        .flat_map(|(object, o)| {
+            o.world_paths().into_iter().filter(|p| p.pts.len() >= 3).map(move |p| FillContour {
+                pts: p.pts,
+                object,
+                nonzero_fill: o.nonzero_fill,
+            })
+        })
         .collect();
     if polys.is_empty() {
         return;
     }
     let angles = fill_angles(layer);
     if !layer.fill_individually {
-        let bb = BBox::of_points(polys.iter().flatten());
+        let bb = BBox::of_points(polys.iter().flat_map(|p| &p.pts));
         for angle in angles {
             emit_fill_angle(e, layer, &polys, &bb, angle, |row| row);
         }
@@ -1649,12 +1879,17 @@ fn emit_fill(e: &mut Emitter, layer: &Layer, objs: &[&Object]) {
     }
 
     let mut groups = fill_components(polys);
+    let centers: Vec<_> = groups
+        .iter()
+        .map(|(bb, _)| {
+            let center = bb.center();
+            BBox { min: center, max: center }
+        })
+        .collect();
+    let mut index = FillIndex::new(&centers);
     let total = (groups.len() * angles.len()) as f32;
     let mut done = 0.0;
-    while let Some((i, _)) = {
-        let pos = e.pos.unwrap_or_default();
-        groups.iter().enumerate().min_by(|(_, (a, _)), (_, (b, _))| a.center().dist2(pos).total_cmp(&b.center().dist2(pos)))
-    } {
+    while let Some(i) = index.pop_nearest(e.pos.unwrap_or_default()) {
         let (bb, polys) = groups.swap_remove(i);
         for &angle in &angles {
             emit_fill_angle(e, layer, &polys, &bb, angle, |row| (done + row) / total);
@@ -1666,12 +1901,19 @@ fn emit_fill(e: &mut Emitter, layer: &Layer, objs: &[&Object]) {
     }
 }
 
-fn emit_fill_angle(e: &mut Emitter, layer: &Layer, polys: &[Vec<P>], bb: &BBox, angle: f64, progress: impl Fn(f32) -> f32) {
+fn emit_fill_angle(e: &mut Emitter, layer: &Layer, polys: &[FillContour], bb: &BBox, angle: f64, progress: impl Fn(f32) -> f32) {
     match ScanFrame::new(angle, bb.center()) {
         None => fill_pass(e, layer, polys, bb, None, progress),
         Some(f) => {
-            let rp: Vec<Vec<P>> = polys.iter().map(|p| p.iter().map(|q| f.to_scan(*q)).collect()).collect();
-            let rbb = BBox::of_points(rp.iter().flatten());
+            let rp: Vec<_> = polys
+                .iter()
+                .map(|p| FillContour {
+                    pts: p.pts.iter().map(|q| f.to_scan(*q)).collect(),
+                    object: p.object,
+                    nonzero_fill: p.nonzero_fill,
+                })
+                .collect();
+            let rbb = BBox::of_points(rp.iter().flat_map(|p| &p.pts));
             fill_pass(e, layer, &rp, &rbb, Some(f), progress);
         }
     }
@@ -1680,7 +1922,7 @@ fn emit_fill_angle(e: &mut Emitter, layer: &Layer, polys: &[Vec<P>], bb: &BBox, 
 /// One fill pass with horizontal scan lines over `polys` (already in scan space).
 /// Overscan runs along the scan line and `interval` is the distance between lines, so
 /// both keep their meaning at any angle; G0 gap decisions only depend on lengths.
-fn fill_pass(e: &mut Emitter, layer: &Layer, polys: &[Vec<P>], bb: &BBox, frame: Option<ScanFrame>, progress: impl Fn(f32) -> f32) {
+fn fill_pass(e: &mut Emitter, layer: &Layer, polys: &[FillContour], bb: &BBox, frame: Option<ScanFrame>, progress: impl Fn(f32) -> f32) {
     let w = |x: f64, y: f64| {
         let p = P::new(x, y);
         frame.map_or(p, |f| f.to_world(p))
@@ -1688,41 +1930,40 @@ fn fill_pass(e: &mut Emitter, layer: &Layer, polys: &[Vec<P>], bb: &BBox, frame:
     let step = layer.interval.max(0.01);
     let s = e.power_s(layer.power);
     let mut xs = Vec::new();
+    let mut crossings = Vec::new();
+    let mut segs = Vec::new();
     let mut row = 0usize;
     let mut y = bb.min.y + step * 0.5;
     while y < bb.max.y {
         if !e.tick(progress(((y - bb.min.y) / bb.height().max(1e-9)) as f32)) {
             return;
         }
-        scan_x(polys, y, &mut xs);
-        if xs.len() >= 2 {
-            let mut segs: Vec<(f64, f64)> = xs.as_chunks::<2>().0.iter().map(|c| (c[0], c[1])).filter(|(a, b)| b - a > 1e-6).collect();
-            if !segs.is_empty() {
-                let rev = layer.bidirectional && row % 2 == 1;
-                if rev {
-                    segs.reverse();
-                    for s in &mut segs {
-                        *s = (s.1, s.0);
-                    }
+        scan_fill_spans(polys, y, &mut xs, &mut crossings, &mut segs);
+        if !segs.is_empty() {
+            let rev = layer.bidirectional && row % 2 == 1;
+            if rev {
+                segs.reverse();
+                for seg in &mut segs {
+                    *seg = (seg.1, seg.0);
                 }
-                let dir = if rev { -1.0 } else { 1.0 };
-                for span in split_spans(&segs, |g| e.rapid_pays(layer, g), |s| s.0, |s| s.1) {
-                    let first = span[0].0;
-                    let last = span.last().unwrap().1;
-                    e.rapid(w(first - dir * layer.overscan, y));
-                    if layer.overscan > 0.0 {
-                        e.cut(w(first, y), 0, layer.speed);
-                    }
-                    for (a, b) in span {
-                        e.cut(w(*a, y), 0, layer.speed);
-                        e.cut(w(*b, y), s, layer.speed);
-                    }
-                    if layer.overscan > 0.0 {
-                        e.cut(w(last + dir * layer.overscan, y), 0, layer.speed);
-                    }
-                }
-                row += 1;
             }
+            let dir = if rev { -1.0 } else { 1.0 };
+            for span in split_spans(&segs, |g| e.rapid_pays(layer, g), |s| s.0, |s| s.1) {
+                let first = span[0].0;
+                let last = span.last().unwrap().1;
+                e.rapid(w(first - dir * layer.overscan, y));
+                if layer.overscan > 0.0 {
+                    e.cut(w(first, y), 0, layer.speed);
+                }
+                for (a, b) in span {
+                    e.cut(w(*a, y), 0, layer.speed);
+                    e.cut(w(*b, y), s, layer.speed);
+                }
+                if layer.overscan > 0.0 {
+                    e.cut(w(last + dir * layer.overscan, y), 0, layer.speed);
+                }
+            }
+            row += 1;
         }
         y += step;
     }
@@ -1749,21 +1990,27 @@ fn emit_images(e: &mut Emitter, layer: &Layer, objs: &[&Object]) {
             // darkness 0..1 per cell, row-by-row with Floyd-Steinberg error rows
             let mut cur = vec![0f32; cols];
             let mut next = vec![0f32; cols];
-            let sample_row = |r: usize, buf: &mut [f32]| {
+            let mut cur_mask = vec![false; cols];
+            let mut next_mask = vec![false; cols];
+            let sample_row = |r: usize, buf: &mut [f32], mask: &mut [bool]| {
                 let y = bb.min.y + (r as f64 + 0.5) * step;
-                for (c, v) in buf.iter_mut().enumerate() {
+                for (c, (v, m)) in buf.iter_mut().zip(mask.iter_mut()).enumerate() {
                     let x = bb.min.x + (c as f64 + 0.5) * step;
                     let uv = inv.apply(P::new(x, y));
-                    *v = match img.sample(uv.x, uv.y) {
-                        Some(l) => {
-                            let d = 1.0 - l as f32 / 255.0;
-                            if layer.invert { 1.0 - d } else { d }
+                    match img.sample_luma_alpha(uv.x, uv.y) {
+                        Some((l, a)) if a > 0 => {
+                            let d = if layer.invert { l } else { 255 - l } as f32 / 255.0;
+                            *v = d * (a as f32 / 255.0);
+                            *m = true;
                         }
-                        None => 0.0,
-                    };
+                        _ => {
+                            *v = 0.0;
+                            *m = false;
+                        }
+                    }
                 }
             };
-            sample_row(0, &mut cur);
+            sample_row(0, &mut cur, &mut cur_mask);
             let mut svals = vec![0i64; cols];
             let mut clip_xs = Vec::new();
             let mut out_row = 0usize;
@@ -1772,21 +2019,21 @@ fn emit_images(e: &mut Emitter, layer: &Layer, objs: &[&Object]) {
                     return;
                 }
                 if r + 1 < rows {
-                    sample_row(r + 1, &mut next);
+                    sample_row(r + 1, &mut next, &mut next_mask);
                 }
                 // quantise row r
                 let rev_scan = layer.bidirectional && out_row % 2 == 1;
                 match layer.dither {
                     Dither::Threshold => {
-                        let t = 1.0 - layer.threshold as f32 / 255.0;
+                        let t = (255 - layer.threshold) as f32 / 255.0;
                         for c in 0..cols {
-                            svals[c] = if cur[c] > t && cur[c] > 0.0 { smax } else { 0 };
+                            svals[c] = if cur_mask[c] && cur[c] > t && cur[c] > 0.0 { smax } else { 0 };
                         }
                     }
                     Dither::Grayscale => {
                         for c in 0..cols {
                             let d = cur[c].clamp(0.0, 1.0) as f64;
-                            svals[c] = if d < 0.02 { 0 } else { (smin as f64 + (smax - smin) as f64 * d).round() as i64 };
+                            svals[c] = if !cur_mask[c] || d < 0.02 { 0 } else { (smin as f64 + (smax - smin) as f64 * d).round() as i64 };
                         }
                     }
                     Dither::FloydSteinberg => {
@@ -1794,7 +2041,7 @@ fn emit_images(e: &mut Emitter, layer: &Layer, objs: &[&Object]) {
                         let order: Vec<usize> = if rev_scan { (0..cols).rev().collect() } else { (0..cols).collect() };
                         for &c in &order {
                             let old = cur[c];
-                            let new = if old >= 0.5 { 1.0 } else { 0.0 };
+                            let new = if cur_mask[c] && old >= 0.5 { 1.0 } else { 0.0 };
                             svals[c] = if new > 0.0 { smax } else { 0 };
                             let err = old - new;
                             let (fwd, back): (isize, isize) = if rev_scan { (-1, 1) } else { (1, -1) };
@@ -1861,6 +2108,7 @@ fn emit_images(e: &mut Emitter, layer: &Layer, objs: &[&Object]) {
                     out_row += usize::from(!burns.is_empty());
                 }
                 std::mem::swap(&mut cur, &mut next);
+                std::mem::swap(&mut cur_mask, &mut next_mask);
                 next.iter_mut().for_each(|v| *v = 0.0);
             }
         }
@@ -2234,7 +2482,7 @@ mod tests {
     fn project_with(mode: LayerMode, paths: Vec<PathData>) -> Project {
         let mut p = Project::default();
         p.layers.push(Layer::with_mode(0, [0, 0, 0], mode));
-        p.objects.push(Object { id: 1, layer: 0, transform: Affine::IDENTITY, kind: ObjKind::Vector(paths), link_base: None });
+        p.objects.push(Object { id: 1, layer: 0, transform: Affine::IDENTITY, kind: ObjKind::Vector(paths), nonzero_fill: false, link_base: None });
         p
     }
 
@@ -2565,6 +2813,7 @@ mod tests {
             layer: 0,
             transform: Affine::scale(10.0, 5.0),
             kind: ObjKind::Image(Arc::new(img)),
+            nonzero_fill: false,
             link_base: None,
         });
         let g = generate(&p, &Settings::default(), &JobOptions::default());
@@ -2637,8 +2886,61 @@ mod tests {
             rect(3.0, 0.0, 2.0, 12.0),
             rect(0.0, 8.0, 12.0, 2.0),
         ];
-        let groups = fill_components(paths.into_iter().map(|p| p.pts).collect());
+        let contours = paths.into_iter().map(|p| FillContour { pts: p.pts, object: 0, nonzero_fill: false }).collect();
+        let groups = fill_components(contours);
         assert_eq!(groups.iter().map(|(_, polys)| polys.len()).collect::<Vec<_>>(), [3, 1]);
+    }
+
+    #[test]
+    fn fill_individually_groups_touching_and_nested_contours_in_input_order() {
+        let polys = vec![
+            rect(0.0, 20.0, 2.0, 2.0).pts,
+            rect(0.0, 0.0, 2.0, 2.0).pts,
+            rect(2.0, 20.0, 2.0, 2.0).pts,
+            rect(0.0, 40.0, 2.0, 2.0).pts,
+            rect(4.0, 22.0, 2.0, 2.0).pts,
+            rect(0.5, 0.5, 1.0, 1.0).pts,
+            vec![P::new(10.0, 0.0), P::new(14.0, 0.0), P::new(10.0, 4.0)],
+            vec![P::new(14.0, 4.0), P::new(11.0, 4.0), P::new(14.0, 1.0)],
+        ];
+        let expected: [(BBox, Vec<Vec<P>>); 5] = [&[0, 2, 4][..], &[1, 5], &[3], &[6], &[7]]
+            .map(|ids| (BBox::of_points(ids.iter().flat_map(|&i| &polys[i])), ids.iter().map(|&i| polys[i].clone()).collect()));
+        let contours = polys.into_iter().map(|pts| FillContour { pts, object: 0, nonzero_fill: false }).collect();
+        let groups: Vec<_> = fill_components(contours)
+            .into_iter()
+            .map(|(bb, group)| (bb, group.into_iter().map(|p| p.pts).collect::<Vec<_>>()))
+            .collect();
+        assert_eq!(groups, expected);
+        assert!(fill_components(vec![]).is_empty());
+    }
+
+    #[test]
+    fn fill_individually_emits_a_vertical_column_in_nearest_order() {
+        let mut p = fill_project((0..24).rev().map(|i| rect(0.0, (i * 4) as f64, 4.0, 1.0)).collect(), 0.0, false);
+        p.layers[0].fill_individually = true;
+        let (_, segs, _) = run(&p, &Settings::default());
+        let rows: Vec<_> = burn_segs(&segs).iter().map(|s| (s.a.y, s.b.y)).collect();
+        let expected: Vec<_> = (0..24)
+            .map(|i| {
+                let y = (i * 4) as f64 + 0.5;
+                (y, y)
+            })
+            .collect();
+        assert_eq!(rows, expected);
+    }
+
+    #[test]
+    fn fill_individually_breaks_distance_ties_in_swap_remove_order() {
+        let mut p = fill_project(
+            vec![rect(0.0, 0.0, 0.0, 0.0), rect(-20.0, 0.0, 4.0, 1.0), rect(16.0, 0.0, 4.0, 1.0)],
+            0.0,
+            false,
+        );
+        p.layers[0].fill_individually = true;
+        let (gcode, segs, _) = run(&p, &Settings::default());
+        let starts: Vec<_> = burn_segs(&segs).iter().map(|s| s.a.x).collect();
+        assert_eq!(starts, [16.0, -20.0]);
+        assert_eq!(run(&p, &Settings::default()).0, gcode);
     }
 
     #[test]
@@ -2681,6 +2983,146 @@ mod tests {
         });
         assert!(out.is_none());
         assert!((0.6..1.0).contains(&progress.get()));
+    }
+
+    /// cargo test --release --locked --no-default-features --lib fill_individually_measure -- --ignored --nocapture
+    #[test]
+    #[ignore]
+    fn fill_individually_measure() {
+        use std::hint::black_box;
+        use std::time::Instant;
+
+        for (scenario, count) in [("grid", 2_000), ("grid", 4_000), ("grid", 8_000), ("column", 4_000), ("nested pairs", 2_000)] {
+            let paths = (0..count)
+                .map(|i| match scenario {
+                    "column" => rect(0.0, (i * 10) as f64, 6.0, 6.0),
+                    "nested pairs" => {
+                        let (x, y) = (((i / 2) % 100 * 10) as f64, ((i / 2) / 100 * 10) as f64);
+                        if i % 2 == 0 { rect(x, y, 6.0, 6.0) } else { rect(x + 2.0, y + 2.0, 2.0, 2.0) }
+                    }
+                    _ => rect((i % 100 * 10) as f64, (i / 100 * 10) as f64, 6.0, 6.0),
+                })
+                .collect::<Vec<_>>();
+            let polys = paths.iter().map(|p| p.pts.clone()).collect::<Vec<_>>();
+            let mut project = fill_project(paths, 0.0, false);
+            let layer = &mut project.layers[0];
+            layer.fill_individually = true;
+            let objects: Vec<_> = project.objects.iter().collect();
+            let settings = Settings::default();
+            let mut grouping = Vec::new();
+            let mut emission = Vec::new();
+            for _ in 0..7 {
+                let input = polys.iter().map(|pts| FillContour { pts: pts.clone(), object: 0, nonzero_fill: false }).collect();
+                let t = Instant::now();
+                let groups = black_box(fill_components(black_box(input)));
+                grouping.push(t.elapsed());
+                drop(groups);
+
+                let mut emitter = Emitter::new(&settings, &JobOptions::default());
+                let t = Instant::now();
+                emit_fill(&mut emitter, black_box(layer), black_box(&objects));
+                emission.push(t.elapsed());
+                black_box(emitter.out);
+            }
+            grouping.sort_unstable();
+            emission.sort_unstable();
+            // Nearest-rank p95 is the largest of seven samples.
+            println!(
+                "{scenario:>12} {count:>5} shapes: fill_components median {:?}, p95 {:?}; emit_fill median {:?}, p95 {:?}",
+                grouping[3], grouping[6], emission[3], emission[6]
+            );
+        }
+    }
+
+    #[test]
+    fn fill_unions_overlapping_same_color_svg_shapes() {
+        let svg = r##"<svg xmlns="http://www.w3.org/2000/svg" width="30mm" height="20mm" viewBox="0 0 30 20">
+            <rect x="5" y="5" width="10" height="10" fill="#000000"/>
+            <rect x="10" y="5" width="10" height="10" fill="#000000"/>
+        </svg>"##;
+        let mut p = Project::default();
+        crate::import::import_svg_str(&mut p, svg, Settings::default().curve_tolerance).unwrap();
+        let (_, segs, stats) = run(&p, &Settings::default());
+        assert!((stats.cut_mm - 1500.0).abs() < 1e-6, "expected 1500 mm union burn, got {}", stats.cut_mm);
+        let burn = burn_segs(&segs);
+        assert_eq!(burn.len(), 100);
+        for seg in burn {
+            let (lo, hi) = (seg.a.x.min(seg.b.x), seg.a.x.max(seg.b.x));
+            assert!((lo - 5.0).abs() < 1e-3 && (hi - 20.0).abs() < 1e-3, "{seg:?}");
+        }
+    }
+
+    #[test]
+    fn fill_unions_nested_and_partial_overlaps_while_preserving_object_holes() {
+        // Nested + triple-overlapping separate objects stay solid.
+        let mut p = Project::default();
+        let mut l = Layer::with_mode(0, [0, 0, 0], LayerMode::Fill);
+        l.interval = 1.0;
+        p.layers.push(l);
+        for (id, r) in [(1, rect(0.0, 0.0, 30.0, 30.0)), (2, rect(5.0, 5.0, 20.0, 20.0)), (3, rect(10.0, 10.0, 10.0, 10.0))] {
+            p.objects.push(Object { id, layer: 0, transform: Affine::IDENTITY, kind: ObjKind::Vector(vec![r]), nonzero_fill: false, link_base: None });
+        }
+        let (_, _, stats) = run(&p, &Settings::default());
+        assert!((stats.cut_mm - 900.0).abs() < 1e-6, "nested/triple overlap: {}", stats.cut_mm);
+
+        // Object 1 has a hole; object 2 overlaps part of object 1 and part of its hole.
+        p.objects.clear();
+        p.objects.push(Object {
+            id: 1,
+            layer: 0,
+            transform: Affine::IDENTITY,
+            kind: ObjKind::Vector(vec![rect(0.0, 0.0, 40.0, 40.0), rect(10.0, 10.0, 20.0, 20.0)]),
+            nonzero_fill: false,
+            link_base: None,
+        });
+        p.objects.push(Object {
+            id: 2,
+            layer: 0,
+            transform: Affine::IDENTITY,
+            kind: ObjKind::Vector(vec![rect(20.0, 0.0, 30.0, 40.0)]),
+            nonzero_fill: false,
+            link_base: None,
+        });
+        let (_, segs, stats) = run(&p, &Settings::default());
+        assert!((stats.cut_mm - 1800.0).abs() < 1e-6, "hole + overlapping object: {}", stats.cut_mm);
+        for seg in burn_segs(&segs).into_iter().filter(|seg| seg.a.y > 10.0 && seg.a.y < 30.0) {
+            let (lo, hi) = (seg.a.x.min(seg.b.x), seg.a.x.max(seg.b.x));
+            assert!(hi <= 10.0 + 1e-6 || lo >= 20.0 - 1e-6, "burned uncovered hole: {seg:?}");
+        }
+    }
+
+    #[test]
+    fn fill_unions_overlapping_objects_with_fill_individually_and_touching_angled_edges() {
+        let mut p = Project::default();
+        let mut l = Layer::with_mode(0, [0, 0, 0], LayerMode::Fill);
+        l.interval = 1.0;
+        l.fill_individually = true;
+        p.layers.push(l);
+        for (id, r) in [(1, rect(100.0, 0.0, 20.0, 20.0)), (2, rect(0.0, 0.0, 20.0, 20.0)), (3, rect(10.0, 0.0, 20.0, 20.0))] {
+            p.objects.push(Object { id, layer: 0, transform: Affine::IDENTITY, kind: ObjKind::Vector(vec![r]), nonzero_fill: false, link_base: None });
+        }
+        let (_, segs, stats) = run(&p, &Settings::default());
+        assert!((stats.cut_mm - 1000.0).abs() < 1e-6, "fill_individually overlap: {}", stats.cut_mm);
+        let burn = burn_segs(&segs);
+        assert_eq!(burn.len(), 40);
+        for (i, seg) in burn.iter().enumerate() {
+            let (lo, hi) = if i < 20 { (0.0, 30.0) } else { (100.0, 120.0) };
+            assert!((seg.a.x.min(seg.b.x) - lo).abs() < 1e-3 && (seg.a.x.max(seg.b.x) - hi).abs() < 1e-3, "{i}: {seg:?}");
+        }
+
+        // Adjacent touching objects rotated by 45 degrees merge cleanly without a seam gap.
+        let mut q = Project::default();
+        let mut l = Layer::with_mode(0, [0, 0, 0], LayerMode::Fill);
+        l.interval = 1.0;
+        l.scan_angle = 45.0;
+        q.layers.push(l);
+        q.objects.push(Object { id: 1, layer: 0, transform: Affine::IDENTITY, kind: ObjKind::Vector(vec![rect(0.0, 0.0, 10.0, 10.0)]), nonzero_fill: false, link_base: None });
+        q.objects.push(Object { id: 2, layer: 0, transform: Affine::IDENTITY, kind: ObjKind::Vector(vec![rect(10.0, 0.0, 10.0, 10.0)]), nonzero_fill: false, link_base: None });
+        let (_, segs, stats) = run(&q, &Settings::default());
+        assert!((stats.cut_mm - 200.0).abs() < 5.0, "touching 45 deg: {}", stats.cut_mm);
+        // Each scanline crossing the convex 20x10 rectangle should produce at most one burn segment.
+        let burn = burn_segs(&segs);
+        assert!(burn.len() <= 22, "expected merged spans across shared edge, got {} segments", burn.len());
     }
 
     #[test]
@@ -3149,6 +3591,7 @@ mod tests {
             layer: 0,
             transform: Affine::scale(size.0, size.1),
             kind: ObjKind::Image(Arc::new(img)),
+            nonzero_fill: false,
             link_base: None,
         });
         p
@@ -3186,7 +3629,7 @@ mod tests {
     fn line_layers_cut_with_constant_power() {
         let mut p = project_with(LayerMode::Line, vec![square(0.0, 0.0, 10.0)]);
         p.layers.push(Layer::with_mode(1, [255, 0, 0], LayerMode::Fill));
-        p.objects.push(Object { id: 2, layer: 1, transform: Affine::IDENTITY, kind: ObjKind::Vector(vec![square(20.0, 0.0, 10.0)]), link_base: None });
+        p.objects.push(Object { id: 2, layer: 1, transform: Affine::IDENTITY, kind: ObjKind::Vector(vec![square(20.0, 0.0, 10.0)]), nonzero_fill: false, link_base: None });
         let g = generate(&p, &Settings::default(), &JobOptions::default());
         let modes: Vec<&str> = g.lines().filter(|l| l.starts_with("M3") || l.starts_with("M4")).collect();
         assert_eq!(modes, ["M4 S0", "M3 S0", "M4 S0"], "{g}");
@@ -3713,6 +4156,86 @@ mod tests {
     }
 
     #[test]
+    fn image_invert_skips_transparent_pixels_in_all_dither_modes() {
+        // 4 columns across x=[0, 20]:
+        //   [0, 5):  transparent black (0, 0)
+        //   [5, 10): transparent white (255, 0)
+        //   [10, 15): opaque black (0, 255) -> inverted: no burn
+        //   [15, 20): opaque white (255, 255) -> inverted: full burn
+        let img = RasterImage::with_alpha(4, 1, vec![0, 255, 0, 255], vec![0, 0, 255, 255]);
+        for dither in [Dither::Threshold, Dither::Grayscale, Dither::FloydSteinberg] {
+            let p = image_project(img.clone(), (20.0, 5.0), |l| {
+                l.dither = dither;
+                l.invert = true;
+                l.interval = 0.5;
+            });
+            let g = generate(&p, &Settings::default(), &JobOptions::default());
+            let b = burns(&g);
+            assert!(!b.is_empty(), "{dither:?}: opaque white should burn when inverted");
+            for s in &b {
+                assert!(
+                    s.a.x.min(s.b.x) >= 15.0 - 1e-9,
+                    "{dither:?}: transparent or opaque-black pixel burned: {s:?}"
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn image_invert_scales_semi_transparent_pixels_by_alpha() {
+        // Left half: semi-transparent white (luma=255, alpha=128)
+        // Right half: semi-transparent black (luma=0, alpha=128)
+        let img = RasterImage::with_alpha(2, 1, vec![255, 0], vec![128, 128]);
+
+        // Inverted: semi-transparent white burns at ~half power; semi-transparent black does not burn.
+        let p_inv = image_project(img.clone(), (10.0, 5.0), |l| {
+            l.dither = Dither::Grayscale;
+            l.invert = true;
+            l.bidirectional = false;
+        });
+        let b_inv = burns(&generate(&p_inv, &Settings::default(), &JobOptions::default()));
+        assert!(!b_inv.is_empty());
+        for s in &b_inv {
+            assert!(s.a.x.max(s.b.x) <= 5.0 + 1e-9, "semi-transparent black should not burn when inverted: {s:?}");
+            assert_eq!(s.s, Some(175), "semi-transparent white should burn at ~half power: {s:?}");
+        }
+
+        // Non-inverted: semi-transparent black burns at ~half power; semi-transparent white does not burn.
+        let p_norm = image_project(img, (10.0, 5.0), |l| {
+            l.dither = Dither::Grayscale;
+            l.invert = false;
+            l.bidirectional = false;
+        });
+        let b_norm = burns(&generate(&p_norm, &Settings::default(), &JobOptions::default()));
+        assert!(!b_norm.is_empty());
+        for s in &b_norm {
+            assert!(s.a.x.min(s.b.x) >= 5.0 - 1e-9, "semi-transparent white should not burn: {s:?}");
+            assert_eq!(s.s, Some(175), "semi-transparent black should burn at ~half power: {s:?}");
+        }
+    }
+
+    #[test]
+    fn image_threshold_exact_cutoff_with_alpha_does_not_burn() {
+        // At threshold 128, darkness cutoff is 127/255: black at alpha 127 (non-inverted)
+        // and white at alpha 127 (inverted) both sit exactly on the cutoff and must not burn.
+        let black = RasterImage::with_alpha(1, 1, vec![0], vec![127]);
+        let p = image_project(black, (5.0, 5.0), |l| {
+            l.dither = Dither::Threshold;
+            l.threshold = 128;
+            l.invert = false;
+        });
+        assert!(burns(&generate(&p, &Settings::default(), &JobOptions::default())).is_empty());
+
+        let white = RasterImage::with_alpha(1, 1, vec![255], vec![127]);
+        let p_inv = image_project(white, (5.0, 5.0), |l| {
+            l.dither = Dither::Threshold;
+            l.threshold = 128;
+            l.invert = true;
+        });
+        assert!(burns(&generate(&p_inv, &Settings::default(), &JobOptions::default())).is_empty());
+    }
+
+    #[test]
     fn fill_angle_old_project_json_defaults() {
         let l: Layer = serde_json::from_str(r#"{"id":1,"mode":"Fill"}"#).unwrap();
         assert_eq!(l.scan_angle, 0.0);
@@ -4015,6 +4538,7 @@ mod tests {
             layer: 0,
             transform: Affine::scale(200.0, 4.0),
             kind: ObjKind::Image(Arc::new(img)),
+            nonzero_fill: false,
             link_base: None,
         });
         let (g, segs, stats) = run(&p, &Settings::default());
@@ -4063,14 +4587,15 @@ mod tests {
         (img.interval, img.overscan, img.dither) = (1.0, 0.0, Dither::Threshold);
         p.layers.extend([line, fill, img]);
         let circ = circle(P::new(60.0, 50.0), 20.0, 120);
-        p.objects.push(Object { id: 1, layer: 0, transform: Affine::IDENTITY, kind: ObjKind::Vector(vec![circ, square(100.0, 30.0, 40.0)]), link_base: None });
-        p.objects.push(Object { id: 2, layer: 1, transform: Affine::IDENTITY, kind: ObjKind::Vector(vec![square(150.0, 120.0, 30.0)]), link_base: None });
+        p.objects.push(Object { id: 1, layer: 0, transform: Affine::IDENTITY, kind: ObjKind::Vector(vec![circ, square(100.0, 30.0, 40.0)]), nonzero_fill: false, link_base: None });
+        p.objects.push(Object { id: 2, layer: 1, transform: Affine::IDENTITY, kind: ObjKind::Vector(vec![square(150.0, 120.0, 30.0)]), nonzero_fill: false, link_base: None });
         let raster = RasterImage::new(3, 2, vec![0, 255, 0, 255, 0, 255]);
         p.objects.push(Object {
             id: 3,
             layer: 2,
             transform: Affine::translate(200.0, 20.0).then_after(&Affine::scale(45.0, 20.0)),
             kind: ObjKind::Image(Arc::new(raster)),
+            nonzero_fill: false,
             link_base: None,
         });
         p

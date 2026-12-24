@@ -1,6 +1,6 @@
 [package]
 name = "rigelcut"
-version = "0.7.1"
+version = "0.7.2"
 edition = "2024"
 rust-version = "1.96"
 license = "GPL-3.0-or-later OR LicenseRef-Commercial"
@@ -27,7 +27,7 @@ required-features = ["desktop"]
 [dependencies]
 anyhow = "1.0.105"
 base64 = "0.23.1"
-dirs = "6"
+dirs = "7"
 eframe = { version = "0.38.0", optional = true }
 i_overlay = "9.3"
 image = "0.25.10"

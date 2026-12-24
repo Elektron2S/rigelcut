@@ -28,11 +28,11 @@
 //!
 //! What counts as occupied:
 //! * images: their whole rectangle;
-//! * Fill-layer vectors (engraving): everything inside their outer outlines;
+//! * Fill-layer vectors (engraving): everything inside their outer outlines, implicitly closed;
 //! * Line-layer vectors (cut / score): the inside of closed outlines with the
 //!   even-odd rule over all of them, so the hole of a cut-out (a closed outline
 //!   inside another) is free space when `use_holes` is on; otherwise solid like Fill;
-//! * open paths: the line itself (plus the gap).
+//! * open line-layer paths: the line itself (plus the gap).
 //!
 //! The filler itself is always treated as solid (its own holes are not used).
 
@@ -140,7 +140,13 @@ pub fn object_shape(o: &Object, mode: LayerMode, use_holes: bool) -> Shape {
         ObjKind::Image(_) => Shape { paths: vec![PathData { pts: o.image_corners().to_vec(), closed: true }], rule: FillRule::Solid },
         ObjKind::Vector(_) => {
             let rule = if mode.is_path() && use_holes { FillRule::EvenOdd } else { FillRule::Solid };
-            Shape { paths: o.world_paths(), rule }
+            let mut paths = o.world_paths();
+            if mode == LayerMode::Fill {
+                for path in &mut paths {
+                    path.closed |= path.pts.len() >= 3;
+                }
+            }
+            Shape { paths, rule }
         }
     }
 }
@@ -585,6 +591,7 @@ pub struct FillPlan {
     /// (colour, mode) of each filler object's layer, so commit can find or create it.
     pub layer_keys: Vec<([u8; 3], LayerMode)>,
     pub input: NestInput,
+    pub import_notice: Option<String>,
 }
 
 /// Import `filler_svg` and set up a fill of `area` around the project's output art
@@ -599,8 +606,14 @@ pub fn prepare_fill(
     opts: NestOptions,
 ) -> anyhow::Result<FillPlan> {
     let mut scratch = project.clone();
-    let ids = crate::import::import_svg(&mut scratch, filler_svg, tolerance)?;
-    plan_from_scratch(project, &scratch, &ids, area, skip, use_holes, opts)
+    let (ids, report) = crate::import::import_svg(&mut scratch, filler_svg, tolerance)?;
+    let notice = report.notice();
+    let mut plan = plan_from_scratch(project, &scratch, &ids, area, skip, use_holes, opts).map_err(|err| match &notice {
+        Some(note) => err.context(note.clone()),
+        None => err,
+    })?;
+    plan.import_notice = notice;
+    Ok(plan)
 }
 
 fn plan_from_scratch(
@@ -626,7 +639,7 @@ fn plan_from_scratch(
         shapes.push(s);
     }
     let obstacles = project_obstacles(project, skip, use_holes);
-    Ok(FillPlan { filler, layer_keys, input: NestInput { area, obstacles, filler: shapes, opts } })
+    Ok(FillPlan { filler, layer_keys, input: NestInput { area, obstacles, filler: shapes, opts }, import_notice: None })
 }
 
 /// Add the placed copies to the project, on the layers the filler would get on import.
@@ -823,6 +836,7 @@ mod tests {
         .unwrap();
         let o = NestOptions { gap: 1.0, margin: 0.0, rotations: vec![0.0], max_copies: 3, resolution: Some(0.25) };
         let plan = prepare_fill(&p, &svg, 0.05, rect_area(&bed(100.0, 100.0)), &[], true, o).unwrap();
+        assert!(plan.import_notice.is_none());
         assert_eq!(plan.filler.len(), 2);
         let r = nest(&plan.input);
         assert_eq!(r.placements.len(), 3);
@@ -841,6 +855,79 @@ mod tests {
         }
         assert!(prepare_fill(&p, &dir.join("missing.svg"), 0.05, rect_area(&bed(100.0, 100.0)), &[], true, NestOptions::default()).is_err());
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn nesting_avoids_engraved_interior_of_an_open_svg_fill() {
+        let area = BBox { min: P::new(10.0, 10.0), max: P::new(15.0, 15.0) };
+        let mut placements = Vec::new();
+        for paint in ["", r#"stroke="red" stroke-opacity="0""#] {
+            let svg = format!(
+                r#"<svg xmlns="http://www.w3.org/2000/svg" width="30mm" height="30mm" viewBox="0 0 30 30">
+                <path d="M 3 3 H 27 V 27 H 3" fill="black" {paint}/>
+                </svg>"#
+            );
+            let mut project = Project::default();
+            crate::import::import_svg_str(&mut project, &svg, 0.05).unwrap();
+            let settings = crate::model::Settings::default();
+            let gcode = crate::gcode::generate(&project, &settings, &Default::default());
+            assert!(crate::gcode::interpret(&gcode, &settings, 18000.0, 2000.0).1.cut_mm > 0.0);
+
+            let inp = input(area, project_obstacles(&project, &[], true), vec![solid(rect(0.0, 0.0, 2.0, 2.0))], opts(0.0, 0.0, 0.0));
+            placements.push(nest(&inp).placements.len());
+        }
+        assert_eq!(placements, [0, 0], "no copies fit inside either engraved region");
+    }
+
+    #[test]
+    fn svg_filler_reports_and_omits_masked_artwork() {
+        let p = Project::default();
+        let dir = std::env::temp_dir().join(format!("rigelcut-nest-svg-mask-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let svg = dir.join("filler.svg");
+        let masked = r#"<defs><mask id="hide"><rect width="10" height="10" fill="black"/></mask></defs>
+            <rect width="8" height="8" mask="url(#hide)"/>"#;
+        let prepare = |shapes: &str| {
+            std::fs::write(&svg, format!(r#"<svg xmlns="http://www.w3.org/2000/svg" width="10" height="10">{shapes}</svg>"#)).unwrap();
+            prepare_fill(&p, &svg, 0.05, rect_area(&bed(100.0, 100.0)), &[], true, NestOptions::default())
+        };
+        let mixed = format!(r#"{masked}<circle cx="5" cy="5" r="2" fill="blue"/>"#);
+        let plan = prepare(&mixed).unwrap();
+        assert_eq!(plan.filler.len(), 1);
+        assert_eq!(plan.layer_keys, vec![([0, 0, 255], LayerMode::Fill)]);
+        let warning = plan.import_notice.unwrap();
+        let err = prepare(masked).unwrap_err();
+        std::fs::remove_dir_all(&dir).unwrap();
+        assert!(warning.contains("SVG masks are unsupported; masked artwork was skipped"));
+        assert!(format!("{err:#}").contains(&warning));
+    }
+
+    #[test]
+    fn prepare_fill_preserves_linked_image_warnings() {
+        let dir = std::env::temp_dir().join(format!("rigelcut-nest-image-notice-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let svg = dir.join("filler.svg");
+        let prepare = |art| {
+            std::fs::write(
+                &svg,
+                format!(
+                    r#"<svg xmlns="http://www.w3.org/2000/svg" width="50" height="50">
+                        {art}<image href="missing-filler.png" width="10" height="10"/>
+                    </svg>"#
+                ),
+            )
+            .unwrap();
+            prepare_fill(&Project::default(), &svg, 0.05, rect_area(&bed(100.0, 100.0)), &[], true, NestOptions::default())
+        };
+        let result = prepare(r#"<rect width="30" height="30"/>"#);
+        let empty = prepare("");
+        std::fs::remove_dir_all(&dir).unwrap();
+
+        let plan = result.unwrap();
+        assert_eq!(plan.filler.len(), 1);
+        assert!(plan.import_notice.unwrap().contains("\"missing-filler.png\""));
+        let err = format!("{:#}", empty.unwrap_err());
+        assert!(err.contains("no visible shapes or images") && err.contains("\"missing-filler.png\""), "{err}");
     }
 
     #[test]
@@ -905,7 +992,7 @@ mod tests {
         // outer plate and its hole as two separate objects (as they come from an SVG)
         for pts in [rect(0.0, 0.0, 100.0, 100.0), rect(30.0, 30.0, 40.0, 40.0)] {
             let id = p.alloc_id();
-            p.objects.push(Object { id, layer: 0, transform: Affine::IDENTITY, kind: ObjKind::Vector(vec![PathData { pts, closed: true }]), link_base: None });
+            p.objects.push(Object { id, layer: 0, transform: Affine::IDENTITY, kind: ObjKind::Vector(vec![PathData { pts, closed: true }]), nonzero_fill: false, link_base: None });
         }
         p
     }
@@ -964,7 +1051,7 @@ mod tests {
     fn apply_fill_adds_copies_and_keeps_existing_art() {
         let mut p = plate_project(true);
         let before = p.objects.clone();
-        let src = Object { id: 99, layer: 0, transform: Affine::translate(5.0, 5.0), kind: ObjKind::Vector(vec![PathData { pts: rect(0.0, 0.0, 2.0, 2.0), closed: true }]), link_base: Some(Affine::IDENTITY) };
+        let src = Object { id: 99, layer: 0, transform: Affine::translate(5.0, 5.0), kind: ObjKind::Vector(vec![PathData { pts: rect(0.0, 0.0, 2.0, 2.0), closed: true }]), nonzero_fill: false, link_base: Some(Affine::IDENTITY) };
         let ts = [Affine::translate(10.0, 0.0), Affine::rotate_deg(90.0)];
         let ids = apply_fill(&mut p, std::slice::from_ref(&src), &ts);
         assert_eq!(ids.len(), 2);

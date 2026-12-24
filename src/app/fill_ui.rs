@@ -112,7 +112,7 @@ impl App {
             return;
         }
         let name = path.file_name().map_or_else(|| path.display().to_string(), |n| n.to_string_lossy().into_owned());
-        self.fill.last = None;
+        self.fill.last = plan.import_notice.clone();
         self.fill.running = Some(Running { rx, plan, rev: self.rev, started: Instant::now(), name });
     }
 
@@ -132,18 +132,26 @@ impl App {
             return;
         }
         let n = r.placements.len();
-        if n == 0 {
+        let mut msg = if n == 0 {
             let msg = format!("No room for a copy of {} (gap {} mm)", run.name, self.fill.gap);
             self.fill.last = Some(msg.clone());
-            self.info(msg);
-            return;
+            msg
+        } else {
+            self.checkpoint();
+            let ids = nest::commit_fill(&mut self.project, &run.plan, &r.placements);
+            self.sel = ids.into_iter().collect();
+            let rotated = r.angles.iter().filter(|a| **a != 0.0).count();
+            self.fill.last = Some(format!("Placed {n} copies ({rotated} rotated)"));
+            format!("Placed {n} copies of {} ({rotated} rotated) in {secs:.1} s – Ctrl+Z to undo", run.name)
+        };
+        if let Some(note) = &run.plan.import_notice {
+            msg.push_str("; ");
+            msg.push_str(note);
+            if let Some(last) = &mut self.fill.last {
+                last.push_str("; ");
+                last.push_str(note);
+            }
         }
-        self.checkpoint();
-        let ids = nest::commit_fill(&mut self.project, &run.plan, &r.placements);
-        self.sel = ids.into_iter().collect();
-        let rotated = r.angles.iter().filter(|a| **a != 0.0).count();
-        let msg = format!("Placed {n} copies of {} ({rotated} rotated) in {secs:.1} s – Ctrl+Z to undo", run.name);
-        self.fill.last = Some(format!("Placed {n} copies ({rotated} rotated)"));
         self.info(msg);
     }
 

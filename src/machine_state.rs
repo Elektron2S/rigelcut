@@ -125,6 +125,10 @@ impl MachineState {
         self.job.is_some()
     }
 
+    pub fn can_start_job(&self) -> bool {
+        self.is_connected() && !self.is_busy() && self.state_str() == Some("Idle")
+    }
+
     pub fn status(&self) -> Option<&Status> {
         self.status.as_ref()
     }

@@ -307,7 +307,7 @@ struct AutoBaud {
 
 struct Pending {
     len: usize,
-    job: bool,
+    job_line: Option<String>,
 }
 
 struct Worker {
@@ -325,7 +325,7 @@ struct Worker {
     job_total: usize,
     job_done: usize,
     job_active: bool,
-    job_error: Option<String>,
+    job_rejection: Option<String>,
     status: Status,
     last_poll: Instant,
     stop_at: Option<Instant>,
@@ -392,6 +392,7 @@ impl Worker {
         self.sd_job = false;
         self.sd_seen = false;
         self.job.clear();
+        let msg = self.job_rejection.take().unwrap_or(msg);
         self.emit(DevEvent::JobFinished { ok, msg });
     }
 
@@ -566,23 +567,30 @@ impl Worker {
                 // together), so this never underflows; saturate anyway rather than panic.
                 self.in_flight_bytes = self.in_flight_bytes.saturating_sub(p.len);
             }
-            let job_line = p.as_ref().is_some_and(|p| p.job);
-            if job_line {
-                self.job_done += 1;
-                if line.starts_with("error") {
-                    self.log(LogKind::Error, format!("{line} (job line {})", self.job_done));
-                    self.job_error.get_or_insert(line.clone());
+            if let Some(command) = p.and_then(|p| p.job_line) {
+                if !self.job_active || self.job_rejection.is_some() {
+                    return;
                 }
+                if line != "ok" {
+                    if self.sd_job {
+                        self.log(LogKind::Error, format!("{line} (job line 1)"));
+                        self.finish_job(false, format!("Job finished with errors ({line})"));
+                    } else {
+                        let msg = format!("Controller rejected job line {}: {command} ({line})", self.job_done + 1);
+                        self.log(LogKind::Error, msg.clone());
+                        self.job_rejection = Some(msg);
+                        if self.stop_at.is_none() {
+                            self.begin_stop();
+                        }
+                    }
+                    return;
+                }
+                self.job_done += 1;
                 if self.job_done.is_multiple_of(20) || self.job_done == self.job_total {
                     self.emit(DevEvent::Progress { done: self.job_done, total: self.job_total });
                 }
-                if self.job_active && self.job.is_empty() && !self.in_flight.iter().any(|p| p.job) {
-                    let err = self.job_error.take();
-                    match err {
-                        None if self.sd_job => self.finish_job(true, "Job complete".into()),
-                        Some(e) => self.finish_job(false, format!("Job finished with errors ({e})")),
-                        None => {}
-                    }
+                if self.sd_job {
+                    self.finish_job(true, "Job complete".into());
                 }
                 return;
             }
@@ -633,6 +641,16 @@ impl Worker {
         true
     }
 
+    fn begin_stop(&mut self) {
+        self.job.clear();
+        self.manual.clear();
+        self.write(b"!");
+        if self.port.is_some() {
+            self.stop_at = Some(Instant::now() + Duration::from_millis(800));
+            self.log(LogKind::Info, "Stopping…");
+        }
+    }
+
     fn soft_reset(&mut self) {
         self.write(&[0x18]);
         if self.port.is_some() {
@@ -681,10 +699,11 @@ impl Worker {
                 };
                 self.log(LogKind::Sent, shown);
             }
-            self.in_flight.push_back(Pending { len, job });
             self.in_flight_bytes += len;
-            let mut data = line.into_bytes();
+            let mut data = Vec::with_capacity(len);
+            data.extend_from_slice(line.as_bytes());
             data.push(b'\n');
+            self.in_flight.push_back(Pending { len, job_line: job.then_some(line) });
             self.write(&data);
             if self.port.is_none() {
                 return;
@@ -722,7 +741,7 @@ impl Worker {
                 if b == 0x18 {
                     self.log(LogKind::Sent, "[soft reset]");
                     self.soft_reset();
-                } else {
+                } else if b != b'~' || self.job_rejection.is_none() {
                     self.write(&[b]);
                 }
             }
@@ -743,7 +762,6 @@ impl Worker {
                 self.job_done = 0;
                 self.job = lines;
                 self.job_active = true;
-                self.job_error = None;
                 self.log(LogKind::Info, format!("Starting {name} ({} lines)", self.job_total));
                 self.emit(DevEvent::Progress { done: 0, total: self.job_total });
             }
@@ -807,7 +825,6 @@ impl Worker {
                 self.job_total = 1;
                 self.job_done = 0;
                 self.job_active = true;
-                self.job_error = None;
                 self.sd_job = true;
                 self.sd_seen = false;
                 self.emit(DevEvent::Progress { done: 0, total: 1000 });
@@ -816,13 +833,7 @@ impl Worker {
                 if self.upload.is_some() {
                     self.upload = Some(PendingUpload::Stopping);
                 }
-                self.job.clear();
-                self.manual.clear();
-                self.write(b"!");
-                if self.port.is_some() {
-                    self.stop_at = Some(Instant::now() + Duration::from_millis(800));
-                    self.log(LogKind::Info, "Stopping…");
-                }
+                self.begin_stop();
             }
         }
     }
@@ -994,7 +1005,7 @@ impl Worker {
             job_total: 0,
             job_done: 0,
             job_active: false,
-            job_error: None,
+            job_rejection: None,
             status: Status::default(),
             last_poll: Instant::now(),
             stop_at: None,
@@ -1841,6 +1852,29 @@ mod tests {
     }
 
     #[test]
+    fn streamed_error_stops_before_sending_tenth_command() {
+        let rejected = "G123 X12345678";
+        let lines = (1..=10).map(|i| if i == 2 { rejected.into() } else { format!("G1 X{i:09}") }).collect();
+        let (mut w, ev, _, _, written) = test_worker(vec![b"ok\nerror:20\nok\nerror:21\n".to_vec(), b"<Hold:0>\n".to_vec()], false);
+        w.command(DevCmd::StartJob { name: "stream".into(), lines });
+        w.pump();
+        let before = written.lock().unwrap().clone();
+        assert_eq!(before.iter().filter(|&&b| b == b'\n').count(), 9);
+
+        w.tick();
+        assert_eq!(&written.lock().unwrap()[before.len()..], b"!", "sent a command after error:20");
+        w.command(DevCmd::Realtime(b'~'));
+        w.tick();
+        assert_eq!(&written.lock().unwrap()[before.len()..], b"!\x18");
+        let events: Vec<_> = ev.try_iter().collect();
+        assert!(events.windows(2).any(|pair| matches!(pair,
+            [DevEvent::Progress { done: 1, total: 10 }, DevEvent::JobFinished { ok: false, msg }]
+                if msg.contains("line 2") && msg.contains(rejected) && msg.contains("error:20")
+        )), "{events:?}");
+        assert_eq!(events.iter().filter(|e| matches!(e, DevEvent::JobFinished { .. })).count(), 1);
+    }
+
+    #[test]
     fn unsolicited_ok_and_error_lines_are_harmless() {
         let (mut w, ev, ..) = test_worker(vec![], false);
         // nothing in flight: these used to be one `-=` away from an underflow panic
@@ -1848,12 +1882,13 @@ mod tests {
         assert_eq!(w.in_flight_bytes, 0);
         start_job(&mut w, 2);
         w.feed_rx(b"error:22\nok\nok\nok\n");
+        w.feed_rx(b"<Hold:0>\n");
         let evs: Vec<_> = ev.try_iter().collect();
         let fin = evs.iter().find_map(|e| match e {
             DevEvent::JobFinished { ok, msg } => Some((*ok, msg.clone())),
             _ => None,
         });
-        assert_eq!(fin, Some((false, "Job finished with errors (error:22)".into())));
+        assert_eq!(fin, Some((false, "Controller rejected job line 1: G1 X0 (error:22)".into())));
         assert_eq!((w.in_flight.len(), w.in_flight_bytes), (0, 0));
     }
 

@@ -1,7 +1,8 @@
 //! Importers: SVG (via usvg, text converted to outlines) and bitmap images.
 
+use std::collections::BTreeSet;
 use std::path::{Path, PathBuf};
-use std::sync::Arc;
+use std::sync::{Arc, Mutex};
 
 use anyhow::{Context, Result};
 use i_overlay::core::fill_rule::FillRule;
@@ -10,6 +11,7 @@ use i_overlay::float::clip::FloatClip;
 use i_overlay::float::simplify::SimplifyShape;
 use i_overlay::float::single::SingleFloatOverlay;
 use i_overlay::string::clip::ClipRule;
+use usvg::tiny_skia_path::StrokeDash;
 
 use crate::geom::{Affine, P};
 use crate::model::{LayerMode, ObjKind, Object, PathData, Project, RasterImage, Settings};
@@ -18,22 +20,45 @@ const PX_TO_MM: f64 = 25.4 / 96.0;
 
 pub type SvgSourceIds = Vec<(u64, Option<String>)>;
 
+#[derive(Default)]
+pub struct SvgReport {
+    unresolved_images: BTreeSet<String>,
+    pub masked_artwork_skipped: bool,
+}
+
+impl SvgReport {
+    pub fn notice(&self) -> Option<String> {
+        let mut notes = Vec::new();
+        if self.masked_artwork_skipped {
+            notes.push("SVG masks are unsupported; masked artwork was skipped".to_owned());
+        }
+        if !self.unresolved_images.is_empty() {
+            let hrefs: Vec<_> = self.unresolved_images.iter().map(|href| format!("{href:?}")).collect();
+            notes.push(format!("could not load linked SVG image(s): {}", hrefs.join(", ")));
+        }
+        (!notes.is_empty()).then(|| format!("warning: {}", notes.join("; ")))
+    }
+}
+
 /// Load project and artwork files in order. A project file replaces the design;
-/// SVG, DXF and bitmap imports add to it. Nonempty DXF notices go to `report_dxf`.
-pub fn load_inputs(inputs: &[PathBuf], settings: &Settings, mut report_dxf: impl FnMut(&Path, &str)) -> Result<Project> {
+/// SVG, DXF and bitmap imports add to it. Import notices go to `report_notice`.
+pub fn load_inputs(inputs: &[PathBuf], settings: &Settings, mut report_notice: impl FnMut(&Path, &str)) -> Result<Project> {
     let mut project = Project::default();
     for f in inputs {
         let ext = f.extension().and_then(|e| e.to_str()).unwrap_or("").to_ascii_lowercase();
         match ext.as_str() {
             Project::EXTENSION => project = Project::load(f)?,
             "svg" | "svgz" => {
-                import_svg(&mut project, f, settings.curve_tolerance)?;
+                let (_, report) = import_svg(&mut project, f, settings.curve_tolerance)?;
+                if let Some(note) = report.notice() {
+                    report_notice(f, &note);
+                }
             }
             "dxf" => {
                 let (_, report) = crate::dxf::import_dxf(&mut project, f, settings.curve_tolerance)?;
                 let note = report.summary();
                 if !note.is_empty() {
-                    report_dxf(f, &note);
+                    report_notice(f, &note);
                 }
             }
             _ => {
@@ -47,16 +72,16 @@ pub fn load_inputs(inputs: &[PathBuf], settings: &Settings, mut report_dxf: impl
 pub fn decode_bitmap(bytes: &[u8]) -> Result<RasterImage> {
     let img = image::load_from_memory(bytes).context("decoding image")?.to_rgba8();
     let (w, h) = img.dimensions();
-    let luma = img
-        .pixels()
-        .map(|p| {
-            let [r, g, b, a] = p.0;
-            let l = 0.299 * r as f64 + 0.587 * g as f64 + 0.114 * b as f64;
-            let a = a as f64 / 255.0;
-            (l * a + 255.0 * (1.0 - a)).round().clamp(0.0, 255.0) as u8
-        })
-        .collect();
-    Ok(RasterImage::new(w, h, luma))
+    let n = (w as usize).saturating_mul(h as usize);
+    let mut luma = Vec::with_capacity(n);
+    let mut alpha = Vec::with_capacity(n);
+    for p in img.pixels() {
+        let [r, g, b, a] = p.0;
+        let l = (0.299 * r as f64 + 0.587 * g as f64 + 0.114 * b as f64).round().clamp(0.0, 255.0) as u8;
+        luma.push(l);
+        alpha.push(a);
+    }
+    Ok(RasterImage::with_alpha(w, h, luma, alpha))
 }
 
 /// Import a PNG/JPG/BMP/... file as an Image object centred on the bed.
@@ -74,62 +99,81 @@ pub fn import_bitmap(project: &mut Project, path: &Path, bed: (f64, f64)) -> Res
     let layer = project.layer_for_color([0, 0, 0], LayerMode::Image);
     let id = project.alloc_id();
     let transform = Affine::translate((bed.0 - w) / 2.0, (bed.1 - h) / 2.0).then_after(&Affine::scale(w, h));
-    project.objects.push(Object { id, layer, transform, kind: ObjKind::Image(Arc::new(img)), link_base: None });
+    project.objects.push(Object { id, layer, transform, kind: ObjKind::Image(Arc::new(img)), nonzero_fill: false, link_base: None });
     project.place_new_layers(first_new);
     Ok(vec![id])
 }
 
-pub fn import_svg(project: &mut Project, path: &Path, tolerance: f64) -> Result<Vec<u64>> {
+pub fn import_svg(project: &mut Project, path: &Path, tolerance: f64) -> Result<(Vec<u64>, SvgReport)> {
     import_svg_with_resources(project, path, path.parent(), tolerance)
 }
 
-fn svg_image_resolver() -> usvg::ImageHrefResolver<'static> {
+fn svg_image_resolver(report: &Mutex<SvgReport>) -> usvg::ImageHrefResolver<'_> {
     let resolve_path = usvg::ImageHrefResolver::default_string_resolver();
+    let resolve_link = move |href: &str, opts: &usvg::Options, resolvers: &usvg::Resolvers| {
+        #[cfg(any(unix, windows, target_os = "redox", target_os = "wasi", target_os = "hermit"))]
+        if href.get(..7).is_some_and(|prefix| prefix.eq_ignore_ascii_case("file://")) {
+            let url = url::Url::parse(href).ok()?;
+            if url.host_str().is_some() {
+                return None;
+            }
+            let path = url.to_file_path().ok()?;
+            return resolve_path(path.to_str()?, opts, resolvers);
+        }
+        if href.contains('%') && url::Url::parse(href).is_err()
+            && let Ok(decoded) = percent_encoding::percent_decode_str(href).decode_utf8()
+            && !matches!(Path::new(decoded.as_ref()).components().next(),
+                Some(std::path::Component::Prefix(_) | std::path::Component::RootDir))
+            && let Some(image) = resolve_path(&decoded, opts, resolvers)
+        {
+            return Some(image);
+        }
+        resolve_path(href, opts, resolvers)
+    };
     usvg::ImageHrefResolver {
         resolve_string: Box::new(move |href, opts, resolvers| {
-            #[cfg(any(unix, windows, target_os = "redox", target_os = "wasi", target_os = "hermit"))]
-            if href.get(..7).is_some_and(|prefix| prefix.eq_ignore_ascii_case("file://")) {
-                let url = url::Url::parse(href).ok()?;
-                if url.host_str().is_some() {
-                    return None;
-                }
-                let path = url.to_file_path().ok()?;
-                return resolve_path(path.to_str()?, opts, resolvers);
+            let image = resolve_link(href, opts, resolvers).filter(|kind| match kind {
+                usvg::ImageKind::PNG(bytes)
+                | usvg::ImageKind::JPEG(bytes)
+                | usvg::ImageKind::GIF(bytes)
+                | usvg::ImageKind::WEBP(bytes) => decode_bitmap(bytes).is_ok(),
+                usvg::ImageKind::SVG(_) => true,
+            });
+            if image.is_none() && !href.get(..5).is_some_and(|prefix| prefix.eq_ignore_ascii_case("data:")) {
+                report.lock().unwrap().unresolved_images.insert(href.to_owned());
             }
-            if href.contains('%') && url::Url::parse(href).is_err()
-                && let Ok(decoded) = percent_encoding::percent_decode_str(href).decode_utf8()
-                && !matches!(Path::new(decoded.as_ref()).components().next(),
-                    Some(std::path::Component::Prefix(_) | std::path::Component::RootDir))
-                && let Some(image) = resolve_path(&decoded, opts, resolvers)
-            {
-                return Some(image);
-            }
-            resolve_path(href, opts, resolvers)
+            image
         }),
         ..Default::default()
     }
 }
 
-pub fn import_svg_with_resources(project: &mut Project, path: &Path, resources_dir: Option<&Path>, tolerance: f64) -> Result<Vec<u64>> {
-    Ok(import_svg_with_source_ids(project, path, resources_dir, tolerance)?
-        .into_iter()
-        .map(|(id, _)| id)
-        .collect())
+pub fn import_svg_with_resources(
+    project: &mut Project,
+    path: &Path,
+    resources_dir: Option<&Path>,
+    tolerance: f64,
+) -> Result<(Vec<u64>, SvgReport)> {
+    let (ids, report) = import_svg_with_source_ids(project, path, resources_dir, tolerance)?;
+    Ok((ids.into_iter().map(|(id, _)| id).collect(), report))
 }
 
-/// Import SVG objects and return their local and source IDs in append order.
+/// Import SVG objects and return their local and source IDs in append order, plus import notices.
 pub fn import_svg_with_source_ids(
     project: &mut Project,
     path: &Path,
     resources_dir: Option<&Path>,
     tolerance: f64,
-) -> Result<SvgSourceIds> {
+) -> Result<(SvgSourceIds, SvgReport)> {
     let data = std::fs::read(path).with_context(|| format!("reading {}", path.display()))?;
     let opt = usvg::Options { resources_dir: resources_dir.map(Path::to_path_buf), ..Default::default() };
     let fonts = crate::fonts::svg_resolver();
-    let resolvers = usvg::Resolvers { font: &fonts, image_href: svg_image_resolver() };
-    let tree = usvg::Tree::from_data(&data, &opt, &resolvers).context("parsing SVG")?;
-    Ok(import_svg_tree(project, &tree, tolerance))
+    let report = Mutex::new(SvgReport::default());
+    let tree = {
+        let resolvers = usvg::Resolvers { font: &fonts, image_href: svg_image_resolver(&report) };
+        usvg::Tree::from_data(&data, &opt, &resolvers).context("parsing SVG")?
+    };
+    Ok(import_svg_tree(project, &tree, tolerance, report.into_inner().unwrap()))
 }
 
 /// Import SVG source text, outlining text with system fonts or the bundled fallback.
@@ -137,20 +181,21 @@ pub fn import_svg_str(project: &mut Project, svg: &str, tolerance: f64) -> Resul
     let fonts = crate::fonts::svg_resolver();
     let resolvers = usvg::Resolvers { font: &fonts, ..Default::default() };
     let tree = usvg::Tree::from_str(svg, &usvg::Options::default(), &resolvers)?;
-    Ok(import_svg_tree(project, &tree, tolerance).into_iter().map(|(id, _)| id).collect())
+    let (ids, _) = import_svg_tree(project, &tree, tolerance, SvgReport::default());
+    Ok(ids.into_iter().map(|(id, _)| id).collect())
 }
 
-fn import_svg_tree(project: &mut Project, tree: &usvg::Tree, tolerance: f64) -> SvgSourceIds {
+fn import_svg_tree(project: &mut Project, tree: &usvg::Tree, tolerance: f64, report: SvgReport) -> (SvgSourceIds, SvgReport) {
     let page_h = tree.size().height() as f64 * PX_TO_MM;
     // px (y down) -> world mm (y up, page bottom-left at origin)
     let to_world = Affine { a: PX_TO_MM, b: 0.0, c: 0.0, d: -PX_TO_MM, e: 0.0, f: page_h };
-    let mut ids = Vec::new();
+    let mut imported = (Vec::new(), report);
     // Layers are created in file order; put engraving first and cutting last
     // (existing layers stay where they are).
     let first_new = project.layers.len();
-    walk_group(project, tree.root(), &to_world, tolerance, None, None, &mut ids);
+    walk_group(project, tree.root(), &to_world, tolerance, None, None, &mut imported);
     project.place_new_layers(first_new);
-    ids
+    imported
 }
 
 fn ts_to_affine(t: usvg::Transform) -> Affine {
@@ -168,14 +213,41 @@ type Region = Vec<Vec<[f64; 2]>>;
 
 fn flatten_world(p: &usvg::Path, transform: &Affine, tol: f64, clipped: bool) -> Vec<PathData> {
     let m = transform.then_after(&ts_to_affine(p.abs_transform()));
-    let scale = (if clipped {
+    let dash = p.stroke().and_then(|stroke| {
+        let array = stroke.dasharray()?;
+        array
+            .iter()
+            .skip(1)
+            .step_by(2)
+            .any(|&gap| gap > 0.0)
+            .then_some((array, stroke.dashoffset()))
+    });
+    let scale = (if clipped || dash.is_some() {
         m.a.hypot(m.b).max(m.c.hypot(m.d))
     } else {
         (m.a * m.d - m.b * m.c).abs().sqrt()
-    }).max(1e-9);
-    flatten(p.data(), tol / scale)
+    })
+    .max(1e-9);
+    let local_tol = tol / scale;
+    let dashed = dash.and_then(|(array, offset)| {
+        // Dash lengths are measured in SVG user units, before applying the transform.
+        StrokeDash::new(array.to_vec(), offset)
+            .and_then(|dash| p.data().dash(&dash, (0.5 / local_tol) as f32))
+    });
+    flatten(dashed.as_ref().unwrap_or_else(|| p.data()), local_tol)
         .into_iter()
-        .map(|pd| PathData { pts: pd.pts.into_iter().map(|q| m.apply(q)).collect(), closed: pd.closed })
+        .filter_map(|mut pd| {
+            if dashed.is_some() {
+                pd.pts.dedup();
+                if pd.pts.len() < 2 {
+                    return None;
+                }
+            }
+            Some(PathData {
+                pts: pd.pts.into_iter().map(|q| m.apply(q)).collect(),
+                closed: pd.closed,
+            })
+        })
         .collect()
 }
 
@@ -224,18 +296,16 @@ fn clip_region(clip: &usvg::ClipPath, target: &Affine, tol: f64) -> Region {
     }
 }
 
-fn clip_vector(paths: Vec<PathData>, p: &usvg::Path, region: &Region) -> Vec<PathData> {
-    if p.stroke().is_none() {
-        return p.fill().map_or_else(Vec::new, |fill| {
-            intersect(&polygon_region(paths, fill), region)
-                .into_iter()
-                .map(|contour| {
-                    let mut pts: Vec<_> = contour.into_iter().map(|[x, y]| P::new(x, y)).collect();
-                    pts.push(pts[0]);
-                    PathData { pts, closed: true }
-                })
-                .collect()
-        });
+fn clip_vector(paths: Vec<PathData>, fill: Option<&usvg::Fill>, region: &Region) -> Vec<PathData> {
+    if let Some(fill) = fill {
+        return intersect(&polygon_region(paths, fill), region)
+            .into_iter()
+            .map(|contour| {
+                let mut pts: Vec<_> = contour.into_iter().map(|[x, y]| P::new(x, y)).collect();
+                pts.push(pts[0]);
+                PathData { pts, closed: true }
+            })
+            .collect();
     }
     let rule = ClipRule { invert: false, boundary_included: true };
     paths
@@ -270,8 +340,15 @@ fn walk_group(
     tol: f64,
     inherited_clip: Option<&Region>,
     inherited_layer: Option<u32>,
-    ids: &mut SvgSourceIds,
+    imported: &mut (SvgSourceIds, SvgReport),
 ) {
+    if g.opacity().get() == 0.0 {
+        return;
+    }
+    if g.mask().is_some() {
+        imported.1.masked_artwork_skipped = true;
+        return;
+    }
     let local_clip = g.clip_path().map(|clip| {
         let region = clip_region(clip, &to_world.then_after(&ts_to_affine(g.abs_transform())), tol);
         match inherited_clip {
@@ -288,25 +365,26 @@ fn walk_group(
         .strip_prefix("fb-layer-")
         .and_then(|id| id.parse().ok())
         .or(inherited_layer);
-    let start = ids.len();
+    let start = imported.0.len();
     for node in g.children() {
         match node {
-            usvg::Node::Group(g) => walk_group(project, g, to_world, tol, clip, source_layer, ids),
-            usvg::Node::Text(t) => walk_group(project, t.flattened(), to_world, tol, clip, source_layer, ids),
+            usvg::Node::Group(g) => walk_group(project, g, to_world, tol, clip, source_layer, imported),
+            usvg::Node::Text(t) => walk_group(project, t.flattened(), to_world, tol, clip, source_layer, imported),
             usvg::Node::Path(p) => {
                 if !p.is_visible() {
                     continue;
                 }
-                let (color, mode) = if let Some(s) = p.stroke() {
-                    (paint_color(s.paint()), LayerMode::Line)
-                } else if let Some(f) = p.fill() {
-                    (paint_color(f.paint()), LayerMode::Fill)
+                let (color, mode, fill) = if let Some(s) = p.stroke().filter(|s| s.opacity().get() != 0.0) {
+                    (paint_color(s.paint()), LayerMode::Line, None)
+                } else if let Some(f) = p.fill().filter(|f| f.opacity().get() != 0.0) {
+                    (paint_color(f.paint()), LayerMode::Fill, Some(f))
                 } else {
                     continue;
                 };
+                let nonzero_fill = clip.is_none() && fill.is_some_and(|f| f.rule() == usvg::FillRule::NonZero);
                 let paths = flatten_world(p, to_world, tol, clip.is_some());
                 let paths = match clip {
-                    Some(region) => clip_vector(paths, p, region),
+                    Some(region) => clip_vector(paths, fill, region),
                     None => paths,
                 };
                 if paths.is_empty() {
@@ -314,8 +392,8 @@ fn walk_group(
                 }
                 let layer = project.layer_for_svg_color(color, mode, source_layer);
                 let id = project.alloc_id();
-                project.objects.push(Object { id, layer, transform: Affine::IDENTITY, kind: ObjKind::Vector(paths), link_base: None });
-                ids.push((id, (!p.id().is_empty()).then(|| p.id().to_owned())));
+                project.objects.push(Object { id, layer, transform: Affine::IDENTITY, kind: ObjKind::Vector(paths), nonzero_fill, link_base: None });
+                imported.0.push((id, (!p.id().is_empty()).then(|| p.id().to_owned())));
             }
             usvg::Node::Image(img) => {
                 if !img.is_visible() {
@@ -344,13 +422,13 @@ fn walk_group(
                 }
                 let layer = project.layer_for_color([0, 0, 0], LayerMode::Image);
                 let id = project.alloc_id();
-                project.objects.push(Object { id, layer, transform, kind: ObjKind::Image(Arc::new(raster)), link_base: None });
-                ids.push((id, (!img.id().is_empty()).then(|| img.id().to_owned())));
+                project.objects.push(Object { id, layer, transform, kind: ObjKind::Image(Arc::new(raster)), nonzero_fill: false, link_base: None });
+                imported.0.push((id, (!img.id().is_empty()).then(|| img.id().to_owned())));
             }
         }
     }
     if !g.id().is_empty() {
-        for (_, source_id) in &mut ids[start..] {
+        for (_, source_id) in &mut imported.0[start..] {
             source_id.get_or_insert_with(|| g.id().to_owned());
         }
     }
@@ -460,6 +538,261 @@ mod tests {
 
     fn page(body: &str) -> String {
         format!(r#"<svg xmlns="http://www.w3.org/2000/svg" width="100mm" height="100mm" viewBox="0 0 100 100">{body}</svg>"#)
+    }
+
+    #[test]
+    fn svg_dashed_stroke_limits_exported_burn() {
+        let mut project = Project::default();
+        let settings = crate::model::Settings::default();
+        import_svg_str(
+            &mut project,
+            include_str!("../tests/fixtures/dashed_stroke.svg"),
+            settings.curve_tolerance,
+        )
+        .unwrap();
+        let gcode =
+            crate::gcode::generate(&project, &settings, &crate::gcode::JobOptions::default());
+        let (segments, stats) = crate::gcode::interpret(&gcode, &settings, 18000.0, 2000.0);
+        assert!(
+            (stats.cut_mm - 10.0).abs() < 1e-6,
+            "expected 10 mm burn, got {}",
+            stats.cut_mm
+        );
+        assert_eq!(segments.iter().filter(|s| s.s.is_some()).count(), 5);
+    }
+
+    #[test]
+    fn svg_dashes_above_the_split_limit_keep_the_original_path() {
+        let mut project = Project::default();
+        import_svg_str(
+            &mut project,
+            &page(
+                r#"<path d="M10 10h20" fill="none" stroke="black"
+                     stroke-dasharray="0.000001 0.000001"/>"#,
+            ),
+            0.02,
+        )
+        .unwrap();
+        assert_eq!(project.objects.len(), 1);
+        let stroke = paths(&project.objects[0]);
+        assert_eq!(stroke.len(), 1);
+        assert_eq!(stroke[0].pts.len(), 2);
+        assert!((stroke[0].pts[0].dist(stroke[0].pts[1]) - 20.0).abs() < 1e-4);
+    }
+
+    #[test]
+    fn svg_dashes_use_local_units_and_restart_on_each_subpath() {
+        let mut project = Project::default();
+        import_svg_str(
+            &mut project,
+            &page(
+                r#"<path d="M10 10h10 M10 20v10" transform="scale(2 3)" fill="none"
+                     stroke="black" stroke-dasharray="3" stroke-dashoffset="-1"/>"#,
+            ),
+            0.02,
+        )
+        .unwrap();
+        let dashes = paths(&project.objects[0]);
+        let expected = [
+            [P::new(22.0, 70.0), P::new(28.0, 70.0)],
+            [P::new(34.0, 70.0), P::new(40.0, 70.0)],
+            [P::new(20.0, 37.0), P::new(20.0, 28.0)],
+            [P::new(20.0, 19.0), P::new(20.0, 10.0)],
+        ];
+        assert_eq!(dashes.len(), expected.len());
+        for (dash, [start, end]) in dashes.iter().zip(expected) {
+            assert!(!dash.closed);
+            assert!(dash.pts[0].dist(start) < 1e-4, "{dash:?}");
+            assert!(dash.pts.last().unwrap().dist(end) < 1e-4, "{dash:?}");
+        }
+    }
+
+    #[test]
+    fn svg_dashes_follow_and_join_across_the_closing_edge() {
+        let mut project = Project::default();
+        import_svg_str(
+            &mut project,
+            &page(
+                r#"<path d="M10 10h4v3h-4z" fill="none" stroke="black"
+                     stroke-dasharray="4 2" stroke-dashoffset="1"/>
+                   <path d="M20 10h4v3h-4z" fill="none" stroke="black" stroke-dasharray="5 0"/>
+                   <path d="M30 10h4" fill="none" stroke="black" stroke-dasharray="0 2"/>"#,
+            ),
+            0.02,
+        )
+        .unwrap();
+        assert_eq!(project.objects.len(), 2);
+        let dashes = paths(&project.objects[0]);
+        assert_eq!(dashes.len(), 2);
+        assert!(dashes.iter().all(|dash| !dash.closed));
+        let seam = [P::new(10.0, 87.0), P::new(10.0, 90.0), P::new(13.0, 90.0)];
+        assert!(
+            dashes.iter().any(|dash| {
+                dash.pts.len() == seam.len()
+                    && dash
+                        .pts
+                        .iter()
+                        .zip(seam)
+                        .all(|(point, expected)| point.dist(expected) < 1e-4)
+            }),
+            "{dashes:?}"
+        );
+        let unbroken = paths(&project.objects[1]);
+        assert_eq!(unbroken.len(), 1);
+        assert!(unbroken[0].closed);
+    }
+
+    #[test]
+    fn svg_dashes_follow_curve_lengths() {
+        let mut project = Project::default();
+        import_svg_str(
+            &mut project,
+            &page(
+                r#"<path d="M20 10 A10 10 0 0 1 30 20" fill="none" stroke="black"
+                     stroke-dasharray="4 4"/>"#,
+            ),
+            0.02,
+        )
+        .unwrap();
+        let dashes = paths(&project.objects[0]);
+        assert_eq!(dashes.len(), 2);
+        for dash in dashes {
+            assert!(dash.pts.len() > 2);
+            let length = dash
+                .pts
+                .windows(2)
+                .map(|edge| edge[0].dist(edge[1]))
+                .sum::<f64>();
+            assert!((length - 4.0).abs() < 0.05, "{length}");
+        }
+    }
+
+    #[test]
+    fn svg_dashes_keep_their_phase_when_clipped() {
+        let mut project = Project::default();
+        import_svg_str(
+            &mut project,
+            &page(
+                r#"<clipPath id="window"><rect x="11" y="5" width="8" height="10"/></clipPath>
+                   <path d="M10 10h10" fill="none" stroke="black" stroke-dasharray="3 2"
+                     clip-path="url(#window)"/>"#,
+            ),
+            0.02,
+        )
+        .unwrap();
+        let mut spans: Vec<_> = paths(&project.objects[0])
+            .iter()
+            .map(|dash| {
+                let bounds = crate::geom::BBox::of_points(&dash.pts);
+                (bounds.min.x, bounds.max.x)
+            })
+            .collect();
+        spans.sort_by(|a, b| a.0.total_cmp(&b.0));
+        assert_eq!(spans.len(), 2);
+        for ((start, end), (expected_start, expected_end)) in
+            spans.into_iter().zip([(11.0, 13.0), (15.0, 18.0)])
+        {
+            assert!((start - expected_start).abs() < 1e-4, "{start}");
+            assert!((end - expected_end).abs() < 1e-4, "{end}");
+        }
+    }
+
+    #[test]
+    fn svg_unclipped_fill_rule_controls_burn() {
+        use crate::gcode::{JobOptions, generate, interpret};
+        use crate::model::Settings;
+
+        let settings = Settings::default();
+        let mut measured = Vec::new();
+        for (rule, inner) in [
+            (r#"fill-rule="nonzero""#, "M 10 10 H 20 V 20 H 10 Z"),
+            (r#"fill-rule="evenodd""#, "M 10 10 H 20 V 20 H 10 Z"),
+            (r#"fill-rule="nonzero""#, "M 10 10 V 20 H 20 V 10 Z"),
+            ("", "M 10 10 H 20 V 20 H 10 Z"),
+        ] {
+            let mut project = Project::default();
+            import_svg_str(
+                &mut project,
+                &page(&format!(r#"<path {rule} d="M 5 5 H 25 V 25 H 5 Z {inner}"/>"#)),
+                settings.curve_tolerance,
+            )
+            .unwrap();
+            project.layers[0].interval = 1.0;
+            let gcode = generate(&project, &settings, &JobOptions::default());
+            let (segments, stats) = interpret(&gcode, &settings, 18000.0, 2000.0);
+            let burns: Vec<_> = segments.iter().filter(|s| s.s.is_some()).collect();
+            let center_spans = burns
+                .iter()
+                .filter(|s| s.a.x.min(s.b.x) < 15.0 && s.a.x.max(s.b.x) > 15.0 && (80.0..90.0).contains(&s.a.y))
+                .count();
+            measured.push((stats.cut_mm, burns.len(), center_spans));
+        }
+        assert_eq!(measured, [(400.0, 20, 10), (300.0, 30, 0), (300.0, 30, 0), (400.0, 20, 10)]);
+    }
+
+    #[test]
+    fn svg_transparent_stroke_preserves_the_visible_fills_winding_rule() {
+        for (rule, nonzero) in [("nonzero", true), ("evenodd", false)] {
+            let mut project = Project::default();
+            let svg = page(&format!(
+                r#"<path d="M 5 5 H 25 V 25 H 5 Z M 10 10 H 20 V 20 H 10 Z"
+                         fill-rule="{rule}" stroke="red" stroke-opacity="0"/>"#
+            ));
+            import_svg_str(&mut project, &svg, 0.02).unwrap();
+            assert_eq!(mode_of_object(&project, 0), (LayerMode::Fill, [0, 0, 0]));
+            assert_eq!(project.objects[0].nonzero_fill, nonzero, "{rule}");
+        }
+    }
+
+    #[test]
+    fn svg_nonzero_fill_survives_rotation_and_round_trips() {
+        use crate::gcode::{JobOptions, generate};
+        use crate::model::Settings;
+
+        let settings = Settings::default();
+        let job = |paths: &str, round_trip: bool| {
+            let mut p = Project::default();
+            import_svg_str(&mut p, &page(paths), settings.curve_tolerance).unwrap();
+            if round_trip {
+                p = serde_json::from_str(&serde_json::to_string(&p).unwrap()).unwrap();
+                let svg = crate::svg_export::to_svg(&p, (100.0, 100.0));
+                assert!(svg.contains("fill-rule:nonzero"), "{svg}");
+                p.objects.clear();
+                import_svg_str(&mut p, &svg, settings.curve_tolerance).unwrap();
+            }
+            p.layers[0].interval = 1.0;
+            p.layers[0].scan_angle = 37.0;
+            p.layers[0].crosshatch = true;
+            p.layers[0].fill_individually = true;
+            generate(&p, &settings, &JobOptions::default())
+        };
+        let outer = r#"<path d="M 5 5 H 25 V 25 H 5 Z"/>"#;
+        // The outer contour winds twice; the implicitly closed inner contour
+        // removes one winding but must not make a hole or a separate component.
+        let double_outer = r#"<path d="M 5 5 H 25 V 25 H 5 V 5 H 25 V 25 H 5 Z M 10 10 V 20 H 20 V 10"/>"#;
+        assert_eq!(job(double_outer, false), job(outer, false));
+        assert_eq!(job(double_outer, true), job(outer, false));
+    }
+
+    #[test]
+    fn svg_nonzero_fill_cancels_opposing_edges_and_unions_separate_objects() {
+        use crate::gcode::{JobOptions, generate, interpret};
+        use crate::model::Settings;
+
+        let settings = Settings::default();
+        let burn = |paths: &str| {
+            let mut p = Project::default();
+            import_svg_str(&mut p, &page(paths), settings.curve_tolerance).unwrap();
+            p.layers[0].interval = 1.0;
+            let gcode = generate(&p, &settings, &JobOptions::default());
+            interpret(&gcode, &settings, 18000.0, 2000.0).1.cut_mm
+        };
+        assert_eq!(burn(r#"<path d="M 5 5 H 25 V 25 H 5 Z M 5 5 V 25 H 25 V 5 Z"/>"#), 0.0);
+        assert_eq!(
+            burn(r#"<path d="M 5 5 H 25 V 25 H 5 Z M 10 10 H 20 V 20 H 10 Z"/>
+                    <path fill-rule="evenodd" d="M 10 10 H 20 V 20 H 10 Z"/>"#),
+            400.0
+        );
     }
 
     #[test]
@@ -776,13 +1109,15 @@ mod tests {
     }
 
     #[test]
-    fn bitmap_decode_composites_alpha_on_white() {
+    fn bitmap_decode_preserves_luma_and_alpha() {
         let bytes = png(3, 1, vec![255, 0, 0, 255, 0, 0, 0, 0, 0, 0, 0, 128]);
         let img = decode_bitmap(&bytes).unwrap();
         assert_eq!((img.width, img.height), (3, 1));
-        assert_eq!(img.luma[0], 76, "red luma");
-        assert_eq!(img.luma[1], 255, "fully transparent -> white");
-        assert_eq!(img.luma[2], 127, "half transparent black -> mid grey");
+        assert_eq!(img.luma, vec![76, 0, 0]);
+        assert_eq!(img.alpha, vec![255, 0, 128]);
+        assert_eq!(img.sample(0.1, 0.5), Some(76), "opaque red luma");
+        assert_eq!(img.sample(0.5, 0.5), Some(255), "fully transparent composites to white");
+        assert_eq!(img.sample(0.9, 0.5), Some(127), "half transparent black composites to mid grey");
         assert!(decode_bitmap(b"definitely not an image").is_err());
     }
 
@@ -797,6 +1132,63 @@ mod tests {
         assert_eq!(p.layer(p.objects[0].layer).unwrap().mode, LayerMode::Image);
         let b = p.objects[0].bbox();
         assert!(b.min.dist(P::new(10.0, 40.0)) < 1e-3 && b.max.dist(P::new(40.0, 80.0)) < 1e-3, "{b:?}");
+    }
+
+    #[test]
+    fn missing_svg_links_are_reported_once_without_dropping_other_artwork() {
+        let dir = std::env::temp_dir().join(format!("rigelcut-svg-missing-image-test-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let missing_uri = url::Url::from_file_path(dir.join("missing bitmap.png")).unwrap();
+        let svg = dir.join("drawing.svg");
+        std::fs::write(
+            &svg,
+            page(&format!(
+                r#"<rect width="20" height="20"/>
+                <image href="missing-relative.png" width="30" height="40"/>
+                <image href="missing-relative.png" width="30" height="40"/>
+                <image href="missing%20relative.png" width="30" height="40"/>
+                <image href="{missing_uri}" width="30" height="40"/>
+                <image href="file://example.invalid/image.png" width="30" height="40"/>"#
+            )),
+        )
+        .unwrap();
+
+        let mut notices = Vec::new();
+        let project = load_inputs(std::slice::from_ref(&svg), &Settings::default(), |path, note| {
+            notices.push((path.to_owned(), note.to_owned()));
+        });
+        std::fs::remove_dir_all(&dir).unwrap();
+        assert_eq!(project.unwrap().objects.len(), 1);
+        assert_eq!(notices.len(), 1);
+        let (path, notice) = &notices[0];
+        assert_eq!(path, &svg);
+        assert!(notice.starts_with("warning: could not load linked SVG image(s):"));
+        assert_eq!(notice.matches("missing-relative.png").count(), 1);
+        assert!(notice.contains("missing%20relative.png"));
+        assert!(notice.contains(missing_uri.as_str()));
+        assert!(notice.contains("file://example.invalid/image.png"));
+    }
+
+    #[test]
+    fn truncated_linked_png_is_reported() {
+        let dir = std::env::temp_dir().join(format!("rigelcut-svg-truncated-image-test-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let bitmap = png(2, 2, vec![0; 16]);
+        let truncated = &bitmap[..33]; // PNG signature and IHDR, but no pixel data.
+        std::fs::write(dir.join("truncated.png"), truncated).unwrap();
+        let svg = dir.join("drawing.svg");
+        std::fs::write(
+            &svg,
+            page(r#"<rect width="20" height="20"/><image href="truncated.png" width="30" height="40"/>"#),
+        )
+        .unwrap();
+
+        let mut project = Project::default();
+        let result = import_svg(&mut project, &svg, 0.02);
+        std::fs::remove_dir_all(&dir).unwrap();
+        let (ids, report) = result.unwrap();
+        assert_eq!(ids.len(), 1);
+        assert!(report.notice().unwrap().contains("\"truncated.png\""));
     }
 
     #[test]
@@ -816,7 +1208,9 @@ mod tests {
         let mut p = Project::default();
         let result = import_svg(&mut p, &svg, 0.02);
         let _ = std::fs::remove_dir_all(&dir);
-        assert_eq!(result.unwrap().len(), 1, "expected the linked bitmap to be imported");
+        let (ids, report) = result.unwrap();
+        assert_eq!(ids.len(), 1, "expected the linked bitmap to be imported");
+        assert!(report.notice().is_none());
         assert_eq!(p.layer(p.objects[0].layer).unwrap().mode, LayerMode::Image);
     }
 
@@ -831,7 +1225,9 @@ mod tests {
         let mut p = Project::default();
         let result = import_svg(&mut p, &svg, 0.02);
         let _ = std::fs::remove_dir_all(&dir);
-        assert_eq!(result.unwrap().len(), 1, "expected the escaped relative bitmap to be imported");
+        let (ids, report) = result.unwrap();
+        assert_eq!(ids.len(), 1, "expected the escaped relative bitmap to be imported");
+        assert!(report.notice().is_none());
     }
 
     #[test]
@@ -848,7 +1244,9 @@ mod tests {
         let mut p = Project::default();
         let result = import_svg_with_resources(&mut p, &svg, Some(&source), 0.02);
         let _ = std::fs::remove_dir_all(&dir);
-        assert_eq!(result.unwrap().len(), 1);
+        let (ids, report) = result.unwrap();
+        assert_eq!(ids.len(), 1);
+        assert!(report.notice().is_none());
         assert_eq!(p.layer(p.objects[0].layer).unwrap().mode, LayerMode::Image);
     }
 
@@ -885,6 +1283,53 @@ mod tests {
     fn mode_of_object(p: &Project, i: usize) -> (LayerMode, [u8; 3]) {
         let l = p.layer(p.objects[i].layer).unwrap();
         (l.mode, l.color)
+    }
+
+    #[test]
+    fn svg_zero_opacity_skips_elements_and_groups() {
+        use base64::Engine;
+        let data = base64::engine::general_purpose::STANDARD.encode(png(2, 2, vec![0; 16]));
+        let svg = page(&format!(
+            r#"<rect x="1" y="1" width="10" height="10" opacity="0"/>
+            <g style="opacity:0">
+                <rect x="20" y="1" width="10" height="10" opacity="1"/>
+                <text x="20" y="20">hidden text</text>
+            </g>
+            <image x="1" y="20" width="10" height="10" opacity="0" href="data:image/png;base64,{data}"/>
+            <circle cx="50" cy="20" r="5" opacity="0.1" fill="blue"/>"#
+        ));
+        let mut p = Project::default();
+        let ids = import_svg_str(&mut p, &svg, 0.02).unwrap();
+        assert_eq!(ids.len(), 1);
+        assert_eq!(p.layers.len(), 1);
+        assert_eq!(mode_of_object(&p, 0), (LayerMode::Fill, [0, 0, 255]));
+
+        let mut root_hidden = Project::default();
+        let svg = svg.replacen("<svg ", r#"<svg opacity="0" "#, 1);
+        assert!(import_svg_str(&mut root_hidden, &svg, 0.02).unwrap().is_empty());
+    }
+
+    #[test]
+    fn svg_zero_paint_opacity_keeps_only_visible_paint() {
+        let svg = page(
+            r#"<defs><clipPath id="clip"><rect width="8" height="8"/></clipPath></defs>
+            <rect width="12" height="12" stroke="red" stroke-opacity="0" fill="blue" clip-path="url(#clip)"/>
+            <rect x="20" width="10" height="10" fill="red" fill-opacity="0" stroke="green"/>
+            <rect x="40" width="10" height="10" stroke="red" stroke-opacity="0" fill-opacity="0"/>
+            <rect x="60" width="10" height="10" fill-opacity="0"/>
+            <rect x="80" width="10" height="10" fill="none" stroke="red" stroke-opacity="0"/>"#,
+        );
+        let mut p = Project::default();
+        let ids = import_svg_str(&mut p, &svg, 0.02).unwrap();
+        assert_eq!(ids.len(), 2);
+        assert_eq!(p.layers.len(), 2);
+        assert_eq!(mode_of_object(&p, 0), (LayerMode::Fill, [0, 0, 255]));
+        assert_eq!(mode_of_object(&p, 1), (LayerMode::Line, [0, 128, 0]));
+        assert!(!p.objects[0].nonzero_fill, "clipping already applies the fill rule");
+        let ObjKind::Vector(paths) = &p.objects[0].kind else { panic!("expected a clipped fill") };
+        assert_eq!(paths.len(), 1);
+        assert!(paths[0].closed);
+        assert!((p.objects[0].bbox().width() - 8.0).abs() < 1e-6);
     }
 
     #[test]
@@ -964,7 +1409,7 @@ mod tests {
         p.layers.push(Layer::with_mode(2, [30, 30, 30], Mark));
         for layer in 0..3 {
             let id = p.alloc_id();
-            p.objects.push(Object { id, layer, transform: Affine::IDENTITY, kind: ObjKind::Vector(vec![]), link_base: None });
+            p.objects.push(Object { id, layer, transform: Affine::IDENTITY, kind: ObjKind::Vector(vec![]), nonzero_fill: false, link_base: None });
         }
         let svg = page(
             r##"<rect x="1" y="1" width="10" height="10" fill="none" stroke="#ff0000"/>
@@ -1011,7 +1456,7 @@ mod tests {
         let mut p = Project::default();
         p.layers.push(Layer::with_mode(0, [255, 0, 0], LayerMode::Line));
         let id = p.alloc_id();
-        p.objects.push(Object { id, layer: 0, transform: Affine::IDENTITY, kind: ObjKind::Vector(vec![]), link_base: None });
+        p.objects.push(Object { id, layer: 0, transform: Affine::IDENTITY, kind: ObjKind::Vector(vec![]), nonzero_fill: false, link_base: None });
         let ids = import_bitmap(&mut p, &file, (400.0, 400.0)).unwrap();
         let _ = std::fs::remove_dir_all(&dir);
         assert_eq!(layer_modes(&p), vec![LayerMode::Image, LayerMode::Line]);

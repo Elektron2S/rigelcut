@@ -240,6 +240,9 @@ rigelcut --search                           find laser controllers on WiFi
 rigelcut 'rigelcut://link?watch=A.svg&from=B.svg'   same as --link (used by Snap/Flatpak Inkscape)
 ```
 
+Preview widths must be between 1 and 8192 pixels (values below 200 render at 200).
+The output height and the 256 MiB pixel buffer limit may require a smaller width.
+
 ### G-code and protocol details
 
 - Cut layers run with **M3 constant power**, so the cut stays even through the material. Mark, Fill and Image layers use **M4 dynamic power**, which lowers the power as the head slows so corners and line ends don't over-burn. The job switches mode only between layers that need a different one.

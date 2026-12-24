@@ -226,14 +226,14 @@ fn preview_png_has_requested_width() {
         title: "text_holes_fill.svg".into(),
         gcode_bytes: g.len(),
     };
-    let img = preview_png::render(&segs, &stats, &spans, &opts);
+    let img = preview_png::render(&segs, &stats, &spans, &opts).unwrap();
     assert_eq!(img.width(), 640);
     assert!(img.height() > 100);
     // the fill is black: plenty of dark pixels must be present
     let dark = img.pixels().filter(|p| p[0] < 100 && p[1] < 100 && p[2] < 100).count();
     assert!(dark > 1000, "only {dark} dark pixels");
     // and the render is deterministic
-    assert_eq!(img, preview_png::render(&segs, &stats, &spans, &opts));
+    assert_eq!(img, preview_png::render(&segs, &stats, &spans, &opts).unwrap());
 }
 
 #[test]
@@ -320,7 +320,7 @@ fn frame_box_vs_hull_previews() {
             gcode_bytes: all.len(),
         };
         let stem = Path::new(fixture).file_stem().unwrap().to_string_lossy().to_string();
-        preview_png::render(&segs, &stats, &spans, &opts).save(dir.join(format!("{stem}.frame.png"))).unwrap();
+        preview_png::render(&segs, &stats, &spans, &opts).unwrap().save(dir.join(format!("{stem}.frame.png"))).unwrap();
 
         // ASCII: '#' job burn, 'B' box frame, 'H' hull frame (H wins over B)
         let (cols, rows) = (72usize, 30usize);

@@ -41,7 +41,7 @@ fi
 STAGE=$(mktemp -d)
 trap 'rm -rf "$STAGE"' EXIT
 B="$STAGE/rigelcut"
-mkdir -p "$B/bin" "$B/assets" "$B/docs" "$B/inkscape"
+mkdir -p "$B/bin" "$B/assets" "$B/docs/screenshots" "$B/inkscape"
 install -m 755 "$BUILT" "$B/bin/rigelcut"
 strip "$B/bin/rigelcut" 2>/dev/null || true
 install -m 644 assets/rigelcut.svg "$B/assets/"
@@ -51,6 +51,7 @@ install -m 755 install.sh "$B/install.sh"
 install -m 755 packaging/install-wizard.sh "$B/install-wizard.sh"
 install -m 644 README.md CONTRIBUTING.md CLA.md "$B/"
 install -m 644 docs/README.md "$B/docs/"
+install -m 644 docs/screenshots/{workspace,toolpath-preview}.png "$B/docs/screenshots/"
 install -m 644 LICENSE LICENSING.md THIRD_PARTY_NOTICES.md "$B/"
 echo "$VERSION" > "$B/VERSION"
 
