@@ -81,6 +81,9 @@ pub struct Status {
     pub spindle: f64,
     /// Percent complete of a file running from SD (`|SD:12.34,/job.gcode`).
     pub sd_progress: Option<f64>,
+    /// The report carries an `SD:` field, i.e. a file job is active on the controller
+    /// (FluidNC also sends `SD: <name>: Sent` between end of file and job end).
+    pub sd_active: bool,
 }
 
 impl Status {
@@ -119,8 +122,10 @@ pub fn parse_status(line: &str, st: &mut Status) -> bool {
     };
     let mut wpos = None;
     st.sd_progress = None;
+    st.sd_active = false;
     for p in parts {
         if let Some(v) = p.strip_prefix("SD:") {
+            st.sd_active = true;
             st.sd_progress = v.split(',').next().and_then(|x| x.trim().parse().ok());
             continue;
         }
@@ -331,6 +336,8 @@ struct Worker {
     /// Host name when connected over WiFi (telnet).
     host: Option<String>,
     sd_job: bool,
+    /// A status report has shown the SD file job running on the controller.
+    sd_seen: bool,
     upload: Option<PendingUpload>,
     auto_baud: Option<AutoBaud>,
 }
@@ -383,6 +390,7 @@ impl Worker {
         }
         self.job_active = false;
         self.sd_job = false;
+        self.sd_seen = false;
         self.job.clear();
         self.emit(DevEvent::JobFinished { ok, msg });
     }
@@ -483,6 +491,9 @@ impl Worker {
             {
                 self.emit(DevEvent::Progress { done: (p * 10.0) as usize, total: 1000 });
             }
+            if self.job_active && self.sd_job && self.status.sd_active && self.job.is_empty() {
+                self.sd_seen = true;
+            }
             self.emit(DevEvent::Status(self.status.clone()));
             if let Some(t) = self.stop_at
                 && (self.status.state.starts_with("Hold:0") || Instant::now() > t)
@@ -498,6 +509,22 @@ impl Worker {
                 && matches!(self.status.state.as_str(), "Idle" | "Check")
             {
                 self.finish_job(true, "Job complete".into());
+            }
+            // The `ok` for `$SD/Run` should mark the end of an SD job, but it does not always
+            // reach us (firmware differences, other channels), so also finish once the file
+            // job has left the status report and the machine is idle.
+            if self.job_active
+                && self.sd_job
+                && self.sd_seen
+                && self.stop_at.is_none()
+                && !self.status.sd_active
+                && self.status.state == "Idle"
+            {
+                self.emit(DevEvent::Progress { done: 1000, total: 1000 });
+                match self.job_error.take() {
+                    Some(e) => self.finish_job(false, format!("Job finished with errors ({e})")),
+                    None => self.finish_job(true, "Job complete".into()),
+                }
             }
             return;
         }
@@ -782,6 +809,7 @@ impl Worker {
                 self.job_active = true;
                 self.job_error = None;
                 self.sd_job = true;
+                self.sd_seen = false;
                 self.emit(DevEvent::Progress { done: 0, total: 1000 });
             }
             DevCmd::Stop => {
@@ -974,6 +1002,7 @@ impl Worker {
             self_tx,
             host: None,
             sd_job: false,
+            sd_seen: false,
             upload: None,
             auto_baud: None,
         }
@@ -1629,6 +1658,48 @@ mod tests {
         let lines = (0..n).map(|i| format!("G1 X{i}")).collect();
         w.command(DevCmd::StartJob { name: "t".into(), lines });
         w.pump();
+    }
+
+    /// Puts the worker in the state right after a finished SD upload: `$SD/Run` sent, awaiting its `ok`.
+    fn start_sd_job(w: &mut Worker) {
+        w.host = Some("127.0.0.1".into());
+        let token = Arc::new(());
+        w.upload = Some(PendingUpload::Uploading(token.clone()));
+        w.command(DevCmd::UploadUpdate { token, update: UploadUpdate::Finished(Ok("/job.gcode".into())) });
+        w.pump();
+        assert!(w.job_active && w.sd_job && w.job.is_empty());
+    }
+
+    #[test]
+    fn sd_job_finishes_when_file_job_ends_without_ok() {
+        let (mut w, ev, _, _, _) = test_worker(vec![], false);
+        start_sd_job(&mut w);
+        // Idle before the file job shows up must not count as done.
+        w.feed_rx(b"<Idle|MPos:0,0,0|FS:0,0>\n");
+        assert!(w.job_active);
+        w.feed_rx(b"<Run|MPos:1,0,0|FS:600,300|SD:50.00,/sd/job.gcode>\n");
+        w.feed_rx(b"<Run|MPos:2,0,0|FS:600,300|SD: job.gcode: Sent>\n");
+        assert!(w.job_active);
+        // File job gone but still moving: not done yet.
+        w.feed_rx(b"<Run|MPos:3,0,0|FS:600,300>\n");
+        assert!(w.job_active);
+        w.feed_rx(b"<Idle|MPos:3,0,0|FS:0,0>\n");
+        assert!(!w.job_active && !w.sd_job);
+        let events: Vec<_> = ev.try_iter().collect();
+        assert!(events.iter().any(|e| matches!(e, DevEvent::JobFinished { ok: true, .. })), "{events:?}");
+        // A late `ok` for `$SD/Run` must not finish anything twice.
+        w.feed_rx(b"ok\n");
+        assert!(!ev.try_iter().any(|e| matches!(e, DevEvent::JobFinished { .. })));
+    }
+
+    #[test]
+    fn sd_job_still_finishes_on_ok() {
+        let (mut w, ev, _, _, _) = test_worker(vec![], false);
+        start_sd_job(&mut w);
+        w.feed_rx(b"<Run|MPos:1,0,0|FS:600,300|SD:50.00,/sd/job.gcode>\n");
+        w.feed_rx(b"ok\n");
+        assert!(!w.job_active);
+        assert!(ev.try_iter().any(|e| matches!(e, DevEvent::JobFinished { ok: true, .. })));
     }
 
     #[test]
