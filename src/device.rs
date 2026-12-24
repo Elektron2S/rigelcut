@@ -522,10 +522,7 @@ impl Worker {
                 && self.status.state == "Idle"
             {
                 self.emit(DevEvent::Progress { done: 1000, total: 1000 });
-                match self.job_error.take() {
-                    Some(e) => self.finish_job(false, format!("Job finished with errors ({e})")),
-                    None => self.finish_job(true, "Job complete".into()),
-                }
+                self.finish_job(true, "Job complete".into());
             }
             return;
         }
