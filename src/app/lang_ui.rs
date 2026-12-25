@@ -124,7 +124,13 @@ impl LanguageUi {
                     )
                 };
                 let btn = ui.add_enabled(font_ok && downloading.is_none(), egui::Button::new(label));
-                let btn = if !font_ok || !installed { btn.on_hover_text(tip) } else { btn };
+                let btn = if !font_ok {
+                    btn.on_disabled_hover_text(tip)
+                } else if !installed {
+                    btn.on_hover_text(tip)
+                } else {
+                    btn
+                };
                 if btn.clicked() {
                     if installed {
                         if let Some(applied) = self.select_installed(lang) {
