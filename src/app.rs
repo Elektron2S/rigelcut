@@ -400,7 +400,10 @@ impl App {
             ),
         };
         let settings_load_failed = settings_error.is_some();
-        i18n::init_from_code(&settings.language);
+        let active_lang = i18n::init_from_code(&settings.language);
+        if !uiutil::has_script_font(active_lang) {
+            let _ = i18n::activate_installed(i18n::Language::En);
+        }
         let (materials, materials_warning) = MaterialStore::load();
         let mut app = Self::with_device(cc.egui_ctx.clone(), settings, materials, dev, events);
         app.settings_load_failed = settings_load_failed;

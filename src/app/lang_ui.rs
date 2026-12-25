@@ -101,20 +101,30 @@ impl LanguageUi {
                     continue;
                 }
 
+                let font_ok = crate::uiutil::has_script_font(lang);
                 let installed = i18n::is_installed(lang);
-                let label = if lang == active {
+                let label = if !font_ok {
+                    format!("   {}", lang.english_name())
+                } else if lang == active {
                     format!("✓ {}", lang.native_name())
                 } else if installed {
                     format!("   {} ({installed_tag})", lang.native_name())
                 } else {
                     format!("⬇ {}", lang.native_name())
                 };
-                let tip = i18n::tf(
-                    "menu.help.language_download_tip",
-                    &[("language", lang.native_name())],
-                );
-                let btn = ui.add_enabled(downloading.is_none(), egui::Button::new(label));
-                let btn = if installed { btn } else { btn.on_hover_text(tip) };
+                let tip = if !font_ok {
+                    format!(
+                        "No system font installed for {}. Install a system font (e.g. Noto Sans CJK / Noto Sans Arabic) and restart RigelCut.",
+                        lang.english_name()
+                    )
+                } else {
+                    i18n::tf(
+                        "menu.help.language_download_tip",
+                        &[("language", lang.native_name())],
+                    )
+                };
+                let btn = ui.add_enabled(font_ok && downloading.is_none(), egui::Button::new(label));
+                let btn = if !font_ok || !installed { btn.on_hover_text(tip) } else { btn };
                 if btn.clicked() {
                     if installed {
                         if let Some(applied) = self.select_installed(lang) {

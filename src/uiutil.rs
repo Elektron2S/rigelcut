@@ -1,6 +1,36 @@
 //! Small egui helpers shared by the app.
 
+use std::sync::atomic::{AtomicU8, Ordering};
+
 use eframe::egui::{self, Color32, Stroke, ViewportCommand};
+
+use crate::i18n::Language;
+
+const FONT_PROBED: u8 = 1 << 0;
+const FONT_AR: u8 = 1 << 1;
+const FONT_JA: u8 = 1 << 2;
+const FONT_ZH: u8 = 1 << 3;
+
+static SCRIPT_FONTS: AtomicU8 = AtomicU8::new(0);
+
+fn has_script_font_bits(bits: u8, lang: Language) -> bool {
+    if bits & FONT_PROBED == 0 {
+        return true;
+    }
+    match lang {
+        Language::En | Language::Pt | Language::Fr | Language::It => true,
+        Language::Ar => bits & FONT_AR != 0,
+        Language::Ja => bits & FONT_JA != 0,
+        Language::Zh => bits & FONT_ZH != 0,
+    }
+}
+
+/// Returns whether a usable font is available for `lang`'s script.
+/// Latin languages always return `true`. Before `install_system_fallback_fonts`
+/// runs (e.g. in headless tests), returns `true`.
+pub fn has_script_font(lang: Language) -> bool {
+    has_script_font_bits(SCRIPT_FONTS.load(Ordering::Relaxed), lang)
+}
 
 pub const MIDNIGHT: Color32 = Color32::from_rgb(10, 16, 32);
 pub const NAVY: Color32 = Color32::from_rgb(15, 23, 42);
@@ -28,8 +58,9 @@ pub fn install_system_fallback_fonts(ctx: &egui::Context) {
     use std::sync::Arc;
     use usvg::fontdb::{Database, Family, Query, Source, Style, Weight};
 
-    const CANDIDATES: &[(&str, &[&str])] = &[
+    const CANDIDATES: &[(u8, &str, &[&str])] = &[
         (
+            FONT_AR,
             "fallback_ar",
             &[
                 "Noto Sans Arabic",
@@ -42,13 +73,18 @@ pub fn install_system_fallback_fonts(ctx: &egui::Context) {
             ],
         ),
         (
+            FONT_JA,
             "fallback_ja",
             &[
                 "Noto Sans CJK JP",
                 "Noto Sans JP",
+                "Noto Serif CJK JP",
+                "Source Han Sans JP",
                 "IPAexGothic",
                 "IPAGothic",
+                "IPAPGothic",
                 "VL Gothic",
+                "TakaoPGothic",
                 "Hiragino Sans",
                 "Hiragino Kaku Gothic ProN",
                 "Yu Gothic UI",
@@ -58,14 +94,18 @@ pub fn install_system_fallback_fonts(ctx: &egui::Context) {
             ],
         ),
         (
+            FONT_ZH,
             "fallback_zh",
             &[
                 "Noto Sans CJK SC",
                 "Noto Sans SC",
+                "Noto Serif CJK SC",
+                "Source Han Sans SC",
                 "WenQuanYi Micro Hei",
                 "WenQuanYi Zen Hei",
                 "Droid Sans Fallback",
                 "PingFang SC",
+                "Microsoft YaHei UI",
                 "Microsoft YaHei",
                 "SimHei",
             ],
@@ -78,8 +118,9 @@ pub fn install_system_fallback_fonts(ctx: &egui::Context) {
     let mut fonts = egui::FontDefinitions::default();
     let mut loaded_faces = HashSet::new();
     let mut added = false;
+    let mut found_bits = FONT_PROBED;
 
-    for (key, names) in CANDIDATES {
+    for (bit, key, names) in CANDIDATES {
         for name in *names {
             let query = Query {
                 families: &[Family::Name(name)],
@@ -104,6 +145,7 @@ pub fn install_system_fallback_fonts(ctx: &egui::Context) {
             }) else {
                 continue;
             };
+            found_bits |= *bit;
             if !loaded_faces.insert(dedup_key) {
                 break;
             }
@@ -120,6 +162,7 @@ pub fn install_system_fallback_fonts(ctx: &egui::Context) {
         }
     }
 
+    SCRIPT_FONTS.store(found_bits, Ordering::Relaxed);
     if added {
         ctx.set_fonts(fonts);
     }
@@ -265,5 +308,20 @@ mod tests {
             out.textures_delta.clear();
             assert_eq!(out.viewport_output[&egui::ViewportId::ROOT].repaint_delay, std::time::Duration::ZERO);
         }
+    }
+
+    #[test]
+    fn script_font_gate_disables_non_latin_languages_without_fonts() {
+        assert!(has_script_font_bits(0, Language::Ja));
+        assert!(has_script_font_bits(FONT_PROBED, Language::En));
+        assert!(has_script_font_bits(FONT_PROBED, Language::Pt));
+        assert!(has_script_font_bits(FONT_PROBED, Language::Fr));
+        assert!(has_script_font_bits(FONT_PROBED, Language::It));
+        assert!(!has_script_font_bits(FONT_PROBED, Language::Ar));
+        assert!(!has_script_font_bits(FONT_PROBED, Language::Ja));
+        assert!(!has_script_font_bits(FONT_PROBED, Language::Zh));
+        assert!(has_script_font_bits(FONT_PROBED | FONT_JA | FONT_ZH, Language::Ja));
+        assert!(has_script_font_bits(FONT_PROBED | FONT_JA | FONT_ZH, Language::Zh));
+        assert!(!has_script_font_bits(FONT_PROBED | FONT_JA | FONT_ZH, Language::Ar));
     }
 }

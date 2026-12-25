@@ -68,6 +68,18 @@ impl Language {
         }
     }
 
+    pub const fn english_name(self) -> &'static str {
+        match self {
+            Self::En => "English",
+            Self::Pt => "Portuguese",
+            Self::Fr => "French",
+            Self::It => "Italian",
+            Self::Ar => "Arabic",
+            Self::Ja => "Japanese",
+            Self::Zh => "Chinese (Simplified)",
+        }
+    }
+
     pub const fn is_builtin(self) -> bool {
         matches!(self, Self::En | Self::Pt)
     }
