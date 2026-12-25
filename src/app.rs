@@ -29,6 +29,7 @@ use crate::model::{Checklist, ChecklistEntry, Dither, FrameShape, Layer, LayerMo
 use crate::uiutil::{self, BLUE, COOL, ICE, MIDNIGHT, PAPER, SLATE};
 
 mod about_ui;
+mod align_ui;
 mod arrange_ui;
 mod fill_ui;
 mod history_file;
@@ -331,6 +332,7 @@ pub struct App {
     /// Move a new test to a free spot when its position is already taken.
     test_autoplace: bool,
     setup: Option<probe_ui::Setup>,
+    align: Option<align_ui::AlignState>,
     arrange: arrange_ui::ArrangeState,
     fill: fill_ui::FillState,
     history: History,
@@ -503,6 +505,7 @@ impl App {
             test_clear: false,
             test_autoplace: true,
             setup: None,
+            align: None,
             arrange: Default::default(),
             fill: Default::default(),
             presets: PresetsUi::new(materials),
@@ -2186,6 +2189,10 @@ impl App {
                 if ui.button("🧪 Material test generator…").clicked() {
                     self.show_test = true;
                 }
+                if ui.button("Laser mirror alignment…").clicked() {
+                    self.open_alignment();
+                    ui.close();
+                }
                 if ui.button("Job history…").clicked() {
                     self.open_history();
                 }
@@ -2826,11 +2833,7 @@ impl App {
         // keep typed / stale values inside the safe bounds
         self.settings.pulse_power = pulse::clamp_power(self.settings.pulse_power);
         self.settings.pulse_ms = pulse::clamp_ms(self.settings.pulse_ms);
-        let state = self.machine.state_str();
-        let mut blocked = pulse::blocked_reason(self.connected(), self.busy(), state);
-        if blocked.is_none() && self.pulse_ready_at.is_some_and(|t| Instant::now() < t) {
-            blocked = Some("The previous pulse is still firing");
-        }
+        let blocked = self.pulse_button_blocked_reason(ui.ctx());
         let tip = format!(
             "Fires one short stationary pulse (M3 S{} for {} ms, then M5) at the head's current position, for aligning mirrors and the lens.              Wear laser safety glasses and keep the beam path clear.",
             pulse::power_s(self.settings.pulse_power, self.settings.s_max),
@@ -2846,12 +2849,26 @@ impl App {
             self.fire_pulse();
         }
         ui.weak("Test fire at the current position. Wear laser safety glasses.");
+        if ui.button("Guided alignment…").clicked() {
+            self.open_alignment();
+        }
+    }
+
+    fn pulse_blocked_reason(&self) -> Option<&'static str> {
+        pulse::blocked_reason(self.connected(), self.busy(), self.machine.state_str())
+            .or_else(|| self.pulse_ready_at.filter(|&t| Instant::now() < t).map(|_| "The previous pulse is still firing"))
+    }
+
+    fn pulse_button_blocked_reason(&self, ctx: &egui::Context) -> Option<&'static str> {
+        if let Some(remaining) = self.pulse_ready_at.and_then(|t| t.checked_duration_since(Instant::now())) {
+            ctx.request_repaint_after(remaining);
+        }
+        self.pulse_blocked_reason()
     }
 
     /// Send one alignment pulse (see `pulse::pulse_lines`), if the machine is connected and idle.
     fn fire_pulse(&mut self) {
-        let state = self.machine.state_str();
-        if let Some(why) = pulse::blocked_reason(self.connected(), self.busy(), state) {
+        if let Some(why) = self.pulse_blocked_reason() {
             self.error(format!("Pulse not fired: {why}"));
             return;
         }
@@ -3846,6 +3863,7 @@ impl App {
     }
 
     fn windows(&mut self, ctx: &egui::Context, below_menu: Rect) {
+        self.alignment_window(ctx, below_menu);
         if self.setup.is_some() {
             self.setup_window(ctx);
         }
