@@ -173,7 +173,8 @@ impl App {
         let mut apply = false;
         let mut skip = false;
         let mut open = true;
-        egui::Window::new("Machine setup")
+        egui::Window::new(crate::i18n::t("dialog.machine_setup"))
+            .id(egui::Id::unique("machine_setup"))
             .open(&mut open)
             .collapsible(false)
             .resizable(false)

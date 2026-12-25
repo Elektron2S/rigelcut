@@ -99,7 +99,7 @@ impl App {
         let mut open = true;
         let mut apply = false;
         let mut close = false;
-        egui::Window::new("Array").open(&mut open).resizable(false).default_width(300.0).show(ctx, |ui| {
+        egui::Window::new(crate::i18n::t("dialog.array")).id(egui::Id::unique("arrange_array")).open(&mut open).resizable(false).default_width(300.0).show(ctx, |ui| {
             if bb.is_empty() {
                 ui.label("Select the objects to array.");
                 return;

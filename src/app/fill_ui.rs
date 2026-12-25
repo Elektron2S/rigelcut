@@ -168,7 +168,7 @@ impl App {
         let mut start = false;
         let mut browse = false;
         let busy = self.fill.running.is_some();
-        egui::Window::new("Fill empty space with SVG").open(&mut open).resizable(false).default_width(320.0).show(ctx, |ui| {
+        egui::Window::new(crate::i18n::t("dialog.fill_svg")).id(egui::Id::unique("fill_empty_space")).open(&mut open).resizable(false).default_width(320.0).show(ctx, |ui| {
             ui.label("Adds as many moved / rotated copies of one SVG as fit around the current design.");
             ui.separator();
             let f = &mut self.fill;

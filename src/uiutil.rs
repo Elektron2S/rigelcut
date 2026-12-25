@@ -18,6 +18,111 @@ pub fn brand_icon() -> egui::IconData {
 pub fn apply_brand_theme(ctx: &egui::Context) {
     ctx.set_visuals_of(egui::Theme::Dark, brand_visuals(true));
     ctx.set_visuals_of(egui::Theme::Light, brand_visuals(false));
+    install_system_fallback_fonts(ctx);
+}
+
+/// Register system fallback fonts for non-Latin scripts (Arabic, Japanese, Chinese)
+/// so downloaded language packs and native language names in the Help menu render cleanly.
+pub fn install_system_fallback_fonts(ctx: &egui::Context) {
+    use std::collections::HashSet;
+    use std::sync::Arc;
+    use usvg::fontdb::{Database, Family, Query, Source, Style, Weight};
+
+    const CANDIDATES: &[(&str, &[&str])] = &[
+        (
+            "fallback_ar",
+            &[
+                "Noto Sans Arabic",
+                "Noto Naskh Arabic",
+                "DejaVu Sans",
+                "Geeza Pro",
+                "Segoe UI",
+                "Tahoma",
+                "Arial",
+            ],
+        ),
+        (
+            "fallback_ja",
+            &[
+                "Noto Sans CJK JP",
+                "Noto Sans JP",
+                "IPAexGothic",
+                "IPAGothic",
+                "VL Gothic",
+                "Hiragino Sans",
+                "Hiragino Kaku Gothic ProN",
+                "Yu Gothic UI",
+                "Yu Gothic",
+                "Meiryo",
+                "Droid Sans Fallback",
+            ],
+        ),
+        (
+            "fallback_zh",
+            &[
+                "Noto Sans CJK SC",
+                "Noto Sans SC",
+                "WenQuanYi Micro Hei",
+                "WenQuanYi Zen Hei",
+                "Droid Sans Fallback",
+                "PingFang SC",
+                "Microsoft YaHei",
+                "SimHei",
+            ],
+        ),
+    ];
+
+    let mut db = Database::new();
+    db.load_system_fonts();
+
+    let mut fonts = egui::FontDefinitions::default();
+    let mut loaded_faces = HashSet::new();
+    let mut added = false;
+
+    for (key, names) in CANDIDATES {
+        for name in *names {
+            let query = Query {
+                families: &[Family::Name(name)],
+                weight: Weight::NORMAL,
+                style: Style::Normal,
+                ..Default::default()
+            };
+            let Some(id) = db.query(&query) else { continue };
+            let Some(face) = db.face(id) else { continue };
+            let Some((bytes, dedup_key)) = (match &face.source {
+                Source::File(path) => std::fs::read(path)
+                    .ok()
+                    .map(|b| (b, format!("{}:{}", path.display(), face.index))),
+                Source::Binary(bin) => Some((
+                    (**bin).as_ref().to_vec(),
+                    format!("bin:{name}:{}", face.index),
+                )),
+                Source::SharedFile(path, bin) => Some((
+                    (**bin).as_ref().to_vec(),
+                    format!("{}:{}", path.display(), face.index),
+                )),
+            }) else {
+                continue;
+            };
+            if !loaded_faces.insert(dedup_key) {
+                break;
+            }
+            let mut data = egui::FontData::from_owned(bytes);
+            data.index = face.index;
+            fonts.font_data.insert((*key).to_string(), Arc::new(data));
+            for family in [egui::FontFamily::Proportional, egui::FontFamily::Monospace] {
+                if let Some(list) = fonts.families.get_mut(&family) {
+                    list.push((*key).to_string());
+                }
+            }
+            added = true;
+            break;
+        }
+    }
+
+    if added {
+        ctx.set_fonts(fonts);
+    }
 }
 
 fn brand_visuals(dark: bool) -> egui::Visuals {

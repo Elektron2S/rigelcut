@@ -98,10 +98,18 @@ jobs:
       - name: Test Linux installer
         run: bash tests/check_linux_installer.sh dist/*.run
 
+      - name: Stage language packs
+        run: |
+          for lang in fr it ar ja zh; do
+            cp "locales/${lang}.json" "dist/rigelcut-lang-${lang}.json"
+          done
+
       - uses: actions/upload-artifact@v7
         with:
           name: linux-x86_64
-          path: dist/*.run
+          path: |
+            dist/*.run
+            dist/rigelcut-lang-*.json
           if-no-files-found: error
 
   native:
@@ -235,9 +243,9 @@ jobs:
           path: dist
           merge-multiple: true
 
-      - name: Generate installer checksums
+      - name: Generate release checksums
         working-directory: dist
-        run: sha256sum -- *.run *-setup.exe *.pkg > SHA256SUMS
+        run: sha256sum -- *.run *-setup.exe *.pkg rigelcut-lang-*.json > SHA256SUMS
 
       - name: Publish GitHub release
         uses: softprops/action-gh-release@76df9a0d4636bcedaa4271df5a97749b18adabf5 # v3.0.6
@@ -248,5 +256,6 @@ jobs:
             dist/*.run
             dist/*-setup.exe
             dist/*.pkg
+            dist/rigelcut-lang-*.json
             dist/SHA256SUMS
           fail_on_unmatched_files: true
