@@ -53,6 +53,12 @@ impl AlignState {
         self.side_offset = None;
         self.step = Step::SideNear;
     }
+
+    fn record_central_verification(&mut self, fired: bool) {
+        if fired {
+            self.central_offset = None;
+        }
+    }
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -169,7 +175,7 @@ impl App {
                         ui.label("Where did the mark land relative to the center of the nozzle?");
                         adjustment_ui(ui, "central_offset", &mut align.central_offset, &CENTRAL_OFFSETS, &CENTRAL_SCREWS);
                         ui.label("After adjusting, place fresh tape over the nozzle and fire again to verify. Remove the tape when you're done.");
-                        self.guided_pulse_ui(ui);
+                        align.record_central_verification(self.guided_pulse_ui(ui));
                     }
                 }
 
@@ -209,21 +215,26 @@ impl App {
         }
     }
 
-    fn guided_pulse_ui(&mut self, ui: &mut egui::Ui) {
+    fn guided_pulse_ui(&mut self, ui: &mut egui::Ui) -> bool {
         let blocked = self.pulse_button_blocked_reason(ui.ctx());
-        ui.horizontal_wrapped(|ui| {
-            let power = pulse::clamp_power(self.settings.pulse_power);
-            let time = pulse::clamp_ms(self.settings.pulse_ms);
-            let s = pulse::power_s(power, self.settings.s_max);
-            if ui.add_enabled(blocked.is_none(), egui::Button::new("Fire pulse")).clicked() {
-                self.fire_pulse();
-            }
-            ui.label(format!("Power {power:.1}%  ·  Time {time} ms  ·  S{s}"));
-        });
+        let fired = ui
+            .horizontal_wrapped(|ui| {
+                let power = pulse::clamp_power(self.settings.pulse_power);
+                let time = pulse::clamp_ms(self.settings.pulse_ms);
+                let s = pulse::power_s(power, self.settings.s_max);
+                let fired = ui.add_enabled(blocked.is_none(), egui::Button::new("Fire pulse")).clicked() && self.fire_pulse();
+                ui.label(format!("Power {power:.1}%  ·  Time {time} ms  ·  S{s}"));
+                fired
+            })
+            .inner;
         if let Some(why) = blocked {
             ui.weak(why);
         }
+        if fired {
+            ui.ctx().request_repaint();
+        }
         ui.weak("Wear laser safety glasses and keep the beam path clear before firing.");
+        fired
     }
 }
 
@@ -311,6 +322,22 @@ mod tests {
         assert_eq!(state.step, Step::SideNear);
         assert_eq!(state.side_offset, None);
         assert_eq!(state.central_offset, Some(1));
+    }
+
+    #[test]
+    fn central_verification_clears_the_previous_recommendation_only_when_fired() {
+        let mut state = AlignState {
+            step: Step::CentralAdjust,
+            side_offset: Some(0),
+            central_offset: Some(1),
+        };
+        state.record_central_verification(false);
+        let offset = selected_offset(state.central_offset, &CENTRAL_OFFSETS).unwrap();
+        assert_eq!(offset.instruction, "Tighten the bottom screw");
+
+        state.record_central_verification(true);
+        assert!(selected_offset(state.central_offset, &CENTRAL_OFFSETS).is_none());
+        assert_eq!(state.side_offset, Some(0));
     }
 
     #[test]

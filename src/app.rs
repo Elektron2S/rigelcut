@@ -2867,10 +2867,10 @@ impl App {
     }
 
     /// Send one alignment pulse (see `pulse::pulse_lines`), if the machine is connected and idle.
-    fn fire_pulse(&mut self) {
+    fn fire_pulse(&mut self) -> bool {
         if let Some(why) = self.pulse_blocked_reason() {
             self.error(format!("Pulse not fired: {why}"));
-            return;
+            return false;
         }
         let (pct, ms) = (pulse::clamp_power(self.settings.pulse_power), pulse::clamp_ms(self.settings.pulse_ms));
         for l in pulse::pulse_lines(pct, ms, self.settings.s_max) {
@@ -2878,6 +2878,7 @@ impl App {
         }
         self.pulse_ready_at = Some(Instant::now() + std::time::Duration::from_millis((ms + pulse::COOLDOWN_MS) as u64));
         self.info(format!("Test pulse: {pct:.1} % (S{}) for {ms} ms", pulse::power_s(pct, self.settings.s_max)));
+        true
     }
 
     fn console_tab(&mut self, ui: &mut egui::Ui, log_height: f32) {
