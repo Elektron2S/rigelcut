@@ -397,6 +397,8 @@
     "probe.info.laser_mode": "Modalità laser",
     "probe.info.laser_pwm": "PWM laser",
     "probe.laser_on": "attivo ($32=1)",
-    "probe.laser_off": "disattivo ($32=0)"
+    "probe.laser_off": "disattivo ($32=0)",
+    "probe.settings_load_failed": "Impossibile caricare il file impostazioni; le modifiche restano in memoria finché non fai clic su Salva in Impostazioni macchina.",
+    "dialog.close": "Chiudi"
   }
 }

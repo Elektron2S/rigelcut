@@ -263,7 +263,7 @@ impl App {
                 if settings_load_failed {
                     ui.colored_label(
                         Color32::from_rgb(220, 120, 0),
-                        i18n::t("settings.load_failed_banner"),
+                        i18n::t("probe.settings_load_failed"),
                     );
                 }
                 ui.horizontal(|ui| {

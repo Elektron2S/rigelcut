@@ -397,6 +397,8 @@
     "probe.info.laser_mode": "Laser mode",
     "probe.info.laser_pwm": "Laser PWM",
     "probe.laser_on": "on ($32=1)",
-    "probe.laser_off": "off ($32=0)"
+    "probe.laser_off": "off ($32=0)",
+    "probe.settings_load_failed": "Existing settings file could not be loaded; changes apply in memory only until you click Save in Machine settings.",
+    "dialog.close": "Close"
   }
 }

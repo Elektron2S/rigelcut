@@ -397,6 +397,8 @@
     "probe.info.laser_mode": "وضع الليزر",
     "probe.info.laser_pwm": "تردد PWM لليزر",
     "probe.laser_on": "مفعّل ($32=1)",
-    "probe.laser_off": "متوقف ($32=0)"
+    "probe.laser_off": "متوقف ($32=0)",
+    "probe.settings_load_failed": "تعذر تحميل ملف الإعدادات؛ تُطبَّق التغييرات في الذاكرة فقط حتى تنقر حفظ في إعدادات الآلة.",
+    "dialog.close": "إغلاق"
   }
 }

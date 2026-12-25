@@ -3681,9 +3681,9 @@ impl App {
                 TestKind::FillText => i18n::t("testgen.kind.fill_text"),
             };
             let row_var_label = |rv: RowVar| match rv {
-                RowVar::Speed => i18n::t("testgen.rowvar.speed"),
+                RowVar::Speed => format!("{} (mm/min)", i18n::t("testgen.rowvar.speed")),
                 RowVar::Passes => i18n::t("testgen.rowvar.passes"),
-                RowVar::Interval => i18n::t("testgen.rowvar.interval"),
+                RowVar::Interval => format!("{} (mm)", i18n::t("testgen.rowvar.interval")),
             };
             ui.horizontal_wrapped(|ui| {
                 ui.label(i18n::t("testgen.test"));
@@ -3870,7 +3870,7 @@ impl App {
                 if ui.button(RichText::new(i18n::t("testgen.add_to_design")).strong()).clicked() {
                     action = 1;
                 }
-                if ui.add_enabled(self.job_gen.is_none(), egui::Button::new(i18n::t("laser.save_gcode"))).clicked() {
+                if ui.add_enabled(self.job_gen.is_none(), egui::Button::new(i18n::t("menu.file.save_gcode"))).clicked() {
                     action = 2;
                 }
                 if ui.button(i18n::t("testgen.save_svg")).on_hover_text(i18n::t("testgen.save_svg_tip")).clicked() {

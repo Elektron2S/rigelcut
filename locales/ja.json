@@ -397,6 +397,8 @@
     "probe.info.laser_mode": "レーザーモード",
     "probe.info.laser_pwm": "レーザー PWM",
     "probe.laser_on": "オン ($32=1)",
-    "probe.laser_off": "オフ ($32=0)"
+    "probe.laser_off": "オフ ($32=0)",
+    "probe.settings_load_failed": "既存の設定ファイルを読み込めませんでした。マシン設定で「保存」を押すまで変更はメモリ上のみに適用されます。",
+    "dialog.close": "閉じる"
   }
 }

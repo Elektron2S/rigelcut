@@ -397,6 +397,8 @@
     "probe.info.laser_mode": "Modo laser",
     "probe.info.laser_pwm": "PWM do laser",
     "probe.laser_on": "ligado ($32=1)",
-    "probe.laser_off": "desligado ($32=0)"
+    "probe.laser_off": "desligado ($32=0)",
+    "probe.settings_load_failed": "Não foi possível carregar o arquivo de configurações; as alterações valem apenas na memória até você clicar em Salvar em Configurações da máquina.",
+    "dialog.close": "Fechar"
   }
 }

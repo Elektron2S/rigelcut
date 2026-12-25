@@ -397,6 +397,8 @@
     "probe.info.laser_mode": "激光模式",
     "probe.info.laser_pwm": "激光 PWM",
     "probe.laser_on": "开启 ($32=1)",
-    "probe.laser_off": "关闭 ($32=0)"
+    "probe.laser_off": "关闭 ($32=0)",
+    "probe.settings_load_failed": "无法加载现有设置文件；在“机器设置”中点击“保存”之前，更改仅在内存中生效。",
+    "dialog.close": "关闭"
   }
 }
