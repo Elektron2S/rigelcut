@@ -2,6 +2,7 @@
 //! cut layers by default, M4 dynamic power for engraving),
 //! plus a tiny G-code interpreter used for previews and time estimates.
 
+use std::collections::BTreeSet;
 use std::fmt::{self, Write as _};
 
 use crate::geom::{convex_hull, offset_polygon, point_in_polygon, segments_touch, signed_area, BBox, P};
@@ -359,12 +360,19 @@ pub fn placement_offset(bbox: &BBox, anchor: StartAnchor, head: P, settings: &Se
 /// hull of all output geometry; falls back to the box when the hull is
 /// degenerate (fewer than 3 points, e.g. a single straight line).
 pub fn frame_outline(project: &Project, shape: FrameShape) -> Vec<P> {
-    let bb = project.output_bbox();
+    outline(project.output_bbox(), shape, || project.output_points())
+}
+
+pub fn frame_outline_for_selection(project: &Project, ids: &BTreeSet<u64>, bb: BBox, shape: FrameShape) -> Vec<P> {
+    outline(bb, shape, || project.selection_output_points(ids))
+}
+
+fn outline(bb: BBox, shape: FrameShape, points: impl FnOnce() -> Vec<P>) -> Vec<P> {
     if bb.is_empty() {
         return Vec::new();
     }
     let mut pts = match shape {
-        FrameShape::Hull => convex_hull(&project.output_points()),
+        FrameShape::Hull => convex_hull(&points()),
         FrameShape::Box => Vec::new(),
     };
     if pts.len() < 3 {
@@ -2778,6 +2786,24 @@ mod tests {
         let line = project_with(LayerMode::Line, vec![PathData { pts: vec![P::new(0.0, 0.0), P::new(10.0, 0.0)], closed: false }]);
         assert_eq!(frame_outline(&line, FrameShape::Hull), frame_outline(&line, FrameShape::Box));
         assert!(frame_outline(&Project::default(), FrameShape::Hull).is_empty());
+    }
+
+    #[test]
+    fn selection_frame_ignores_unselected_geometry() {
+        let mut p = project_with(LayerMode::Line, vec![square(0.0, 0.0, 10.0)]);
+        for (id, x, y) in [(2, 30.0, 30.0), (3, 80.0, 0.0)] {
+            p.objects.push(Object { id, transform: Affine::translate(x, y), ..p.objects[0].clone() });
+        }
+        p.layers[0].output = false;
+        let ids = BTreeSet::from([1, 2]);
+        let bb = p.selection_output_bbox(&ids);
+        let box_outline = frame_outline_for_selection(&p, &ids, bb, FrameShape::Box);
+        assert_eq!(box_outline, [P::new(0.0, 0.0), P::new(40.0, 0.0), P::new(40.0, 40.0), P::new(0.0, 40.0), P::new(0.0, 0.0)]);
+        let hull = frame_outline_for_selection(&p, &ids, bb, FrameShape::Hull);
+        assert_eq!(hull, [P::new(0.0, 0.0), P::new(10.0, 0.0), P::new(40.0, 30.0), P::new(40.0, 40.0), P::new(30.0, 40.0), P::new(0.0, 10.0), P::new(0.0, 0.0)]);
+
+        let ids = BTreeSet::new();
+        assert!(frame_outline_for_selection(&p, &ids, p.selection_output_bbox(&ids), FrameShape::Hull).is_empty());
     }
 
     #[test]

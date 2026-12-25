@@ -1583,6 +1583,33 @@ impl App {
             FrameShape::Box => gcode::frame(&placement.design, &self.settings, &opts),
             FrameShape::Hull => gcode::frame_path(&gcode::frame_outline(&self.project, FrameShape::Hull), &self.settings, &opts),
         };
+        self.start_frame(&g);
+    }
+
+    fn frame_selection(&mut self) {
+        if !self.machine.can_start_job() {
+            self.error("Frame not started – connect and wait for the controller to report Idle");
+            return;
+        }
+        let bb = self.project.selection_output_bbox(&self.sel);
+        if bb.is_empty() {
+            self.error("Nothing selected to frame");
+            return;
+        }
+        let Some(placement) = self.job_placement(bb) else {
+            self.error("Current position unknown – wait for a status report");
+            return;
+        };
+        let bounds = BoundsPreflight { design: placement.placed_design(), motion: None, work_offset: placement.work_offset };
+        if !bounds.frame_fits(&self.bed_bbox()) {
+            self.error("Frame outline extends outside the bed area – no frame was sent.");
+            return;
+        }
+        let outline = gcode::frame_outline_for_selection(&self.project, &self.sel, bb, self.settings.frame_shape);
+        self.start_frame(&gcode::frame_path(&outline, &self.settings, &JobOptions { offset: placement.offset }));
+    }
+
+    fn start_frame(&mut self, g: &str) {
         let lines: Vec<String> = g.lines().map(str::to_string).collect();
         self.machine.begin_job(JobRun::new("Frame", lines.len(), 0.0, None));
         let _ = self.dev.send(DevCmd::StartJob { name: "frame".into(), lines });
@@ -2928,10 +2955,38 @@ impl App {
             self.origin += resp.drag_delta();
         }
 
-        // ---- input: primary tool
-        let press = ui.input(|i| i.pointer.press_origin());
         let modifiers = ui.input(|i| i.modifiers);
         let shift = modifiers.shift;
+        if resp.secondary_clicked()
+            && let Some(pos) = resp.interact_pointer_pos()
+            && let Some(id) = self.hit(self.to_world(pos))
+            && !self.sel.contains(&id)
+        {
+            if !shift {
+                self.sel.clear();
+            }
+            self.sel.insert(id);
+        }
+        resp.context_menu(|ui| {
+            let disabled_reason = if self.sel.is_empty() {
+                Some("Select one or more objects to frame")
+            } else if self.job_gen.is_some() {
+                Some("Generating G-code…")
+            } else if !self.machine.can_start_job() {
+                Some("Connect and wait for the controller to report Idle")
+            } else {
+                None
+            };
+            let button = ui.add_enabled(disabled_reason.is_none(), egui::Button::new("⬚ Frame selected"));
+            let button = if let Some(reason) = disabled_reason { button.on_disabled_hover_text(reason) } else { button };
+            if button.clicked() {
+                ui.close();
+                self.frame_selection();
+            }
+        });
+
+        // ---- input: primary tool
+        let press = ui.input(|i| i.pointer.press_origin());
         let snap = self.snap_grid(modifiers.ctrl, modifiers.alt);
         if resp.drag_started_by(egui::PointerButton::Primary) {
             self.drag_checkpointed = false;
@@ -5336,12 +5391,16 @@ mod tests {
     }
 
     fn canvas_frame(app: &mut App, events: Vec<egui::Event>) {
+        render_canvas(app, events).drop_without_applying_deltas();
+    }
+
+    fn render_canvas(app: &mut App, events: Vec<egui::Event>) -> egui::FullOutput {
         let ctx = app.egui_ctx.clone();
         ctx.run_ui(egui::RawInput {
             screen_rect: Some(Rect::from_min_size(Pos2::ZERO, Vec2::new(640.0, 480.0))),
             events,
             ..Default::default()
-        }, |ui| app.canvas(ui)).drop_without_applying_deltas();
+        }, |ui| app.canvas(ui))
     }
 
     fn canvas_frame_with_modifiers(app: &mut App, mut events: Vec<egui::Event>, modifiers: Modifiers) {
@@ -5370,6 +5429,141 @@ mod tests {
                 modifiers,
             },
         ], modifiers);
+    }
+
+    fn canvas_secondary_button(app: &mut App, pos: Pos2, pressed: bool, modifiers: Modifiers) {
+        canvas_frame(app, vec![
+            egui::Event::ModifiersChanged(modifiers),
+            egui::Event::PointerMoved(pos),
+            egui::Event::PointerButton { pos, button: egui::PointerButton::Secondary, pressed, modifiers },
+        ]);
+    }
+
+    fn frame_menu_item(output: &egui::FullOutput) -> Option<Pos2> {
+        history_text(output).find(|text| text.galley.text() == "⬚ Frame selected")
+            .map(|text| text.visual_bounding_rect().center())
+    }
+
+    #[test]
+    fn canvas_right_click_frames_only_the_selected_objects() {
+        for (hit, modifiers, include_first, include_second) in [
+            (P::new(3.0, 3.0), Modifiers::NONE, true, false),
+            (P::new(9.0, 9.0), Modifiers::NONE, false, true),
+            (P::new(9.0, 9.0), Modifiers::SHIFT, true, true),
+            (P::new(7.0, 7.0), Modifiers::NONE, true, false),
+        ] {
+            let (mut app, commands) = prepared_start(StartFrom::Absolute);
+            app.pending_start = None;
+            let first = app.project.objects[0].id;
+            app.create_shape(P::new(8.0, 8.0), P::new(11.0, 12.0), false);
+            let second = app.project.objects[1].id;
+            app.sel = BTreeSet::from([first]);
+            setup_canvas(&mut app);
+
+            let pos = app.to_screen(hit);
+            canvas_secondary_button(&mut app, pos, true, modifiers);
+            canvas_secondary_button(&mut app, pos, false, modifiers);
+            assert_eq!(app.sel.contains(&first), include_first);
+            assert_eq!(app.sel.contains(&second), include_second);
+            let output = render_canvas(&mut app, vec![egui::Event::ModifiersChanged(Modifiers::NONE)]);
+            let item = frame_menu_item(&output).expect("expected a Frame selected menu item");
+            output.drop_without_applying_deltas();
+            canvas_button(&mut app, item, true);
+            canvas_button(&mut app, item, false);
+
+            let Ok(DevCmd::StartJob { name, lines }) = commands.try_recv() else { panic!("expected a selection frame") };
+            assert_eq!(name, "frame");
+            let min = if include_first { P::new(2.0, 2.0) } else { P::new(8.0, 8.0) };
+            let max = if include_second { P::new(11.0, 12.0) } else { P::new(5.0, 7.0) };
+            assert_eq!(lines, gcode::frame(&BBox { min, max }, &app.settings, &JobOptions::default()).lines().collect::<Vec<_>>());
+            assert!(app.busy());
+            let output = render_canvas(&mut app, vec![]);
+            assert!(frame_menu_item(&output).is_none());
+            output.drop_without_applying_deltas();
+        }
+    }
+
+    #[test]
+    fn canvas_right_drag_pans_without_opening_the_context_menu() {
+        let (mut app, commands) = prepared_start(StartFrom::Absolute);
+        setup_canvas(&mut app);
+        let original_origin = app.origin;
+        let selection = app.sel.clone();
+        let start = app.to_screen(P::new(3.0, 3.0));
+        let delta = Vec2::new(30.0, 20.0);
+        canvas_secondary_button(&mut app, start, true, Modifiers::NONE);
+        canvas_frame(&mut app, vec![egui::Event::PointerMoved(start + delta)]);
+        canvas_secondary_button(&mut app, start + delta, false, Modifiers::NONE);
+        assert_eq!(app.origin, original_origin + delta);
+        assert_eq!(app.sel, selection);
+        let output = render_canvas(&mut app, vec![]);
+        assert!(frame_menu_item(&output).is_none());
+        output.drop_without_applying_deltas();
+        assert!(commands.try_recv().is_err());
+    }
+
+    #[test]
+    fn selection_frame_rejects_an_empty_or_out_of_bounds_selection() {
+        let (mut app, commands) = prepared_start(StartFrom::CurrentPosition);
+        app.pending_start = None;
+        let selection = std::mem::take(&mut app.sel);
+        app.frame_selection();
+        assert!(matches!(&app.message, Some((message, true, _)) if message == "Nothing selected to frame"));
+
+        app.sel = selection;
+        app.settings.frame_shape = FrameShape::Hull;
+        app.settings.bed_width = 20.0;
+        app.machine.apply_event(DevEvent::Status(device::Status {
+            state: "Idle".into(), mpos: [18.0, 10.0, 0.0], wco: [5.0, 0.0, 0.0], ..device::Status::default()
+        }));
+        assert!(app.bed_bbox().contains_box(&app.sel_bbox()));
+        app.frame_selection();
+        assert!(matches!(&app.message, Some((message, true, _)) if message == "Frame outline extends outside the bed area – no frame was sent."));
+        assert!(commands.try_recv().is_err());
+        assert!(!app.busy());
+    }
+
+    #[test]
+    fn selection_frame_uses_the_visible_clip_of_an_image_extending_outside_the_bed() {
+        use base64::Engine;
+
+        let png = RasterImage::new(1, 1, vec![0]).to_png_bytes().unwrap();
+        let data = base64::engine::general_purpose::STANDARD.encode(png);
+        let svg = format!(
+            r##"<svg xmlns="http://www.w3.org/2000/svg" width="100mm" height="100mm" viewBox="0 0 100 100">
+                  <defs><clipPath id="triangle"><path d="M 2 2 H 6 L 2 6 Z"/></clipPath></defs>
+                  <g transform="translate(10 20)" clip-path="url(#triangle)">
+                    <image width="10" height="10" href="data:image/png;base64,{data}"/>
+                  </g>
+                </svg>"##
+        );
+        let clip_bbox = BBox { min: P::new(12.0, 74.0), max: P::new(16.0, 78.0) };
+        let clip_hull = [P::new(12.0, 74.0), P::new(16.0, 78.0), P::new(12.0, 78.0), P::new(12.0, 74.0)];
+        for shape in [FrameShape::Box, FrameShape::Hull] {
+            let (mut app, commands) = prepared_start(StartFrom::Absolute);
+            app.pending_start = None;
+            app.settings.bed_width = 19.0;
+            app.settings.bed_height = 100.0;
+            app.settings.frame_shape = shape;
+            let selected = import::import_svg_str(&mut app.project, &svg, app.settings.curve_tolerance).unwrap();
+            assert_eq!(selected.len(), 1);
+            app.sel = selected.into_iter().collect();
+            assert!(app.sel_bbox().max.x > app.settings.bed_width);
+            assert!(app.bed_bbox().contains_box(&clip_bbox));
+
+            app.frame_selection();
+            let Ok(DevCmd::StartJob { name, lines }) = commands.try_recv() else {
+                panic!("expected a {shape:?} frame of the visible clip: {:?}", app.message);
+            };
+            let opts = JobOptions::default();
+            let expected = match shape {
+                FrameShape::Box => gcode::frame(&clip_bbox, &app.settings, &opts),
+                FrameShape::Hull => gcode::frame_path(&clip_hull, &app.settings, &opts),
+            };
+            assert_eq!(name, "frame");
+            assert_eq!(lines, expected.lines().collect::<Vec<_>>(), "{shape:?}");
+            assert!(app.busy());
+        }
     }
 
     #[test]

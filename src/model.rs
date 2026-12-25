@@ -1,5 +1,6 @@
 //! Project data model: layers ("cuts"), objects and machine settings.
 
+use std::collections::BTreeSet;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::sync::atomic::{AtomicU64, Ordering};
@@ -456,6 +457,27 @@ impl Object {
         let ObjKind::Image(img) = &self.kind else { return None };
         Some(img.clip.as_ref()?.iter().flatten().map(|p| self.transform.apply(*p)))
     }
+
+    fn output_bbox(&self) -> BBox {
+        let Some(clip) = self.output_image_clip_points() else { return self.bbox() };
+        let mut b = BBox::empty();
+        for p in clip {
+            b.add(p);
+        }
+        b
+    }
+
+    fn extend_output_points(&self, points: &mut Vec<P>) {
+        match &self.kind {
+            ObjKind::Vector(paths) => points.extend(paths.iter().flat_map(|path| {
+                path.pts.iter().map(|&p| self.transform.apply(p))
+            })),
+            ObjKind::Image(_) => match self.output_image_clip_points() {
+                Some(clip) => points.extend(clip),
+                None => points.extend(self.image_corners()),
+            },
+        }
+    }
 }
 
 pub type LinkedFileStamp = (i128, u64);
@@ -554,6 +576,24 @@ impl Project {
         b
     }
 
+    /// Bounds of the selected geometry after clipping, regardless of layer output settings.
+    pub fn selection_output_bbox(&self, ids: &BTreeSet<u64>) -> BBox {
+        let mut b = BBox::empty();
+        for o in self.objects.iter().filter(|o| ids.contains(&o.id)) {
+            b.union(&o.output_bbox());
+        }
+        b
+    }
+
+    /// Points of the selected geometry after clipping, regardless of layer output settings.
+    pub fn selection_output_points(&self, ids: &BTreeSet<u64>) -> Vec<P> {
+        let mut points = Vec::new();
+        for o in self.objects.iter().filter(|o| ids.contains(&o.id)) {
+            o.extend_output_points(&mut points);
+        }
+        points
+    }
+
     /// Every point of the output geometry in world coordinates: vector
     /// vertices plus each image's visible outline (used for hull framing).
     pub fn output_points(&self) -> Vec<P> {
@@ -562,13 +602,7 @@ impl Project {
             if !self.layer(o.layer).is_some_and(|l| l.output) {
                 continue;
             }
-            match &o.kind {
-                ObjKind::Vector(_) => pts.extend(o.world_paths().into_iter().flat_map(|p| p.pts)),
-                ObjKind::Image(_) => match o.output_image_clip_points() {
-                    Some(clip) => pts.extend(clip),
-                    None => pts.extend(o.image_corners()),
-                },
-            }
+            o.extend_output_points(&mut pts);
         }
         pts
     }
@@ -578,13 +612,7 @@ impl Project {
         let mut b = BBox::empty();
         for o in &self.objects {
             if self.layer(o.layer).is_some_and(|l| l.output) {
-                if let Some(clip) = o.output_image_clip_points() {
-                    for p in clip {
-                        b.add(p);
-                    }
-                } else {
-                    b.union(&o.bbox());
-                }
+                b.union(&o.output_bbox());
             }
         }
         b
