@@ -251,11 +251,19 @@ impl LanguageUi {
     /// Render the `Language` submenu inside the Help menu.
     /// Returns `Some(lang)` when an already-installed language is immediately activated.
     pub(super) fn menu(&mut self, ui: &mut egui::Ui) -> Option<Language> {
-        let mut switched = None;
+        ui.menu_button(i18n::t("menu.help.language"), |ui| self.menu_contents(ui).inner)
+            .inner
+            .flatten()
+    }
+
+    fn menu_contents(&mut self, ui: &mut egui::Ui) -> egui::scroll_area::ScrollAreaOutput<Option<Language>> {
         let active = i18n::current_language();
         let downloading = self.pending.as_ref().map(|(l, _)| *l);
+        let frame_height = egui::Frame::menu(ui.style()).total_margin().sum().y;
+        let max_height = (ui.ctx().content_rect().height() - frame_height).clamp(0.0, 400.0);
 
-        ui.menu_button(i18n::t("menu.help.language"), |ui| {
+        egui::ScrollArea::vertical().max_height(max_height).show(ui, |ui| {
+            let mut switched = None;
             ui.label(egui::RichText::new(i18n::t("menu.help.language_builtin")).weak().small());
             for lang in Language::BUILTIN {
                 let label = if lang == active {
@@ -345,9 +353,8 @@ impl LanguageUi {
                     ),
                 );
             }
-        });
-
-        switched
+            switched
+        })
     }
 }
 
@@ -355,6 +362,40 @@ impl LanguageUi {
 mod tests {
     use super::*;
     use std::sync::mpsc;
+
+    #[test]
+    fn language_menu_scrolls_to_the_end_in_a_short_viewport() {
+        let ctx = egui::Context::default();
+        let mut language_ui = LanguageUi::default();
+        let screen_rect = egui::Rect::from_min_size(egui::Pos2::ZERO, egui::vec2(640.0, 240.0));
+        let mut viewport = egui::Rect::NOTHING;
+        let render = |events, language_ui: &mut LanguageUi, viewport: &mut egui::Rect| {
+            let mut scroll_at_end = false;
+            ctx.run_ui(egui::RawInput { screen_rect: Some(screen_rect), events, ..Default::default() }, |ui| {
+                let menu = language_ui.menu_contents(ui);
+                *viewport = menu.inner_rect;
+                let max_offset = menu.content_size.y - viewport.height();
+                assert!(max_offset > 0.0);
+                assert!(viewport.height() < screen_rect.height());
+                scroll_at_end = menu.state.clamped_offset().y >= max_offset - 1.0;
+            }).drop_without_applying_deltas();
+            scroll_at_end
+        };
+
+        assert!(!render(Vec::new(), &mut language_ui, &mut viewport));
+        let scroll = vec![
+            egui::Event::PointerMoved(viewport.center()),
+            egui::Event::MouseWheel {
+                unit: egui::MouseWheelUnit::Point,
+                delta: egui::vec2(0.0, -10_000.0),
+                phase: egui::TouchPhase::Move,
+                source: egui::MouseWheelSource::Wheel,
+                modifiers: egui::Modifiers::NONE,
+            },
+        ];
+        render(scroll, &mut language_ui, &mut viewport);
+        assert!(render(Vec::new(), &mut language_ui, &mut viewport));
+    }
 
     #[test]
     fn switching_language_cancels_pending_download() {
