@@ -251,9 +251,12 @@ impl LanguageUi {
     /// Render the `Language` submenu inside the Help menu.
     /// Returns `Some(lang)` when an already-installed language is immediately activated.
     pub(super) fn menu(&mut self, ui: &mut egui::Ui) -> Option<Language> {
-        ui.menu_button(i18n::t("menu.help.language"), |ui| self.menu_contents(ui).inner)
-            .inner
-            .flatten()
+        let config = egui::menu::MenuConfig::find(ui)
+            .close_behavior(egui::PopupCloseBehavior::CloseOnClickOutside);
+        let (_, submenu) = egui::menu::SubMenuButton::new(i18n::t("menu.help.language"))
+            .config(config)
+            .ui(ui, |ui| self.menu_contents(ui).inner);
+        submenu.and_then(|popup| popup.inner)
     }
 
     fn menu_contents(&mut self, ui: &mut egui::Ui) -> egui::scroll_area::ScrollAreaOutput<Option<Language>> {
@@ -273,7 +276,11 @@ impl LanguageUi {
                 };
                 ui.horizontal(|ui| {
                     draw_flag(ui, lang);
-                    if ui.button(label).clicked() {
+                    let button = ui.button(label);
+                    if button.has_focus() {
+                        button.scroll_to_me(None);
+                    }
+                    if button.clicked() {
                         switched = self.select_installed(lang);
                         ui.close();
                     }
@@ -328,17 +335,20 @@ impl LanguageUi {
                     } else {
                         btn
                     };
+                    if btn.has_focus() {
+                        btn.scroll_to_me(None);
+                    }
                     if btn.clicked() {
                         if installed {
                             if let Some(applied) = self.select_installed(lang) {
                                 switched = Some(applied);
-                                ui.close();
                             } else {
                                 self.start_download(lang, ui.ctx());
                             }
                         } else {
                             self.start_download(lang, ui.ctx());
                         }
+                        ui.close();
                     }
                 });
             }
@@ -395,6 +405,89 @@ mod tests {
         ];
         render(scroll, &mut language_ui, &mut viewport);
         assert!(render(Vec::new(), &mut language_ui, &mut viewport));
+    }
+
+    #[test]
+    fn language_menu_scrolls_keyboard_focus_into_view() {
+        let ctx = egui::Context::default();
+        ctx.global_style_mut(|style| style.scroll_animation = egui::style::ScrollAnimation::none());
+        let mut language_ui = LanguageUi::default();
+        let screen_rect = egui::Rect::from_min_size(egui::Pos2::ZERO, egui::vec2(640.0, 240.0));
+        let mut render = |key: Option<egui::Key>| {
+            let events = key.into_iter().map(|key| egui::Event::Key {
+                key,
+                physical_key: None,
+                pressed: true,
+                repeat: false,
+                modifiers: egui::Modifiers::NONE,
+            }).collect();
+            let mut offset = 0.0;
+            ctx.run_ui(egui::RawInput { screen_rect: Some(screen_rect), events, ..Default::default() }, |ui| {
+                offset = language_ui.menu_contents(ui).state.clamped_offset().y;
+            }).drop_without_applying_deltas();
+            offset
+        };
+        assert_eq!(render(None::<egui::Key>), 0.0);
+        for _ in Language::ALL {
+            render(Some(egui::Key::Tab));
+        }
+        assert!(render(None) > 0.0);
+    }
+
+    #[test]
+    fn clicking_the_language_scrollbar_keeps_help_open() {
+        let ctx = egui::Context::default();
+        ctx.global_style_mut(|style| style.spacing.scroll = egui::style::ScrollStyle::solid());
+        let mut language_ui = LanguageUi::default();
+        let screen_rect = egui::Rect::from_min_size(egui::Pos2::ZERO, egui::vec2(640.0, 240.0));
+        let mut render = |events| {
+            let mut help_rect = egui::Rect::NOTHING;
+            let mut help_id = egui::Id::NULL;
+            let mut language_id = egui::Id::NULL;
+            ctx.run_ui(egui::RawInput { screen_rect: Some(screen_rect), events, ..Default::default() }, |ui| {
+                let help = egui::MenuBar::new().ui(ui, |ui| ui.menu_button("Help", |ui| {
+                    language_id = ui.next_auto_id();
+                    language_ui.menu(ui);
+                })).inner;
+                help_rect = help.response.rect;
+                help_id = egui::Popup::menu(&help.response).get_id();
+            }).drop_without_applying_deltas();
+            (help_rect, help_id, language_id)
+        };
+        let pointer_button = |pos, pressed| egui::Event::PointerButton {
+            pos,
+            button: egui::PointerButton::Primary,
+            pressed,
+            modifiers: egui::Modifiers::NONE,
+        };
+        let (help, help_id, _) = render(Vec::new());
+        let help = help.center();
+        render(vec![egui::Event::PointerMoved(help), pointer_button(help, true)]);
+        render(vec![pointer_button(help, false)]);
+        let (_, _, language_id) = render(Vec::new());
+        assert!(egui::Popup::is_id_open(&ctx, help_id));
+        let language = ctx.memory(|mem| mem.area_rect(help_id)).expect("open Help menu").center();
+        assert_eq!(ctx.layer_id_at(language).map(|layer| layer.id), Some(help_id));
+        render(vec![egui::Event::PointerMoved(language), pointer_button(language, true)]);
+        render(vec![pointer_button(language, false)]);
+        render(Vec::new());
+        let submenu_id = egui::menu::SubMenu::id_from_widget_id(language_id);
+        let submenu = ctx.memory(|mem| mem.area_rect(submenu_id))
+            .unwrap_or_else(|| panic!("Language submenu {submenu_id:?} did not open at {language:?}"));
+        let style = ctx.global_style();
+        let margin = egui::Frame::menu(&style).total_margin();
+        let track = egui::pos2(submenu.right() - margin.right - style.spacing.scroll.bar_width / 2.0,
+                               submenu.bottom() - margin.bottom - 4.0);
+        assert_eq!(ctx.layer_id_at(track).map(|layer| layer.id), Some(submenu_id));
+        render(vec![egui::Event::PointerMoved(track), pointer_button(track, true)]);
+        render(vec![pointer_button(track, false)]);
+        assert!(egui::Popup::is_id_open(&ctx, help_id));
+        assert_eq!(ctx.layer_id_at(track).map(|layer| layer.id), Some(submenu_id));
+
+        let outside = screen_rect.right_center() - egui::vec2(10.0, 0.0);
+        render(vec![egui::Event::PointerMoved(outside), pointer_button(outside, true)]);
+        render(vec![pointer_button(outside, false)]);
+        assert!(!egui::Popup::is_id_open(&ctx, help_id));
     }
 
     #[test]
