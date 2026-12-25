@@ -3974,7 +3974,7 @@ impl App {
         if self.pending_unsaved.is_some() {
             self.unsaved_window(ctx, below_menu);
         }
-        self.about.show(ctx, below_menu, self.machine.is_busy());
+        self.about.show(ctx, below_menu, self.machine.is_busy(), &self.brand_icon);
     }
 
     fn unsaved_window(&mut self, ctx: &egui::Context, below_menu: Rect) {

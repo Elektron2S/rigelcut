@@ -72,7 +72,13 @@ impl AboutUi {
         finish_download(&mut self.download, job_active, updater::launch_installer);
     }
 
-    pub(super) fn show(&mut self, ctx: &egui::Context, below_menu: egui::Rect, job_active: bool) {
+    pub(super) fn show(
+        &mut self,
+        ctx: &egui::Context,
+        below_menu: egui::Rect,
+        job_active: bool,
+        brand_icon: &egui::TextureHandle,
+    ) {
         if !self.open {
             return;
         }
@@ -85,10 +91,16 @@ impl AboutUi {
             .open(&mut open)
             .show(ctx, |ui| {
                 ui.horizontal(|ui| {
-                    ui.heading("RigelCut");
-                    ui.weak(format!("v{VERSION}"));
+                    ui.spacing_mut().item_spacing.x = 12.0;
+                    ui.image((brand_icon.id(), egui::Vec2::splat(48.0)));
+                    ui.vertical(|ui| {
+                        ui.horizontal(|ui| {
+                            ui.heading("RigelCut");
+                            ui.weak(format!("v{VERSION}"));
+                        });
+                        ui.label("Laser engraving software compatible with FluidNC and GRBL");
+                    });
                 });
-                ui.label("Laser engraving software compatible with FluidNC and GRBL");
                 ui.separator();
                 egui::Grid::new("rigelcut_build_details")
                     .striped(true)
