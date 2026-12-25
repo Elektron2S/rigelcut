@@ -88,9 +88,13 @@ const BEAM_PATH: [[f32; 3]; 6] = [
 
 impl BeamFocus {
     fn highlights(self, mirror: Mirror) -> bool {
+        self == Self::Both || self.pulses(mirror)
+    }
+
+    fn pulses(self, mirror: Mirror) -> bool {
         matches!(
             (self, mirror),
-            (Self::Both, _) | (Self::Side, Mirror::Side) | (Self::Central, Mirror::Central)
+            (Self::Side, Mirror::Side) | (Self::Central, Mirror::Central)
         )
     }
 
@@ -420,6 +424,7 @@ fn beam_path_ui(ui: &mut egui::Ui, focus: BeamFocus) {
     let laser = laser_color(v.dark_mode);
     let edge = v.widgets.noninteractive.bg_stroke;
     let hardware = v.widgets.inactive.bg_fill;
+    let time = ui.ctx().input(|i| i.time);
     painter.rect(r, 8.0, v.extreme_bg_color, edge, StrokeKind::Inside);
 
     let project = |world| beam_projection(r, world);
@@ -506,6 +511,15 @@ fn beam_path_ui(ui: &mut egui::Ui, focus: BeamFocus) {
     ] {
         let active = mirror.is_some_and(|mirror| focus.highlights(mirror));
         let color = if active { laser } else { v.weak_text_color() };
+        if mirror.is_some_and(|mirror| focus.pulses(mirror)) {
+            let pulse = mirror_glow_phase(time);
+            painter.circle_filled(node, 15.0 + 8.0 * pulse, laser.gamma_multiply(0.08 + 0.12 * pulse));
+            painter.circle_stroke(
+                node,
+                13.0 + 7.0 * pulse,
+                Stroke::new(1.5, laser.gamma_multiply(0.30 + 0.30 * pulse)),
+            );
+        }
         if active {
             painter.circle_filled(node, 12.0, laser.gamma_multiply(0.24));
         }
@@ -524,7 +538,6 @@ fn beam_path_ui(ui: &mut egui::Ui, focus: BeamFocus) {
         painter.text(node + offset, Align2::LEFT_CENTER, label, font.clone(), v.text_color());
     }
 
-    let time = ui.ctx().input(|i| i.time);
     let phase = (time * 0.42).rem_euclid(1.0) as f32;
     for i in 0..6 {
         let dot = path_point(&nodes, phase + i as f32 / 6.0);
@@ -534,6 +547,11 @@ fn beam_path_ui(ui: &mut egui::Ui, focus: BeamFocus) {
         painter.circle_filled(dot, 1.15, Color32::from_rgb(255, 237, 213));
     }
     ui.ctx().request_repaint();
+}
+
+fn mirror_glow_phase(time: f64) -> f32 {
+    let angle = std::f64::consts::TAU * time.rem_euclid(1.8) / 1.8;
+    ((1.0 - angle.cos()) * 0.5) as f32
 }
 
 fn beam_projection(r: Rect, [x, y, z]: [f32; 3]) -> Pos2 {
@@ -880,9 +898,18 @@ mod tests {
             let focus = step.beam_focus();
             assert_eq!(focus.highlights(Mirror::Side), side);
             assert_eq!(focus.highlights(Mirror::Central), central);
+            assert_eq!(focus.pulses(Mirror::Side), active_segment == Some(Gantry));
+            assert_eq!(focus.pulses(Mirror::Central), active_segment == Some(Nozzle));
             for segment in BeamSegment::PATH {
                 assert_eq!(focus.highlights_segment(segment), active_segment == Some(segment));
             }
+        }
+    }
+
+    #[test]
+    fn mirror_glow_expands_and_contracts_each_cycle() {
+        for (time, expected) in [(0.0, 0.0), (0.45, 0.5), (0.9, 1.0), (1.35, 0.5), (1.8, 0.0)] {
+            assert!((mirror_glow_phase(time) - expected).abs() < f32::EPSILON);
         }
     }
 
