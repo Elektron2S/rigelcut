@@ -1576,7 +1576,7 @@ impl App {
             self.error("Frame not started – connect and wait for the controller to report Idle");
             return;
         }
-        let bb = self.sel_bbox();
+        let bb = self.project.selection_output_bbox(&self.sel);
         if bb.is_empty() {
             self.error("Nothing selected to frame");
             return;
@@ -5485,6 +5485,49 @@ mod tests {
         assert!(matches!(&app.message, Some((message, true, _)) if message == "Frame outline extends outside the bed area – no frame was sent."));
         assert!(commands.try_recv().is_err());
         assert!(!app.busy());
+    }
+
+    #[test]
+    fn selection_frame_uses_the_visible_clip_of_an_image_extending_outside_the_bed() {
+        use base64::Engine;
+
+        let png = RasterImage::new(1, 1, vec![0]).to_png_bytes().unwrap();
+        let data = base64::engine::general_purpose::STANDARD.encode(png);
+        let svg = format!(
+            r##"<svg xmlns="http://www.w3.org/2000/svg" width="100mm" height="100mm" viewBox="0 0 100 100">
+                  <defs><clipPath id="triangle"><path d="M 2 2 H 6 L 2 6 Z"/></clipPath></defs>
+                  <g transform="translate(10 20)" clip-path="url(#triangle)">
+                    <image width="10" height="10" href="data:image/png;base64,{data}"/>
+                  </g>
+                </svg>"##
+        );
+        let clip_bbox = BBox { min: P::new(12.0, 74.0), max: P::new(16.0, 78.0) };
+        let clip_hull = [P::new(12.0, 74.0), P::new(16.0, 78.0), P::new(12.0, 78.0), P::new(12.0, 74.0)];
+        for shape in [FrameShape::Box, FrameShape::Hull] {
+            let (mut app, commands) = prepared_start(StartFrom::Absolute);
+            app.pending_start = None;
+            app.settings.bed_width = 19.0;
+            app.settings.bed_height = 100.0;
+            app.settings.frame_shape = shape;
+            let selected = import::import_svg_str(&mut app.project, &svg, app.settings.curve_tolerance).unwrap();
+            assert_eq!(selected.len(), 1);
+            app.sel = selected.into_iter().collect();
+            assert!(app.sel_bbox().max.x > app.settings.bed_width);
+            assert!(app.bed_bbox().contains_box(&clip_bbox));
+
+            app.frame_selection();
+            let Ok(DevCmd::StartJob { name, lines }) = commands.try_recv() else {
+                panic!("expected a {shape:?} frame of the visible clip: {:?}", app.message);
+            };
+            let opts = JobOptions::default();
+            let expected = match shape {
+                FrameShape::Box => gcode::frame(&clip_bbox, &app.settings, &opts),
+                FrameShape::Hull => gcode::frame_path(&clip_hull, &app.settings, &opts),
+            };
+            assert_eq!(name, "frame");
+            assert_eq!(lines, expected.lines().collect::<Vec<_>>(), "{shape:?}");
+            assert!(app.busy());
+        }
     }
 
     #[test]

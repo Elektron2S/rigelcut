@@ -364,18 +364,7 @@ pub fn frame_outline(project: &Project, shape: FrameShape) -> Vec<P> {
 }
 
 pub fn frame_outline_for_selection(project: &Project, ids: &BTreeSet<u64>, bb: BBox, shape: FrameShape) -> Vec<P> {
-    outline(bb, shape, || {
-        let mut points = Vec::new();
-        for object in project.objects.iter().filter(|object| ids.contains(&object.id)) {
-            match &object.kind {
-                ObjKind::Vector(paths) => points.extend(paths.iter().flat_map(|path| {
-                    path.pts.iter().map(|&p| object.transform.apply(p))
-                })),
-                ObjKind::Image(_) => points.extend(object.image_corners()),
-            }
-        }
-        points
-    })
+    outline(bb, shape, || project.selection_output_points(ids))
 }
 
 fn outline(bb: BBox, shape: FrameShape, points: impl FnOnce() -> Vec<P>) -> Vec<P> {
@@ -2807,14 +2796,14 @@ mod tests {
         }
         p.layers[0].output = false;
         let ids = BTreeSet::from([1, 2]);
-        let bb = p.bbox_of(&ids);
+        let bb = p.selection_output_bbox(&ids);
         let box_outline = frame_outline_for_selection(&p, &ids, bb, FrameShape::Box);
         assert_eq!(box_outline, [P::new(0.0, 0.0), P::new(40.0, 0.0), P::new(40.0, 40.0), P::new(0.0, 40.0), P::new(0.0, 0.0)]);
         let hull = frame_outline_for_selection(&p, &ids, bb, FrameShape::Hull);
         assert_eq!(hull, [P::new(0.0, 0.0), P::new(10.0, 0.0), P::new(40.0, 30.0), P::new(40.0, 40.0), P::new(30.0, 40.0), P::new(0.0, 10.0), P::new(0.0, 0.0)]);
 
         let ids = BTreeSet::new();
-        assert!(frame_outline_for_selection(&p, &ids, p.bbox_of(&ids), FrameShape::Hull).is_empty());
+        assert!(frame_outline_for_selection(&p, &ids, p.selection_output_bbox(&ids), FrameShape::Hull).is_empty());
     }
 
     #[test]
