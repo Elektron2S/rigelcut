@@ -3764,7 +3764,6 @@ impl App {
     }
 
     fn windows(&mut self, ctx: &egui::Context, below_menu: Rect) {
-        self.about.show(ctx, below_menu);
         if self.setup.is_some() {
             self.setup_window(ctx);
         }
@@ -3975,6 +3974,9 @@ impl App {
         if self.pending_unsaved.is_some() {
             self.unsaved_window(ctx, below_menu);
         }
+        let job_active = self.machine.is_busy();
+        self.about.finish_download(job_active);
+        self.about.show(ctx, below_menu, job_active);
     }
 
     fn unsaved_window(&mut self, ctx: &egui::Context, below_menu: Rect) {

@@ -57,7 +57,11 @@ impl AboutUi {
         }
     }
 
-    pub(super) fn show(&mut self, ctx: &egui::Context, below_menu: egui::Rect) {
+    pub(super) fn finish_download(&mut self, job_active: bool) {
+        finish_download(&mut self.download, job_active, updater::launch_installer);
+    }
+
+    pub(super) fn show(&mut self, ctx: &egui::Context, below_menu: egui::Rect, job_active: bool) {
         if !self.open {
             return;
         }
@@ -95,12 +99,12 @@ impl AboutUi {
                         ui.end_row();
                     });
                 ui.separator();
-                self.updates(ui);
+                self.updates(ui, job_active);
             });
         self.open = open;
     }
 
-    fn updates(&mut self, ui: &mut egui::Ui) {
+    fn updates(&mut self, ui: &mut egui::Ui, job_active: bool) {
         ui.heading("Updates");
         let busy = matches!(self.check, Some(Operation::Pending(_)))
             || matches!(self.download, Some(Operation::Pending(_)));
@@ -147,14 +151,16 @@ impl AboutUi {
                 ui.horizontal(|ui| {
                     if release.installer().is_some()
                         && ui
-                            .add_enabled(!busy, egui::Button::new("Download & Update"))
+                            .add_enabled(
+                                !busy && !job_active,
+                                egui::Button::new("Download & Update"),
+                            )
                             .clicked()
                     {
                         let ctx = ui.ctx().clone();
-                        self.download = updater::download_and_launch_update(release, move || {
-                            ctx.request_repaint()
-                        })
-                        .map(Operation::Pending);
+                        self.download =
+                            updater::download_update(release, move || ctx.request_repaint())
+                                .map(Operation::Pending);
                     }
                     if ui.button("Open release page").clicked() {
                         ui.ctx().open_url(egui::OpenUrl::new_tab(&release.html_url));
@@ -162,6 +168,8 @@ impl AboutUi {
                 });
                 if release.installer().is_none() {
                     ui.weak("No standalone installer for this platform.");
+                } else if job_active {
+                    ui.weak("Finish or stop the active job before updating.");
                 }
                 if let Some(notes) = release
                     .body
@@ -182,6 +190,10 @@ impl AboutUi {
                     ui.label("Downloading installer…");
                 });
             }
+            Some(Operation::Done(Ok(Download::Ready(path)))) => {
+                ui.label("Installer downloaded. It will open after the active job stops.");
+                ui.label(format!("Downloaded to: {}", path.display()));
+            }
             Some(Operation::Done(Ok(Download::Launched(path)))) => {
                 ui.label("Installer started. Follow its instructions, then reopen RigelCut.");
                 ui.label(format!("Downloaded to: {}", path.display()));
@@ -200,10 +212,45 @@ impl AboutUi {
     }
 }
 
+fn finish_download(
+    download: &mut Option<Operation<Download>>,
+    job_active: bool,
+    launch: impl FnOnce(&std::path::Path) -> Download,
+) {
+    if !job_active && let Some(Operation::Done(Ok(Download::Ready(path)))) = download {
+        *download = Some(Operation::Done(Ok(launch(path))));
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
     use std::sync::mpsc;
+
+    #[test]
+    fn downloaded_installer_only_launches_when_idle() {
+        let mut download = None;
+        finish_download(&mut download, false, |_| panic!("nothing to launch"));
+        download = Some(Operation::Done(Err("download failed".into())));
+        finish_download(&mut download, false, |_| panic!("download failed"));
+
+        let path = std::path::PathBuf::from("installer");
+        download = Some(Operation::Done(Ok(Download::Ready(path.clone()))));
+        finish_download(&mut download, true, |_| panic!("job is active"));
+        assert!(matches!(
+            download,
+            Some(Operation::Done(Ok(Download::Ready(_))))
+        ));
+        finish_download(&mut download, false, |file| {
+            assert_eq!(file, path);
+            Download::Launched(file.into())
+        });
+        assert!(matches!(
+            download,
+            Some(Operation::Done(Ok(Download::Launched(_))))
+        ));
+        finish_download(&mut download, false, |_| panic!("already launched"));
+    }
 
     #[test]
     fn polling_preserves_pending_work_and_records_its_result() {

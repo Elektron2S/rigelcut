@@ -37,6 +37,7 @@ pub enum Update {
 }
 
 pub enum Download {
+    Ready(PathBuf),
     Launched(PathBuf),
     Manual(PathBuf, String),
 }
@@ -267,7 +268,7 @@ fn installer_path(tag: &str, asset: &Asset) -> Result<PathBuf, String> {
     Ok(dir.join(&asset.name))
 }
 
-pub fn download_and_launch_update(
+pub fn download_update(
     release: &Release,
     repaint: impl FnOnce() + Send + 'static,
 ) -> Option<Receiver<Result<Download, String>>> {
@@ -289,7 +290,7 @@ pub fn download_and_launch_update(
                 }
                 return Err(error);
             }
-            Ok(launch_installer(&path))
+            Ok(Download::Ready(path))
         },
         repaint,
     ))
@@ -311,7 +312,7 @@ fn download_installer(asset: &Asset, path: &Path) -> Result<(), String> {
     Ok(())
 }
 
-fn launch_installer(path: &Path) -> Download {
+pub fn launch_installer(path: &Path) -> Download {
     match installer_command(path).and_then(|mut command| {
         let mut child = command
             .stdin(Stdio::null())
