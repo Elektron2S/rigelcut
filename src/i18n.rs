@@ -23,18 +23,38 @@ pub enum Language {
     Ar,
     Ja,
     Zh,
+    De,
+    Ru,
+    Ko,
+    Hi,
+    Id,
+    Tr,
+    Pl,
+    Vi,
+    Th,
+    Nl,
 }
 
 impl Language {
     pub const BUILTIN: [Language; 2] = [Language::En, Language::Pt];
-    pub const DOWNLOADABLE: [Language; 5] = [
+    pub const DOWNLOADABLE: [Language; 15] = [
         Language::Fr,
         Language::It,
         Language::Ar,
         Language::Ja,
         Language::Zh,
+        Language::De,
+        Language::Ru,
+        Language::Ko,
+        Language::Hi,
+        Language::Id,
+        Language::Tr,
+        Language::Pl,
+        Language::Vi,
+        Language::Th,
+        Language::Nl,
     ];
-    pub const ALL: [Language; 7] = [
+    pub const ALL: [Language; 17] = [
         Language::En,
         Language::Pt,
         Language::Fr,
@@ -42,6 +62,16 @@ impl Language {
         Language::Ar,
         Language::Ja,
         Language::Zh,
+        Language::De,
+        Language::Ru,
+        Language::Ko,
+        Language::Hi,
+        Language::Id,
+        Language::Tr,
+        Language::Pl,
+        Language::Vi,
+        Language::Th,
+        Language::Nl,
     ];
 
     pub const fn code(self) -> &'static str {
@@ -53,6 +83,16 @@ impl Language {
             Self::Ar => "ar",
             Self::Ja => "ja",
             Self::Zh => "zh",
+            Self::De => "de",
+            Self::Ru => "ru",
+            Self::Ko => "ko",
+            Self::Hi => "hi",
+            Self::Id => "id",
+            Self::Tr => "tr",
+            Self::Pl => "pl",
+            Self::Vi => "vi",
+            Self::Th => "th",
+            Self::Nl => "nl",
         }
     }
 
@@ -65,6 +105,16 @@ impl Language {
             Self::Ar => "العربية",
             Self::Ja => "日本語",
             Self::Zh => "中文 (简体)",
+            Self::De => "Deutsch",
+            Self::Ru => "Русский",
+            Self::Ko => "한국어",
+            Self::Hi => "हिन्दी",
+            Self::Id => "Bahasa Indonesia",
+            Self::Tr => "Türkçe",
+            Self::Pl => "Polski",
+            Self::Vi => "Tiếng Việt",
+            Self::Th => "ไทย",
+            Self::Nl => "Nederlands",
         }
     }
 
@@ -77,6 +127,16 @@ impl Language {
             Self::Ar => "Arabic",
             Self::Ja => "Japanese",
             Self::Zh => "Chinese (Simplified)",
+            Self::De => "German",
+            Self::Ru => "Russian",
+            Self::Ko => "Korean",
+            Self::Hi => "Hindi",
+            Self::Id => "Indonesian",
+            Self::Tr => "Turkish",
+            Self::Pl => "Polish",
+            Self::Vi => "Vietnamese",
+            Self::Th => "Thai",
+            Self::Nl => "Dutch",
         }
     }
 
@@ -93,6 +153,16 @@ impl Language {
             Self::Ar => Some("rigelcut-lang-ar.json"),
             Self::Ja => Some("rigelcut-lang-ja.json"),
             Self::Zh => Some("rigelcut-lang-zh.json"),
+            Self::De => Some("rigelcut-lang-de.json"),
+            Self::Ru => Some("rigelcut-lang-ru.json"),
+            Self::Ko => Some("rigelcut-lang-ko.json"),
+            Self::Hi => Some("rigelcut-lang-hi.json"),
+            Self::Id => Some("rigelcut-lang-id.json"),
+            Self::Tr => Some("rigelcut-lang-tr.json"),
+            Self::Pl => Some("rigelcut-lang-pl.json"),
+            Self::Vi => Some("rigelcut-lang-vi.json"),
+            Self::Th => Some("rigelcut-lang-th.json"),
+            Self::Nl => Some("rigelcut-lang-nl.json"),
         }
     }
 
@@ -106,6 +176,16 @@ impl Language {
             "ar" => Some(Self::Ar),
             "ja" => Some(Self::Ja),
             "zh" => Some(Self::Zh),
+            "de" => Some(Self::De),
+            "ru" => Some(Self::Ru),
+            "ko" => Some(Self::Ko),
+            "hi" => Some(Self::Hi),
+            "id" => Some(Self::Id),
+            "tr" => Some(Self::Tr),
+            "pl" => Some(Self::Pl),
+            "vi" => Some(Self::Vi),
+            "th" => Some(Self::Th),
+            "nl" => Some(Self::Nl),
             _ => None,
         }
     }
@@ -452,6 +532,10 @@ mod tests {
     fn language_codes_roundtrip_and_handle_region_tags() {
         for lang in Language::ALL {
             assert_eq!(Language::from_code(lang.code()), Some(lang));
+        }
+        for lang in Language::DOWNLOADABLE {
+            assert!(!lang.is_builtin());
+            assert_eq!(lang.asset_name().unwrap(), format!("rigelcut-lang-{}.json", lang.code()));
         }
         assert_eq!(Language::from_code("pt-BR"), Some(Language::Pt));
         assert_eq!(Language::from_code("pt_PT"), Some(Language::Pt));

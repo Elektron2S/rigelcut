@@ -100,7 +100,7 @@ jobs:
 
       - name: Stage language packs
         run: |
-          for lang in fr it ar ja zh; do
+          for lang in fr it ar ja zh de ru ko hi id tr pl vi th nl; do
             cp "locales/${lang}.json" "dist/rigelcut-lang-${lang}.json"
           done
 
