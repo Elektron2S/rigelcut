@@ -70,6 +70,21 @@ enum Drag {
     Create { start: P },
 }
 
+fn create_corners(raw_start: P, raw_end: P, snap: Option<f64>, shift: bool) -> (P, P) {
+    let snap_point = |p| snap.map_or(p, |grid| crate::arrange::snap_point(p, grid));
+    let (start, end) = (snap_point(raw_start), snap_point(raw_end));
+    if shift {
+        let side = (end.x - start.x).abs().max((end.y - start.y).abs());
+        let end = P::new(
+            start.x + side.copysign(raw_end.x - raw_start.x),
+            start.y + side.copysign(raw_end.y - raw_start.y),
+        );
+        (start, end)
+    } else {
+        (start, end)
+    }
+}
+
 /// Job history window state.
 struct History {
     open: bool,
@@ -1389,7 +1404,7 @@ impl App {
         let pts = if ellipse {
             let c = bb.center();
             let (rx, ry) = (bb.width() / 2.0, bb.height() / 2.0);
-            let n = ((rx.max(ry) * 4.0) as usize).clamp(24, 360);
+            let n = ((rx.max(ry) * 4.0) as usize).clamp(24, 360).next_multiple_of(4);
             let mut v: Vec<P> = (0..n)
                 .map(|i| {
                     let t = i as f64 / n as f64 * std::f64::consts::TAU;
@@ -2157,8 +2172,8 @@ impl App {
     fn toolbar(&mut self, ui: &mut egui::Ui) {
         ui.horizontal(|ui| {
             ui.selectable_value(&mut self.tool, Tool::Select, "↖ Select").on_hover_text("Select / move (Esc)");
-            ui.selectable_value(&mut self.tool, Tool::Rect, "▭ Rect").on_hover_text("Draw rectangle");
-            ui.selectable_value(&mut self.tool, Tool::Ellipse, "◯ Ellipse").on_hover_text("Draw ellipse");
+            ui.selectable_value(&mut self.tool, Tool::Rect, "▭ Rect").on_hover_text("Draw rectangle (hold Ctrl to snap to grid, Shift for a square)");
+            ui.selectable_value(&mut self.tool, Tool::Ellipse, "◯ Ellipse").on_hover_text("Draw ellipse (hold Ctrl to snap to grid, Shift for a circle)");
             ui.separator();
             if ui.button("📂 Import").clicked() {
                 self.dialog_import();
@@ -2915,8 +2930,9 @@ impl App {
 
         // ---- input: primary tool
         let press = ui.input(|i| i.pointer.press_origin());
-        let shift = ui.input(|i| i.modifiers.shift);
-        let snap = self.snap_grid(ui.input(|i| i.modifiers.alt));
+        let modifiers = ui.input(|i| i.modifiers);
+        let shift = modifiers.shift;
+        let snap = self.snap_grid(modifiers.ctrl, modifiers.alt);
         if resp.drag_started_by(egui::PointerButton::Primary) {
             self.drag_checkpointed = false;
             let s = press.unwrap_or_default();
@@ -2993,7 +3009,7 @@ impl App {
                     }
                 }
                 Drag::Create { start } => {
-                    let e = self.to_world(end);
+                    let (start, e) = create_corners(start, self.to_world(end), snap, shift);
                     self.create_shape(start, e, self.tool == Tool::Ellipse);
                 }
                 _ => {}
@@ -3196,11 +3212,22 @@ impl App {
                     painter.rect_stroke(r, 0.0, Stroke::new(1.0, accent), StrokeKind::Middle);
                 }
                 Drag::Create { start } => {
-                    let r = Rect::from_two_pos(self.to_screen(*start), c);
+                    let (start, end) = create_corners(*start, self.to_world(c), snap, shift);
+                    let r = Rect::from_two_pos(self.to_screen(start), self.to_screen(end));
                     if self.tool == Tool::Ellipse {
                         painter.add(egui::epaint::EllipseShape::stroke(r.center(), r.size() / 2.0, Stroke::new(1.0, accent)));
                     } else {
                         painter.rect_stroke(r, 0.0, Stroke::new(1.0, accent), StrokeKind::Middle);
+                    }
+                    let (width, height) = ((end.x - start.x).abs(), (end.y - start.y).abs());
+                    if width > 0.0 || height > 0.0 {
+                        painter.text(
+                            r.center_top() - Vec2::new(0.0, 4.0),
+                            Align2::CENTER_BOTTOM,
+                            format!("{width:.2} × {height:.2} mm"),
+                            FontId::proportional(11.0),
+                            accent,
+                        );
                     }
                 }
                 _ => {}
@@ -3829,7 +3856,7 @@ impl App {
                     );
                     ui.end_row();
                     ui.label("Snap to grid");
-                    ui.checkbox(&mut s.snap_grid, "").on_hover_text("Move / scale drags snap to the grid; hold Alt to disable");
+                    ui.checkbox(&mut s.snap_grid, "").on_hover_text("Snap while drawing, moving, or scaling (hold Ctrl to snap, Alt to disable)");
                     ui.end_row();
                     ui.label("Snap grid size");
                     ui.add(egui::DragValue::new(&mut s.snap_size).speed(0.1).range(0.01..=100.0).max_decimals(2).suffix(" mm"));
@@ -5317,6 +5344,11 @@ mod tests {
         }, |ui| app.canvas(ui)).drop_without_applying_deltas();
     }
 
+    fn canvas_frame_with_modifiers(app: &mut App, mut events: Vec<egui::Event>, modifiers: Modifiers) {
+        events.insert(0, egui::Event::ModifiersChanged(modifiers));
+        canvas_frame(app, events);
+    }
+
     fn setup_canvas(app: &mut App) {
         app.fitted = true;
         app.zoom = 20.0;
@@ -5325,15 +5357,19 @@ mod tests {
     }
 
     fn canvas_button(app: &mut App, pos: Pos2, pressed: bool) {
-        canvas_frame(app, vec![
+        canvas_button_with_modifiers(app, pos, pressed, Modifiers::NONE);
+    }
+
+    fn canvas_button_with_modifiers(app: &mut App, pos: Pos2, pressed: bool, modifiers: Modifiers) {
+        canvas_frame_with_modifiers(app, vec![
             egui::Event::PointerMoved(pos),
             egui::Event::PointerButton {
                 pos,
                 button: egui::PointerButton::Primary,
                 pressed,
-                modifiers: Modifiers::NONE,
+                modifiers,
             },
-        ]);
+        ], modifiers);
     }
 
     #[test]
@@ -5426,6 +5462,81 @@ mod tests {
         assert_eq!(app.rev, rev);
         assert_eq!(app.undo.len(), undo_len);
         assert!(!app.is_dirty());
+    }
+
+    #[test]
+    fn snap_grid_respects_ctrl_alt_and_grid_size() {
+        let mut app = headless_app();
+        assert_eq!(app.snap_grid(false, false), None);
+        assert_eq!(app.snap_grid(true, false), Some(1.0));
+        assert_eq!(app.snap_grid(true, true), None);
+        app.settings.snap_grid = true;
+        assert_eq!(app.snap_grid(false, false), Some(1.0));
+        assert_eq!(app.snap_grid(false, true), None);
+        app.settings.snap_size = 0.0;
+        assert_eq!(app.snap_grid(true, false), None);
+    }
+
+    #[test]
+    fn canvas_ctrl_snaps_both_circle_corners_even_when_pressed_mid_drag() {
+        let mut app = headless_app();
+        app.tool = Tool::Ellipse;
+        setup_canvas(&mut app);
+        let start = app.to_screen(P::new(2.25, 2.25));
+        let middle = app.to_screen(P::new(5.0, 5.0));
+        let end = app.to_screen(P::new(14.75, 15.25));
+        canvas_button(&mut app, start, true);
+        canvas_frame(&mut app, vec![egui::Event::PointerMoved(middle)]);
+        assert!(matches!(app.drag, Drag::Create { .. }));
+        canvas_frame_with_modifiers(&mut app, vec![egui::Event::PointerMoved(end)], Modifiers::CTRL);
+        canvas_button_with_modifiers(&mut app, end, false, Modifiers::CTRL);
+
+        assert_eq!(app.project.objects.len(), 1);
+        assert_eq!(app.project.objects[0].bbox(), BBox { min: P::new(2.0, 2.0), max: P::new(15.0, 15.0) });
+    }
+
+    #[test]
+    fn canvas_shift_draws_a_circle_or_square_with_or_without_snapping() {
+        for (tool, modifiers, end, expected) in [
+            (Tool::Ellipse, Modifiers::SHIFT, P::new(4.25, 9.75), BBox { min: P::new(4.25, 8.25), max: P::new(8.25, 12.25) }),
+            (Tool::Rect, Modifiers::CTRL | Modifiers::SHIFT, P::new(12.25, 8.0), BBox { min: P::new(8.0, 4.0), max: P::new(12.0, 8.0) }),
+        ] {
+            let mut app = headless_app();
+            app.tool = tool;
+            setup_canvas(&mut app);
+            let start = app.to_screen(P::new(8.25, 8.25));
+            let end = app.to_screen(end);
+            canvas_button_with_modifiers(&mut app, start, true, modifiers);
+            canvas_frame_with_modifiers(&mut app, vec![egui::Event::PointerMoved(end)], modifiers);
+            canvas_button_with_modifiers(&mut app, end, false, modifiers);
+
+            assert_eq!(app.project.objects.len(), 1);
+            assert_eq!(app.project.objects[0].bbox(), expected);
+        }
+    }
+
+    #[test]
+    fn canvas_ctrl_snaps_move_and_scale_without_the_snap_toggle() {
+        for (start, end, scale, expected) in [
+            (P::new(3.5, 4.5), P::new(6.75, 8.4), false, BBox { min: P::new(5.0, 6.0), max: P::new(8.0, 11.0) }),
+            (P::new(5.0, 7.0), P::new(8.25, 11.8), true, BBox { min: P::new(2.0, 2.0), max: P::new(8.0, 12.0) }),
+        ] {
+            let mut app = headless_app();
+            app.create_shape(P::new(2.0, 2.0), P::new(5.0, 7.0), false);
+            setup_canvas(&mut app);
+            let start = app.to_screen(start);
+            let end = app.to_screen(end);
+            canvas_button_with_modifiers(&mut app, start, true, Modifiers::CTRL);
+            canvas_frame_with_modifiers(&mut app, vec![egui::Event::PointerMoved(end)], Modifiers::CTRL);
+            if scale {
+                assert!(matches!(app.drag, Drag::Scale { .. }));
+            } else {
+                assert!(matches!(app.drag, Drag::Move { .. }));
+            }
+            canvas_button_with_modifiers(&mut app, end, false, Modifiers::CTRL);
+
+            assert_eq!(app.project.objects[0].bbox(), expected);
+        }
     }
 
     #[test]

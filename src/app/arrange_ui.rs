@@ -336,15 +336,15 @@ impl App {
             self.open_fill();
         }
         let s = &mut self.settings;
-        ui.toggle_value(&mut s.snap_grid, "🧲").on_hover_text("Snap to grid while moving / scaling (hold Alt to disable)");
+        ui.toggle_value(&mut s.snap_grid, "🧲").on_hover_text("Snap to grid while drawing, moving, or scaling (hold Ctrl to snap, Alt to disable)");
         if s.snap_grid {
             ui.add(egui::DragValue::new(&mut s.snap_size).speed(0.1).range(0.01..=100.0).max_decimals(2).suffix(" mm"))
                 .on_hover_text("Snap grid size");
         }
     }
 
-    /// Grid size to snap drags to right now, if any (Alt held disables snapping).
-    pub(super) fn snap_grid(&self, alt: bool) -> Option<f64> {
-        (self.settings.snap_grid && !alt && self.settings.snap_size > 1e-6).then_some(self.settings.snap_size)
+    /// Grid size to snap drags to right now, if any (Ctrl enables snapping, Alt disables it).
+    pub(super) fn snap_grid(&self, ctrl: bool, alt: bool) -> Option<f64> {
+        ((self.settings.snap_grid || ctrl) && !alt && self.settings.snap_size > 1e-6).then_some(self.settings.snap_size)
     }
 }
