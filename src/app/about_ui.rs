@@ -1,0 +1,233 @@
+use std::sync::mpsc::{Receiver, TryRecvError};
+
+use eframe::egui;
+
+use crate::updater::{self, Download, REPOSITORY, Update, VERSION};
+
+enum Operation<T> {
+    Pending(Receiver<Result<T, String>>),
+    Done(Result<T, String>),
+}
+
+impl<T> Operation<T> {
+    fn poll(&mut self) {
+        if let Self::Pending(rx) = self {
+            match rx.try_recv() {
+                Ok(result) => *self = Self::Done(result),
+                Err(TryRecvError::Disconnected) => {
+                    *self = Self::Done(Err(
+                        "The background update task stopped unexpectedly.".into()
+                    ));
+                }
+                Err(TryRecvError::Empty) => {}
+            }
+        }
+    }
+}
+
+#[derive(Default)]
+pub(super) struct AboutUi {
+    open: bool,
+    check: Option<Operation<Update>>,
+    download: Option<Operation<Download>>,
+}
+
+impl AboutUi {
+    pub(super) fn open(&mut self, ctx: &egui::Context) {
+        self.open = true;
+        if self.check.is_none() {
+            self.check(ctx);
+        }
+    }
+
+    fn check(&mut self, ctx: &egui::Context) {
+        let ctx = ctx.clone();
+        self.download = None;
+        self.check = Some(Operation::Pending(updater::check_for_updates(move || {
+            ctx.request_repaint()
+        })));
+    }
+
+    pub(super) fn poll(&mut self) {
+        if let Some(check) = &mut self.check {
+            check.poll();
+        }
+        if let Some(download) = &mut self.download {
+            download.poll();
+        }
+    }
+
+    pub(super) fn show(&mut self, ctx: &egui::Context, below_menu: egui::Rect) {
+        if !self.open {
+            return;
+        }
+        let mut open = self.open;
+        egui::Window::new("About RigelCut")
+            .resizable(false)
+            .default_width(400.0)
+            .constrain_to(below_menu)
+            .vscroll(true)
+            .open(&mut open)
+            .show(ctx, |ui| {
+                ui.horizontal(|ui| {
+                    ui.heading("RigelCut");
+                    ui.weak(format!("v{VERSION}"));
+                });
+                ui.label("Laser engraving software compatible with FluidNC and GRBL");
+                ui.separator();
+                egui::Grid::new("rigelcut_build_details")
+                    .striped(true)
+                    .show(ui, |ui| {
+                        for (label, value) in [
+                            ("Version", VERSION),
+                            ("Commit", env!("RIGELCUT_GIT_SHA")),
+                            ("Build Date", env!("RIGELCUT_BUILD_DATE")),
+                            ("Target", env!("RIGELCUT_TARGET")),
+                            ("Profile", env!("RIGELCUT_PROFILE")),
+                            ("License", env!("CARGO_PKG_LICENSE")),
+                        ] {
+                            ui.label(label);
+                            ui.monospace(value);
+                            ui.end_row();
+                        }
+                        ui.label("Repository");
+                        ui.hyperlink_to("Elektron2S/rigelcut", REPOSITORY);
+                        ui.end_row();
+                    });
+                ui.separator();
+                self.updates(ui);
+            });
+        self.open = open;
+    }
+
+    fn updates(&mut self, ui: &mut egui::Ui) {
+        ui.heading("Updates");
+        let busy = matches!(self.check, Some(Operation::Pending(_)))
+            || matches!(self.download, Some(Operation::Pending(_)));
+        if ui
+            .add_enabled(!busy, egui::Button::new("Check for updates"))
+            .clicked()
+        {
+            self.check(ui.ctx());
+        }
+        match &self.check {
+            None => {}
+            Some(Operation::Pending(_)) => {
+                ui.horizontal(|ui| {
+                    ui.spinner();
+                    ui.label("Checking…");
+                });
+            }
+            Some(Operation::Done(Err(error))) => {
+                ui.colored_label(
+                    ui.visuals().error_fg_color,
+                    format!("Update check failed: {error}"),
+                );
+            }
+            Some(Operation::Done(Ok(Update::UpToDate))) => {
+                ui.label(format!("Up to date (v{VERSION})"));
+            }
+            Some(Operation::Done(Ok(Update::Available(release)))) => {
+                let latest = release
+                    .tag_name
+                    .strip_prefix('v')
+                    .unwrap_or(&release.tag_name);
+                ui.label(format!("Update available (v{VERSION} → v{latest})"));
+                if let Some(name) = release.name.as_deref().filter(|name| !name.is_empty()) {
+                    ui.label(name);
+                }
+                if let Some(date) = release
+                    .published_at
+                    .as_deref()
+                    .and_then(|date| date.split('T').next())
+                    && !date.is_empty()
+                {
+                    ui.weak(format!("Published {date}"));
+                }
+                ui.horizontal(|ui| {
+                    if release.installer().is_some()
+                        && ui
+                            .add_enabled(!busy, egui::Button::new("Download & Update"))
+                            .clicked()
+                    {
+                        let ctx = ui.ctx().clone();
+                        self.download = updater::download_and_launch_update(release, move || {
+                            ctx.request_repaint()
+                        })
+                        .map(Operation::Pending);
+                    }
+                    if ui.button("Open release page").clicked() {
+                        ui.ctx().open_url(egui::OpenUrl::new_tab(&release.html_url));
+                    }
+                });
+                if release.installer().is_none() {
+                    ui.weak("No standalone installer for this platform.");
+                }
+                if let Some(notes) = release
+                    .body
+                    .as_deref()
+                    .filter(|notes| !notes.trim().is_empty())
+                {
+                    ui.collapsing("Release notes", |ui| {
+                        ui.label(notes);
+                    });
+                }
+            }
+        }
+        match &self.download {
+            None => {}
+            Some(Operation::Pending(_)) => {
+                ui.horizontal(|ui| {
+                    ui.spinner();
+                    ui.label("Downloading installer…");
+                });
+            }
+            Some(Operation::Done(Ok(Download::Launched(path)))) => {
+                ui.label("Installer started. Follow its instructions, then reopen RigelCut.");
+                ui.label(format!("Downloaded to: {}", path.display()));
+            }
+            Some(Operation::Done(Ok(Download::Manual(path, reason)))) => {
+                ui.label(reason);
+                ui.label(format!("Downloaded to: {}", path.display()));
+            }
+            Some(Operation::Done(Err(error))) => {
+                ui.colored_label(
+                    ui.visuals().error_fg_color,
+                    format!("Download failed: {error}"),
+                );
+            }
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::sync::mpsc;
+
+    #[test]
+    fn polling_preserves_pending_work_and_records_its_result() {
+        let (tx, rx) = mpsc::channel();
+        let mut operation = Operation::Pending(rx);
+        operation.poll();
+        assert!(matches!(operation, Operation::Pending(_)));
+        tx.send(Ok(Update::UpToDate)).unwrap();
+        operation.poll();
+        assert!(matches!(operation, Operation::Done(Ok(Update::UpToDate))));
+    }
+
+    #[test]
+    fn polling_records_errors_and_detects_abandoned_tasks() {
+        let (tx, rx) = mpsc::channel::<Result<(), String>>();
+        let mut operation = Operation::Pending(rx);
+        tx.send(Err("request failed".into())).unwrap();
+        operation.poll();
+        assert!(matches!(operation, Operation::Done(Err(ref error)) if error == "request failed"));
+
+        let (tx, rx) = mpsc::channel::<Result<(), String>>();
+        let mut operation = Operation::Pending(rx);
+        drop(tx);
+        operation.poll();
+        assert!(matches!(operation, Operation::Done(Err(_))));
+    }
+}

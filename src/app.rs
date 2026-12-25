@@ -28,6 +28,7 @@ use crate::materials_ui::{Notice, PresetsUi};
 use crate::model::{Checklist, ChecklistEntry, Dither, FrameShape, Layer, LayerMode, LeadKind, LinkedFileStamp, MachineOrigin, ObjKind, Object, PathData, Project, RasterImage, Seam, Settings, StartAnchor, StartFrom, PALETTE};
 use crate::uiutil::{self, BLUE, COOL, ICE, MIDNIGHT, PAPER, SLATE};
 
+mod about_ui;
 mod arrange_ui;
 mod fill_ui;
 mod history_file;
@@ -292,6 +293,7 @@ pub struct App {
     job_gen: Option<JobGen>,
     egui_ctx: egui::Context,
     brand_icon: egui::TextureHandle,
+    about: about_ui::AboutUi,
     show_settings: bool,
     lock_ratio: bool,
     rotate_deg: f64,
@@ -447,6 +449,7 @@ impl App {
             pulse_ready_at: None,
             pending_start: None,
             preview_task: None,
+            about: Default::default(),
             job_gen: None,
             egui_ctx,
             brand_icon,
@@ -2151,6 +2154,12 @@ impl App {
                 }
                 ui.checkbox(&mut self.show_preview, "Preview toolpaths");
             });
+            ui.menu_button("Help", |ui| {
+                if ui.button("About RigelCut…").clicked() {
+                    self.about.open(ui.ctx());
+                    ui.close();
+                }
+            });
         });
     }
 
@@ -2197,6 +2206,10 @@ impl App {
             ui.toggle_value(&mut self.show_preview, "👁 Preview");
             if ui.button("⛶ Fit").on_hover_text("Zoom to bed").clicked() {
                 self.fitted = false;
+            }
+            ui.separator();
+            if ui.button("ℹ About").clicked() {
+                self.about.open(ui.ctx());
             }
         });
         // numeric edit bar
@@ -3751,6 +3764,7 @@ impl App {
     }
 
     fn windows(&mut self, ctx: &egui::Context, below_menu: Rect) {
+        self.about.show(ctx, below_menu);
         if self.setup.is_some() {
             self.setup_window(ctx);
         }
@@ -4201,6 +4215,7 @@ impl eframe::App for App {
         let ctx = ui.ctx().clone();
         self.poll_device();
         self.poll_ports();
+        self.about.poll();
         self.poll_preview();
         self.poll_history_file();
         let msgs: Vec<ipc::Msg> = self.ipc.as_ref().map(|rx| rx.try_iter().collect()).unwrap_or_default();
