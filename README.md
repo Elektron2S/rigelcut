@@ -32,6 +32,26 @@ If you use Inkscape, restart it after installing and look for **Extensions → L
 
 For machine setup, troubleshooting, and build instructions, see the [technical documentation](docs/README.md).
 
+## Languages and translations
+
+RigelCut includes **English** and **Português** out of the box. Additional language packs (**Français**, **Italiano**, **العربية**, **日本語**, and **中文 (简体)**) can be downloaded and applied from **Help → Language** via GitHub Releases assets.
+
+### Improving an existing translation
+
+1. Edit the corresponding JSON file in `locales/` (for example `locales/pt.json` or `locales/fr.json`).
+2. Keep every key name and `{placeholder}` token identical to `locales/en.json`. Missing keys automatically fall back to English.
+3. Run the locale validation tests and open a pull request:
+   ```sh
+   cargo test --locked i18n
+   ```
+
+### Adding a new language
+
+1. Copy `locales/en.json` to `locales/<code>.json` (using its ISO 639-1 code, e.g. `es.json`), set `"code"` and `"name"` (the language's native name), and translate every entry under `"strings"`.
+2. Register the new `Language` variant in `src/i18n.rs` (add it to `Language::DOWNLOADABLE`, `code`, `native_name`, `english_name`, `asset_name`, and `from_code`) and add its flag in `src/app/lang_ui.rs` (`draw_flag`). If the language uses a non-Latin script, also add system fallback font candidates in `src/uiutil.rs`.
+3. Add the language code to the `Stage language packs` loop in `.github/workflows/release.yml` so releases publish `rigelcut-lang-<code>.json`.
+4. Verify all keys and placeholders match with `cargo test --locked` and open a pull request (see `CONTRIBUTING.md`).
+
 ![RigelCut workspace showing a layered observatory sign design](docs/screenshots/workspace.png)
 
 ![RigelCut toolpath preview showing engraving progress and a job time estimate](docs/screenshots/toolpath-preview.png)

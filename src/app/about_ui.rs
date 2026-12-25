@@ -2,6 +2,7 @@ use std::sync::mpsc::{Receiver, TryRecvError};
 
 use eframe::egui;
 
+use crate::i18n;
 use crate::updater::{self, Download, REPOSITORY, Update, VERSION};
 
 enum Operation<T> {
@@ -83,7 +84,8 @@ impl AboutUi {
             return;
         }
         let mut open = self.open;
-        egui::Window::new("About RigelCut")
+        egui::Window::new(i18n::t("about.title"))
+            .id(egui::Id::unique("about_rigelcut"))
             .resizable(false)
             .default_width(400.0)
             .constrain_to(below_menu)
@@ -98,7 +100,7 @@ impl AboutUi {
                             ui.heading("RigelCut");
                             ui.weak(format!("v{VERSION}"));
                         });
-                        ui.label("Laser engraving software compatible with FluidNC and GRBL");
+                        ui.label(i18n::t("app.description"));
                     });
                 });
                 ui.separator();
@@ -106,18 +108,18 @@ impl AboutUi {
                     .striped(true)
                     .show(ui, |ui| {
                         for (label, value) in [
-                            ("Version", VERSION),
-                            ("Commit", env!("RIGELCUT_GIT_SHA")),
-                            ("Build Date", env!("RIGELCUT_BUILD_DATE")),
-                            ("Target", env!("RIGELCUT_TARGET")),
-                            ("Profile", env!("RIGELCUT_PROFILE")),
-                            ("License", env!("CARGO_PKG_LICENSE")),
+                            (i18n::t("about.version"), VERSION),
+                            (i18n::t("about.commit"), env!("RIGELCUT_GIT_SHA")),
+                            (i18n::t("about.build_date"), env!("RIGELCUT_BUILD_DATE")),
+                            (i18n::t("about.target"), env!("RIGELCUT_TARGET")),
+                            (i18n::t("about.profile"), env!("RIGELCUT_PROFILE")),
+                            (i18n::t("about.license"), env!("CARGO_PKG_LICENSE")),
                         ] {
                             ui.label(label);
                             ui.monospace(value);
                             ui.end_row();
                         }
-                        ui.label("Repository");
+                        ui.label(i18n::t("about.repository"));
                         ui.hyperlink_to("Elektron2S/rigelcut", REPOSITORY);
                         ui.end_row();
                     });
@@ -128,10 +130,10 @@ impl AboutUi {
     }
 
     fn updates(&mut self, ui: &mut egui::Ui, job_active: bool) {
-        ui.heading("Updates");
+        ui.heading(i18n::t("about.updates"));
         let busy = self.busy();
         if ui
-            .add_enabled(!busy, egui::Button::new("Check for updates"))
+            .add_enabled(!busy, egui::Button::new(i18n::t("about.check_updates")))
             .clicked()
         {
             self.check(ui.ctx());
@@ -141,24 +143,27 @@ impl AboutUi {
             Some(Operation::Pending(_)) => {
                 ui.horizontal(|ui| {
                     ui.spinner();
-                    ui.label("Checking…");
+                    ui.label(i18n::t("about.checking"));
                 });
             }
             Some(Operation::Done(Err(error))) => {
                 ui.colored_label(
                     ui.visuals().error_fg_color,
-                    format!("Update check failed: {error}"),
+                    i18n::tf("about.check_failed", &[("error", error.as_str())]),
                 );
             }
             Some(Operation::Done(Ok(Update::UpToDate))) => {
-                ui.label(format!("Up to date (v{VERSION})"));
+                ui.label(i18n::tf("about.up_to_date", &[("version", VERSION)]));
             }
             Some(Operation::Done(Ok(Update::Available(release)))) => {
                 let latest = release
                     .tag_name
                     .strip_prefix('v')
                     .unwrap_or(&release.tag_name);
-                ui.label(format!("Update available (v{VERSION} → v{latest})"));
+                ui.label(i18n::tf(
+                    "about.update_available",
+                    &[("current", VERSION), ("latest", latest)],
+                ));
                 if let Some(name) = release.name.as_deref().filter(|name| !name.is_empty()) {
                     ui.label(name);
                 }
@@ -168,14 +173,14 @@ impl AboutUi {
                     .and_then(|date| date.split('T').next())
                     && !date.is_empty()
                 {
-                    ui.weak(format!("Published {date}"));
+                    ui.weak(i18n::tf("about.published", &[("date", date)]));
                 }
                 ui.horizontal(|ui| {
                     if release.installer().is_some()
                         && ui
                             .add_enabled(
                                 !busy && !job_active,
-                                egui::Button::new("Download & Update"),
+                                egui::Button::new(i18n::t("about.download_update")),
                             )
                             .clicked()
                     {
@@ -184,14 +189,14 @@ impl AboutUi {
                             updater::download_update(release, move || ctx.request_repaint())
                                 .map(Operation::Pending);
                     }
-                    if ui.button("Open release page").clicked() {
+                    if ui.button(i18n::t("about.open_release")).clicked() {
                         ui.ctx().open_url(egui::OpenUrl::new_tab(&release.html_url));
                     }
                 });
                 if release.installer().is_none() {
-                    ui.weak("No standalone installer for this platform.");
+                    ui.weak(i18n::t("about.no_installer"));
                 } else if job_active {
-                    ui.weak("Finish or stop the active job before updating.");
+                    ui.weak(i18n::t("about.finish_job_first"));
                 }
                 if let Some(notes) = release
                     .body

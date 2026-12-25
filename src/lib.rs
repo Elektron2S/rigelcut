@@ -10,6 +10,7 @@ pub mod gcode_parse;
 pub mod geom;
 #[cfg(test)]
 mod golden;
+pub mod i18n;
 pub mod import;
 pub mod jobgen;
 pub mod joblog;

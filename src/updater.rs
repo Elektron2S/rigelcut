@@ -12,7 +12,7 @@ use url::Url;
 
 pub const VERSION: &str = env!("CARGO_PKG_VERSION");
 pub const REPOSITORY: &str = "https://github.com/Elektron2S/rigelcut";
-const RELEASE_API: &str = "https://api.github.com/repos/Elektron2S/rigelcut/releases/latest";
+pub(crate) const RELEASE_API: &str = "https://api.github.com/repos/Elektron2S/rigelcut/releases/latest";
 const USER_AGENT: &str = concat!("RigelCut/", env!("CARGO_PKG_VERSION"));
 const ACCEPT: &str = "application/vnd.github+json";
 const PYTHON_TRANSFER: &str = r#"
@@ -52,14 +52,14 @@ pub struct Release {
     pub name: Option<String>,
     pub published_at: Option<String>,
     pub body: Option<String>,
-    assets: Vec<Asset>,
+    pub(crate) assets: Vec<Asset>,
 }
 
 #[derive(Debug, Deserialize)]
 pub struct Asset {
-    name: String,
-    browser_download_url: String,
-    size: u64,
+    pub(crate) name: String,
+    pub(crate) browser_download_url: String,
+    pub(crate) size: u64,
 }
 
 #[derive(Debug)]
@@ -178,7 +178,7 @@ fn is_newer_version(current: &str, latest: &str) -> Result<bool, String> {
         .is_gt())
 }
 
-fn release_url(action: &str, tag: &str, name: Option<&str>) -> Url {
+pub(crate) fn release_url(action: &str, tag: &str, name: Option<&str>) -> Url {
     let mut url = Url::parse(REPOSITORY).expect("valid repository URL");
     {
         let mut path = url
@@ -192,7 +192,7 @@ fn release_url(action: &str, tag: &str, name: Option<&str>) -> Url {
     url
 }
 
-fn parse_release(bytes: &[u8]) -> Result<Release, String> {
+pub(crate) fn parse_release(bytes: &[u8]) -> Result<Release, String> {
     let release: Release = serde_json::from_slice(bytes)
         .map_err(|error| format!("Could not read the GitHub release: {error}"))?;
     if parse_semver(&release.tag_name).is_none() {
@@ -204,7 +204,7 @@ fn parse_release(bytes: &[u8]) -> Result<Release, String> {
     Ok(release)
 }
 
-fn transfer(
+pub(crate) fn transfer(
     url: &str,
     download: Option<(&Path, u64)>,
     mut run: impl FnMut(&mut Command) -> io::Result<Output>,
@@ -366,7 +366,7 @@ fn transfer_command(
     command
 }
 
-fn worker<T: Send + 'static>(
+pub(crate) fn worker<T: Send + 'static>(
     work: impl FnOnce() -> Result<T, String> + Send + 'static,
     repaint: impl FnOnce() + Send + 'static,
 ) -> Receiver<Result<T, String>> {

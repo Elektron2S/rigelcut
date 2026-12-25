@@ -117,7 +117,7 @@ impl App {
         let alarm = self.machine.is_alarm();
         egui::Modal::new(egui::Id::unique("resume_job")).show(ctx, |ui| {
             ui.set_max_width(460.0);
-            ui.heading("Resume job?");
+            ui.heading(crate::i18n::t("dialog.resume_job"));
             ui.label(format!("The job ended early: {}", o.reason));
             if o.sd {
                 ui.label(
