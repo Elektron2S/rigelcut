@@ -14,7 +14,6 @@ const FONT_KO: u16 = 1 << 4;
 const FONT_HI: u16 = 1 << 5;
 const FONT_TH: u16 = 1 << 6;
 const FONT_VI: u16 = 1 << 7;
-const FONT_DE: u16 = 1 << 8;
 
 static SCRIPT_FONTS: AtomicU16 = AtomicU16::new(0);
 
@@ -23,7 +22,7 @@ fn has_script_font_bits(bits: u16, lang: Language) -> bool {
         return true;
     }
     match lang {
-        Language::En | Language::Pt | Language::Fr | Language::It | Language::Ru
+        Language::En | Language::Pt | Language::Fr | Language::It | Language::De | Language::Ru
         | Language::Id | Language::Tr | Language::Pl | Language::Nl => true,
         Language::Ar => bits & FONT_AR != 0,
         Language::Ja => bits & FONT_JA != 0,
@@ -32,7 +31,6 @@ fn has_script_font_bits(bits: u16, lang: Language) -> bool {
         Language::Hi => bits & FONT_HI != 0,
         Language::Th => bits & FONT_TH != 0,
         Language::Vi => bits & FONT_VI != 0,
-        Language::De => bits & FONT_DE != 0,
     }
 }
 
@@ -166,11 +164,6 @@ pub fn install_system_fallback_fonts(ctx: &egui::Context) {
             FONT_VI,
             "fallback_vi",
             &["Noto Sans", "DejaVu Sans", "Arial", "Helvetica Neue", "Segoe UI", "Tahoma"],
-        ),
-        (
-            FONT_DE,
-            "fallback_de",
-            &["Noto Sans", "DejaVu Sans", "Helvetica Neue", "Segoe UI", "Arial"],
         ),
     ];
 
@@ -379,7 +372,7 @@ mod tests {
         assert!(has_script_font_bits(FONT_PROBED, Language::Pt));
         assert!(has_script_font_bits(FONT_PROBED, Language::Fr));
         assert!(has_script_font_bits(FONT_PROBED, Language::It));
-        for lang in [Language::Ru, Language::Id, Language::Tr, Language::Pl, Language::Nl] {
+        for lang in [Language::De, Language::Ru, Language::Id, Language::Tr, Language::Pl, Language::Nl] {
             assert!(has_script_font_bits(FONT_PROBED, lang));
         }
         assert!(!has_script_font_bits(FONT_PROBED, Language::Ar));
@@ -389,7 +382,6 @@ mod tests {
         assert!(has_script_font_bits(FONT_PROBED | FONT_JA | FONT_ZH, Language::Zh));
         assert!(!has_script_font_bits(FONT_PROBED | FONT_JA | FONT_ZH, Language::Ar));
         for (lang, bit) in [
-            (Language::De, FONT_DE),
             (Language::Ko, FONT_KO),
             (Language::Hi, FONT_HI),
             (Language::Vi, FONT_VI),
