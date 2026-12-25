@@ -18,7 +18,7 @@ use std::path::{Path, PathBuf};
 
 use rigelcut::{
     arrange, device, discover, dxf, gcode, geom, import, jobgen, joblog, machine, machine_state,
-    materials, model, nest, preview_png, pulse, resume, svg_export, testgen, viewcache, weld,
+    materials, model, nest, preview_png, pulse, resume, svg_export, testgen, updater, viewcache, weld,
 };
 
 const USAGE: &str = "usage: rigelcut [FILE...]                 open/import files in the GUI

@@ -23,6 +23,8 @@ pub mod pulse;
 pub mod resume;
 pub mod svg_export;
 pub mod testgen;
+#[cfg(feature = "desktop")]
+pub mod updater;
 pub mod upload;
 pub mod viewcache;
 pub mod weld;

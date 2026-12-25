@@ -28,6 +28,7 @@ use crate::materials_ui::{Notice, PresetsUi};
 use crate::model::{Checklist, ChecklistEntry, Dither, FrameShape, Layer, LayerMode, LeadKind, LinkedFileStamp, MachineOrigin, ObjKind, Object, PathData, Project, RasterImage, Seam, Settings, StartAnchor, StartFrom, PALETTE};
 use crate::uiutil::{self, BLUE, COOL, ICE, MIDNIGHT, PAPER, SLATE};
 
+mod about_ui;
 mod arrange_ui;
 mod fill_ui;
 mod history_file;
@@ -307,6 +308,7 @@ pub struct App {
     job_gen: Option<JobGen>,
     egui_ctx: egui::Context,
     brand_icon: egui::TextureHandle,
+    about: about_ui::AboutUi,
     show_settings: bool,
     lock_ratio: bool,
     rotate_deg: f64,
@@ -462,6 +464,7 @@ impl App {
             pulse_ready_at: None,
             pending_start: None,
             preview_task: None,
+            about: Default::default(),
             job_gen: None,
             egui_ctx,
             brand_icon,
@@ -2193,6 +2196,12 @@ impl App {
                 }
                 ui.checkbox(&mut self.show_preview, "Preview toolpaths");
             });
+            ui.menu_button("Help", |ui| {
+                if ui.button("About RigelCut…").clicked() {
+                    self.about.open(ui.ctx());
+                    ui.close();
+                }
+            });
         });
     }
 
@@ -2239,6 +2248,10 @@ impl App {
             ui.toggle_value(&mut self.show_preview, "👁 Preview");
             if ui.button("⛶ Fit").on_hover_text("Zoom to bed").clicked() {
                 self.fitted = false;
+            }
+            ui.separator();
+            if ui.button("ℹ About").clicked() {
+                self.about.open(ui.ctx());
             }
         });
         // numeric edit bar
@@ -4043,6 +4056,7 @@ impl App {
         if self.pending_unsaved.is_some() {
             self.unsaved_window(ctx, below_menu);
         }
+        self.about.show(ctx, below_menu, self.machine.is_busy(), &self.brand_icon);
     }
 
     fn unsaved_window(&mut self, ctx: &egui::Context, below_menu: Rect) {
@@ -4276,12 +4290,14 @@ fn finish_job_on_exit(job: Option<JobRun>, events: &Receiver<DevEvent>, job_log_
 impl eframe::App for App {
     fn logic(&mut self, ctx: &egui::Context, _frame: &mut eframe::Frame) {
         self.fit_window_to_monitor(ctx);
+        self.poll_device();
+        self.about.poll();
         self.handle_close_request(ctx, ctx.input(|i| i.viewport().close_requested()));
+        self.about.finish_download(self.machine.is_busy());
     }
 
     fn ui(&mut self, ui: &mut egui::Ui, _frame: &mut eframe::Frame) {
         let ctx = ui.ctx().clone();
-        self.poll_device();
         self.poll_ports();
         self.poll_preview();
         self.poll_history_file();
