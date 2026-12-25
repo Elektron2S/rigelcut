@@ -45,6 +45,16 @@ impl LanguageUi {
         }
     }
 
+    fn select_installed(&mut self, lang: Language) -> Option<Language> {
+        if i18n::activate_installed(lang).is_ok() {
+            self.pending = None;
+            self.last_error = None;
+            Some(lang)
+        } else {
+            None
+        }
+    }
+
     fn start_download(&mut self, lang: Language, ctx: &egui::Context) {
         if self.pending.is_some() {
             return;
@@ -71,10 +81,7 @@ impl LanguageUi {
                     format!("   {}", lang.native_name())
                 };
                 if ui.button(label).clicked() {
-                    if i18n::activate_installed(lang).is_ok() {
-                        self.last_error = None;
-                        switched = Some(lang);
-                    }
+                    switched = self.select_installed(lang);
                     ui.close();
                 }
             }
@@ -109,10 +116,13 @@ impl LanguageUi {
                 let btn = ui.add_enabled(downloading.is_none(), egui::Button::new(label));
                 let btn = if installed { btn } else { btn.on_hover_text(tip) };
                 if btn.clicked() {
-                    if installed && i18n::activate_installed(lang).is_ok() {
-                        self.last_error = None;
-                        switched = Some(lang);
-                        ui.close();
+                    if installed {
+                        if let Some(applied) = self.select_installed(lang) {
+                            switched = Some(applied);
+                            ui.close();
+                        } else {
+                            self.start_download(lang, ui.ctx());
+                        }
                     } else {
                         self.start_download(lang, ui.ctx());
                     }
@@ -132,5 +142,30 @@ impl LanguageUi {
         });
 
         switched
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::sync::mpsc;
+
+    #[test]
+    fn switching_language_cancels_pending_download() {
+        let (tx, rx) = mpsc::channel();
+        let mut ui_state = LanguageUi {
+            pending: Some((Language::Fr, rx)),
+            last_error: None,
+        };
+        assert!(ui_state.is_downloading());
+
+        assert_eq!(ui_state.select_installed(Language::Pt), Some(Language::Pt));
+        let _ = tx.send(Ok(i18n::Catalog::builtin(Language::En).expect("en catalog")));
+
+        // Stale download must not apply or emit an Applied event.
+        assert!(ui_state.poll().is_none());
+        assert!(!ui_state.is_downloading());
+        assert_eq!(i18n::current_language(), Language::Pt);
+        let _ = i18n::activate_installed(Language::En);
     }
 }
