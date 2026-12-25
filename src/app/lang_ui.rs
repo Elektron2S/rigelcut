@@ -277,7 +277,7 @@ impl LanguageUi {
                 ui.horizontal(|ui| {
                     draw_flag(ui, lang);
                     let button = ui.button(label);
-                    if button.has_focus() {
+                    if button.gained_focus() {
                         button.scroll_to_me(None);
                     }
                     if button.clicked() {
@@ -335,7 +335,7 @@ impl LanguageUi {
                     } else {
                         btn
                     };
-                    if btn.has_focus() {
+                    if btn.gained_focus() {
                         btn.scroll_to_me(None);
                     }
                     if btn.clicked() {
@@ -408,30 +408,50 @@ mod tests {
     }
 
     #[test]
-    fn language_menu_scrolls_keyboard_focus_into_view() {
+    fn language_menu_scrolls_new_keyboard_focus_into_view_without_overriding_wheel_scroll() {
         let ctx = egui::Context::default();
         ctx.global_style_mut(|style| style.scroll_animation = egui::style::ScrollAnimation::none());
         let mut language_ui = LanguageUi::default();
         let screen_rect = egui::Rect::from_min_size(egui::Pos2::ZERO, egui::vec2(640.0, 240.0));
-        let mut render = |key: Option<egui::Key>| {
-            let events = key.into_iter().map(|key| egui::Event::Key {
-                key,
+        let mut render = |events| {
+            let mut offset = 0.0;
+            let mut viewport = egui::Rect::NOTHING;
+            ctx.run_ui(egui::RawInput { screen_rect: Some(screen_rect), events, ..Default::default() }, |ui| {
+                let menu = language_ui.menu_contents(ui);
+                offset = menu.state.clamped_offset().y;
+                viewport = menu.inner_rect;
+            }).drop_without_applying_deltas();
+            (offset, viewport)
+        };
+        assert_eq!(render(Vec::new()).0, 0.0);
+        for _ in Language::ALL {
+            render(vec![egui::Event::Key {
+                key: egui::Key::Tab,
                 physical_key: None,
                 pressed: true,
                 repeat: false,
                 modifiers: egui::Modifiers::NONE,
-            }).collect();
-            let mut offset = 0.0;
-            ctx.run_ui(egui::RawInput { screen_rect: Some(screen_rect), events, ..Default::default() }, |ui| {
-                offset = language_ui.menu_contents(ui).state.clamped_offset().y;
-            }).drop_without_applying_deltas();
-            offset
-        };
-        assert_eq!(render(None::<egui::Key>), 0.0);
-        for _ in Language::ALL {
-            render(Some(egui::Key::Tab));
+            }]);
         }
-        assert!(render(None) > 0.0);
+        let (focused_offset, viewport) = render(Vec::new());
+        assert!(focused_offset > 0.0);
+        let focus = ctx.memory(|mem| mem.focused()).expect("language button has focus");
+
+        render(vec![
+            egui::Event::PointerMoved(viewport.center()),
+            egui::Event::MouseWheel {
+                unit: egui::MouseWheelUnit::Point,
+                delta: egui::vec2(0.0, 10_000.0),
+                phase: egui::TouchPhase::Move,
+                source: egui::MouseWheelSource::Wheel,
+                modifiers: egui::Modifiers::NONE,
+            },
+        ]);
+        for _ in 0..60 {
+            render(Vec::new());
+        }
+        assert_eq!(render(Vec::new()).0, 0.0);
+        assert_eq!(ctx.memory(|mem| mem.focused()), Some(focus));
     }
 
     #[test]
