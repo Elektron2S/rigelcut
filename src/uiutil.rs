@@ -1,32 +1,41 @@
 //! Small egui helpers shared by the app.
 
-use std::sync::atomic::{AtomicU8, Ordering};
+use std::sync::atomic::{AtomicU16, Ordering};
 
 use eframe::egui::{self, Color32, Stroke, ViewportCommand};
 
 use crate::i18n::Language;
 
-const FONT_PROBED: u8 = 1 << 0;
-const FONT_AR: u8 = 1 << 1;
-const FONT_JA: u8 = 1 << 2;
-const FONT_ZH: u8 = 1 << 3;
+const FONT_PROBED: u16 = 1 << 0;
+const FONT_AR: u16 = 1 << 1;
+const FONT_JA: u16 = 1 << 2;
+const FONT_ZH: u16 = 1 << 3;
+const FONT_KO: u16 = 1 << 4;
+const FONT_HI: u16 = 1 << 5;
+const FONT_TH: u16 = 1 << 6;
+const FONT_VI: u16 = 1 << 7;
 
-static SCRIPT_FONTS: AtomicU8 = AtomicU8::new(0);
+static SCRIPT_FONTS: AtomicU16 = AtomicU16::new(0);
 
-fn has_script_font_bits(bits: u8, lang: Language) -> bool {
+fn has_script_font_bits(bits: u16, lang: Language) -> bool {
     if bits & FONT_PROBED == 0 {
         return true;
     }
     match lang {
-        Language::En | Language::Pt | Language::Fr | Language::It => true,
+        Language::En | Language::Pt | Language::Fr | Language::It | Language::De | Language::Ru
+        | Language::Id | Language::Tr | Language::Pl | Language::Nl => true,
         Language::Ar => bits & FONT_AR != 0,
         Language::Ja => bits & FONT_JA != 0,
         Language::Zh => bits & FONT_ZH != 0,
+        Language::Ko => bits & FONT_KO != 0,
+        Language::Hi => bits & FONT_HI != 0,
+        Language::Th => bits & FONT_TH != 0,
+        Language::Vi => bits & FONT_VI != 0,
     }
 }
 
 /// Returns whether a usable font is available for `lang`'s script.
-/// Latin languages always return `true`. Before `install_system_fallback_fonts`
+/// Languages covered by the default fonts always return `true`. Before `install_system_fallback_fonts`
 /// runs (e.g. in headless tests), returns `true`.
 pub fn has_script_font(lang: Language) -> bool {
     has_script_font_bits(SCRIPT_FONTS.load(Ordering::Relaxed), lang)
@@ -51,14 +60,13 @@ pub fn apply_brand_theme(ctx: &egui::Context) {
     install_system_fallback_fonts(ctx);
 }
 
-/// Register system fallback fonts for non-Latin scripts (Arabic, Japanese, Chinese)
-/// so downloaded language packs and native language names in the Help menu render cleanly.
+/// Register system fallbacks for scripts and letters absent from the default fonts.
 pub fn install_system_fallback_fonts(ctx: &egui::Context) {
     use std::collections::HashSet;
     use std::sync::Arc;
     use usvg::fontdb::{Database, Family, Query, Source, Style, Weight};
 
-    const CANDIDATES: &[(u8, &str, &[&str])] = &[
+    const CANDIDATES: &[(u16, &str, &[&str])] = &[
         (
             FONT_AR,
             "fallback_ar",
@@ -109,6 +117,53 @@ pub fn install_system_fallback_fonts(ctx: &egui::Context) {
                 "Microsoft YaHei",
                 "SimHei",
             ],
+        ),
+        (
+            FONT_KO,
+            "fallback_ko",
+            &[
+                "Noto Sans CJK KR",
+                "Noto Sans KR",
+                "Noto Serif CJK KR",
+                "Nanum Gothic",
+                "UnDotum",
+                "Apple SD Gothic Neo",
+                "AppleGothic",
+                "Malgun Gothic",
+                "Gulim",
+            ],
+        ),
+        (
+            FONT_HI,
+            "fallback_hi",
+            &[
+                "Noto Sans Devanagari",
+                "Noto Serif Devanagari",
+                "Lohit Devanagari",
+                "Devanagari Sangam MN",
+                "Kohinoor Devanagari",
+                "Nirmala UI",
+                "Mangal",
+            ],
+        ),
+        (
+            FONT_TH,
+            "fallback_th",
+            &[
+                "Noto Sans Thai",
+                "Noto Looped Thai",
+                "Loma",
+                "Garuda",
+                "Thonburi",
+                "Sukhumvit Set",
+                "Leelawadee UI",
+                "Tahoma",
+            ],
+        ),
+        (
+            FONT_VI,
+            "fallback_vi",
+            &["Noto Sans", "DejaVu Sans", "Arial", "Helvetica Neue", "Segoe UI", "Tahoma"],
         ),
     ];
 
@@ -311,17 +366,31 @@ mod tests {
     }
 
     #[test]
-    fn script_font_gate_disables_non_latin_languages_without_fonts() {
+    fn script_font_gate_disables_languages_without_required_fallbacks() {
         assert!(has_script_font_bits(0, Language::Ja));
         assert!(has_script_font_bits(FONT_PROBED, Language::En));
         assert!(has_script_font_bits(FONT_PROBED, Language::Pt));
         assert!(has_script_font_bits(FONT_PROBED, Language::Fr));
         assert!(has_script_font_bits(FONT_PROBED, Language::It));
+        for lang in [Language::De, Language::Ru, Language::Id, Language::Tr, Language::Pl, Language::Nl] {
+            assert!(has_script_font_bits(FONT_PROBED, lang));
+        }
         assert!(!has_script_font_bits(FONT_PROBED, Language::Ar));
         assert!(!has_script_font_bits(FONT_PROBED, Language::Ja));
         assert!(!has_script_font_bits(FONT_PROBED, Language::Zh));
         assert!(has_script_font_bits(FONT_PROBED | FONT_JA | FONT_ZH, Language::Ja));
         assert!(has_script_font_bits(FONT_PROBED | FONT_JA | FONT_ZH, Language::Zh));
         assert!(!has_script_font_bits(FONT_PROBED | FONT_JA | FONT_ZH, Language::Ar));
+        for (lang, bit) in [
+            (Language::Ko, FONT_KO),
+            (Language::Hi, FONT_HI),
+            (Language::Vi, FONT_VI),
+            (Language::Th, FONT_TH),
+        ] {
+            assert!(has_script_font_bits(0, lang));
+            assert!(!has_script_font_bits(FONT_PROBED, lang));
+            assert!(!has_script_font_bits(FONT_PROBED | FONT_AR, lang));
+            assert!(has_script_font_bits(FONT_PROBED | bit, lang));
+        }
     }
 }

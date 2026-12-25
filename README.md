@@ -34,7 +34,10 @@ For machine setup, troubleshooting, and build instructions, see the [technical d
 
 ## Languages and translations
 
-RigelCut includes **English** and **Português** out of the box. Additional language packs (**Français**, **Italiano**, **العربية**, **日本語**, and **中文 (简体)**) can be downloaded and applied from **Help → Language** via GitHub Releases assets.
+RigelCut includes **English** and **Português** out of the box. Additional language packs can be downloaded and applied from **Help → Language** via GitHub Releases assets:
+
+- **Français**, **Italiano**, **العربية**, **日本語**, **中文 (简体)**
+- **Deutsch**, **Русский**, **한국어**, **हिन्दी**, **Bahasa Indonesia**, **Türkçe**, **Polski**, **Tiếng Việt**, **ไทย**, **Nederlands**
 
 ### Improving an existing translation
 
@@ -48,7 +51,7 @@ RigelCut includes **English** and **Português** out of the box. Additional lang
 ### Adding a new language
 
 1. Copy `locales/en.json` to `locales/<code>.json` (using its ISO 639-1 code, e.g. `es.json`), set `"code"` and `"name"` (the language's native name), and translate every entry under `"strings"`.
-2. Register the new `Language` variant in `src/i18n.rs` (add it to `Language::DOWNLOADABLE`, `code`, `native_name`, `english_name`, `asset_name`, and `from_code`) and add its flag in `src/app/lang_ui.rs` (`draw_flag`). If the language uses a non-Latin script, also add system fallback font candidates in `src/uiutil.rs`.
+2. Register the new `Language` variant in `src/i18n.rs` (add it to `Language::DOWNLOADABLE`, `Language::ALL`, `code`, `native_name`, `english_name`, `asset_name`, and `from_code`) and add its flag in `src/app/lang_ui.rs` (`draw_flag`). If the default fonts do not cover the language, also add system fallback font candidates in `src/uiutil.rs`.
 3. Add the language code to the `Stage language packs` loop in `.github/workflows/release.yml` so releases publish `rigelcut-lang-<code>.json`.
 4. Verify all keys and placeholders match with `cargo test --locked` and open a pull request (see `CONTRIBUTING.md`).
 
