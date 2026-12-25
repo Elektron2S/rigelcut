@@ -41,11 +41,22 @@ impl AboutUi {
     }
 
     fn check(&mut self, ctx: &egui::Context) {
+        if self.busy() {
+            return;
+        }
         let ctx = ctx.clone();
         self.download = None;
         self.check = Some(Operation::Pending(updater::check_for_updates(move || {
             ctx.request_repaint()
         })));
+    }
+
+    fn busy(&self) -> bool {
+        matches!(self.check, Some(Operation::Pending(_)))
+            || matches!(
+                self.download,
+                Some(Operation::Pending(_) | Operation::Done(Ok(Download::Ready(_))))
+            )
     }
 
     pub(super) fn poll(&mut self) {
@@ -106,8 +117,7 @@ impl AboutUi {
 
     fn updates(&mut self, ui: &mut egui::Ui, job_active: bool) {
         ui.heading("Updates");
-        let busy = matches!(self.check, Some(Operation::Pending(_)))
-            || matches!(self.download, Some(Operation::Pending(_)));
+        let busy = self.busy();
         if ui
             .add_enabled(!busy, egui::Button::new("Check for updates"))
             .clicked()
@@ -226,6 +236,26 @@ fn finish_download(
 mod tests {
     use super::*;
     use std::sync::mpsc;
+
+    #[test]
+    fn queued_installer_cannot_be_discarded_by_an_update_check() {
+        let mut about = AboutUi::default();
+        assert!(!about.busy());
+        let (_tx, rx) = mpsc::channel();
+        about.download = Some(Operation::Pending(rx));
+        assert!(about.busy());
+        let path = std::path::PathBuf::from("installer");
+        about.download = Some(Operation::Done(Ok(Download::Ready(path.clone()))));
+        assert!(about.busy());
+        about.check(&egui::Context::default());
+        assert!(about.check.is_none());
+        assert!(matches!(
+            about.download,
+            Some(Operation::Done(Ok(Download::Ready(file)))) if file == path
+        ));
+        about.download = Some(Operation::Done(Err("download failed".into())));
+        assert!(!about.busy());
+    }
 
     #[test]
     fn downloaded_installer_only_launches_when_idle() {
