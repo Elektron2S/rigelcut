@@ -8,16 +8,18 @@ enum Step {
     #[default]
     Preparation,
     SideNear,
-    SideFar,
+    SideFarPulse,
+    SideAdjust,
     CentralPulse,
     CentralAdjust,
 }
 
 impl Step {
-    const ALL: [Self; 5] = [
+    const ALL: [Self; 6] = [
         Self::Preparation,
         Self::SideNear,
-        Self::SideFar,
+        Self::SideFarPulse,
+        Self::SideAdjust,
         Self::CentralPulse,
         Self::CentralAdjust,
     ];
@@ -26,7 +28,8 @@ impl Step {
         match self {
             Self::Preparation => "Preparation",
             Self::SideNear => "Side mirror — Near pulse (left)",
-            Self::SideFar => "Side mirror — Far pulse (right) and adjust",
+            Self::SideFarPulse => "Side mirror — Far pulse (right)",
+            Self::SideAdjust => "Side mirror — Adjust screws",
             Self::CentralPulse => "Central mirror — Place tape and pulse",
             Self::CentralAdjust => "Central mirror — Adjust and verify",
         }
@@ -43,7 +46,7 @@ impl Step {
     fn beam_focus(self) -> BeamFocus {
         match self {
             Self::Preparation => BeamFocus::Both,
-            Self::SideNear | Self::SideFar => BeamFocus::Side,
+            Self::SideNear | Self::SideFarPulse | Self::SideAdjust => BeamFocus::Side,
             Self::CentralPulse | Self::CentralAdjust => BeamFocus::Central,
         }
     }
@@ -51,8 +54,9 @@ impl Step {
     fn window_height(self) -> f32 {
         match self {
             Self::Preparation => 380.0,
-            Self::SideNear | Self::CentralPulse => 430.0,
-            Self::SideFar => 850.0,
+            Self::CentralPulse => 430.0,
+            Self::SideNear | Self::SideFarPulse => 570.0,
+            Self::SideAdjust => 790.0,
             Self::CentralAdjust => 760.0,
         }
     }
@@ -321,13 +325,16 @@ impl App {
                     }
                     Step::SideNear => {
                         ui.label("Place fresh masking tape over the target at the laser head entrance. Move the head left, closest to the side mirror, and fire the first pulse.");
+                        head_position_ui(ui, HeadPosition::Near);
                         self.guided_pulse_ui(ui);
                         ui.weak("Note which mark is the first (left / near) pulse.");
                     }
-                    Step::SideFar => {
-                        ui.label("Keep the same tape. Move the head right, farthest from the side mirror, and fire a second pulse.");
+                    Step::SideFarPulse => {
+                        ui.label("Keep the same tape. Move the head all the way to the right, farthest from the side mirror, and fire the second pulse.");
+                        head_position_ui(ui, HeadPosition::Far);
                         self.guided_pulse_ui(ui);
-                        ui.separator();
+                    }
+                    Step::SideAdjust => {
                         ui.label("Where did the second mark land relative to the first?");
                         adjustment_ui(ui, Mirror::Side, &mut align.side_offset, &mut align.correction_started_at);
                     }
@@ -351,13 +358,15 @@ impl App {
                     {
                         align.step = back;
                     }
-                    if step == Step::SideFar && ui.button("Retest (fresh tape)").clicked() {
+                    if step == Step::SideAdjust && ui.button("Retest (fresh tape)").clicked() {
                         align.retest_side();
                     }
                     if let Some(next) = step.next() {
                         let label = match step {
                             Step::Preparation => "Start: Side mirror →",
-                            Step::SideFar => "Next: Central mirror →",
+                            Step::SideNear => "Next: Far pulse →",
+                            Step::SideFarPulse => "Next: Adjust screws →",
+                            Step::SideAdjust => "Next: Central mirror →",
                             _ => "Next →",
                         };
                         if ui.button(label).clicked() {
@@ -411,6 +420,88 @@ fn laser_color(dark_mode: bool) -> Color32 {
         Color32::from_rgb(255, 113, 100)
     } else {
         Color32::from_rgb(192, 42, 35)
+    }
+}
+
+#[derive(Clone, Copy)]
+enum HeadPosition {
+    Near,
+    Far,
+}
+
+impl HeadPosition {
+    fn head_center(self, rail: Rect) -> Pos2 {
+        rail.left_center().lerp(
+            rail.right_center(),
+            match self {
+                Self::Near => 0.25,
+                Self::Far => 0.94,
+            },
+        )
+    }
+
+    fn travel(self, rail: Rect) -> Option<[Pos2; 2]> {
+        match self {
+            Self::Near => None,
+            Self::Far => Some([Self::Near.head_center(rail), self.head_center(rail)]),
+        }
+    }
+}
+
+fn head_position_ui(ui: &mut egui::Ui, position: HeadPosition) {
+    let (response, painter) = ui.allocate_painter(vec2(ui.available_width(), 134.0), Sense::hover());
+    let r = response.rect;
+    let v = ui.visuals();
+    let edge = v.widgets.noninteractive.bg_stroke;
+    let metal = v.widgets.inactive.bg_fill;
+    let laser = laser_color(v.dark_mode);
+    let font = FontId::proportional(12.0);
+    painter.rect(r, 8.0, v.extreme_bg_color, edge, StrokeKind::Inside);
+
+    let rail = Rect::from_min_max(
+        r.left_top() + vec2(18.0, 46.0),
+        r.right_top() + vec2(-29.0, 64.0),
+    );
+    painter.rect(rail, 3.0, metal, edge, StrokeKind::Inside);
+    painter.line_segment([rail.left_center(), rail.right_center()], edge);
+    let mirror = rail.left_center() + vec2(21.0, 0.0);
+    let head = position.head_center(rail);
+    let body = Rect::from_center_size(head, vec2(32.0, 36.0));
+    let tape = body.left_center();
+    painter.line_segment([mirror, tape], Stroke::new(6.0, laser.gamma_multiply(0.25)));
+    painter.line_segment([mirror, tape], Stroke::new(2.0, laser));
+    painter.circle(mirror, 8.0, v.extreme_bg_color, Stroke::new(1.5, laser));
+    painter.line_segment([mirror + vec2(-5.0, -4.0), mirror + vec2(5.0, 4.0)], Stroke::new(2.0, laser));
+    painter.rect(body, 4.0, metal, Stroke::new(1.0, v.weak_text_color()), StrokeKind::Inside);
+    painter.rect_filled(Rect::from_center_size(head + vec2(0.0, 20.0), vec2(12.0, 6.0)), 2.0, v.weak_text_color());
+    let tape_color = Color32::from_rgb(245, 204, 122);
+    painter.rect_filled(Rect::from_center_size(tape, vec2(5.0, 16.0)), 1.0, tape_color);
+    painter.circle_filled(tape, 2.5, laser);
+    painter.line_segment([tape + vec2(0.0, 9.0), tape + vec2(-9.0, 26.0)], Stroke::new(1.0, v.weak_text_color()));
+
+    for (point, label) in [
+        (mirror - vec2(0.0, 22.0), "Mirror 2 · Side"),
+        (head - vec2(0.0, 22.0), "Laser head"),
+        (rail.center() - vec2(0.0, 22.0), "Gantry rail"),
+    ] {
+        painter.text(point, Align2::CENTER_BOTTOM, label, font.clone(), v.text_color());
+    }
+    painter.text(tape + vec2(-12.0, 28.0), Align2::RIGHT_TOP, "Masking tape", font.clone(), v.text_color());
+    if let Some([from, to]) = position.travel(rail) {
+        let offset = vec2(0.0, 51.0);
+        let stroke = Stroke::new(1.5, v.text_color());
+        let tip = to + offset;
+        painter.line_segment([from + offset, tip], stroke);
+        for dy in [-5.0, 5.0] {
+            painter.line_segment([tip + vec2(-9.0, dy), tip], stroke);
+        }
+        painter.text(
+            from.lerp(to, 0.5) + offset + vec2(0.0, 4.0),
+            Align2::CENTER_TOP,
+            "Move head to the right",
+            font,
+            v.text_color(),
+        );
     }
 }
 
@@ -891,7 +982,8 @@ mod tests {
         for (step, side, central, active_segment) in [
             (Step::Preparation, true, true, None),
             (Step::SideNear, true, false, Some(Gantry)),
-            (Step::SideFar, true, false, Some(Gantry)),
+            (Step::SideFarPulse, true, false, Some(Gantry)),
+            (Step::SideAdjust, true, false, Some(Gantry)),
             (Step::CentralPulse, false, true, Some(Nozzle)),
             (Step::CentralAdjust, false, true, Some(Nozzle)),
         ] {
@@ -994,11 +1086,24 @@ mod tests {
     }
 
     #[test]
+    fn head_positions_show_left_then_right_and_only_the_far_step_has_a_travel_arrow() {
+        let rail = Rect::from_min_size(pos2(12.0, 30.0), vec2(360.0, 20.0));
+        let near = HeadPosition::Near.head_center(rail);
+        let far = HeadPosition::Far.head_center(rail);
+        assert!(rail.left() < near.x && near.x < rail.center().x);
+        assert!(rail.center().x < far.x && far.x < rail.right());
+        assert_eq!(near.y, rail.center().y);
+        assert_eq!(far.y, near.y);
+        assert_eq!(HeadPosition::Near.travel(rail), None);
+        assert_eq!(HeadPosition::Far.travel(rail), Some([near, far]));
+    }
+
+    #[test]
     fn alignment_steps_have_back_and_next_boundaries() {
         let mut state = AlignState::default();
         assert_eq!(state.step, Step::Preparation);
         assert_eq!(state.step.back(), None);
-        for next in [Step::SideNear, Step::SideFar, Step::CentralPulse, Step::CentralAdjust] {
+        for next in [Step::SideNear, Step::SideFarPulse, Step::SideAdjust, Step::CentralPulse, Step::CentralAdjust] {
             assert_eq!(state.step.next(), Some(next));
             assert_eq!(next.back(), Some(state.step));
             state.step = next;
@@ -1009,7 +1114,7 @@ mod tests {
     #[test]
     fn side_retest_clears_only_the_side_mark() {
         let mut state = AlignState {
-            step: Step::SideFar,
+            step: Step::SideAdjust,
             side_offset: Some(0),
             central_offset: Some(1),
             ..AlignState::default()
