@@ -8,16 +8,17 @@ use std::time::Instant;
 use eframe::egui::{self, RichText};
 
 use super::App;
+use crate::i18n;
 use crate::nest::{self, FillPlan, NestOptions, NestResult};
 
-/// Rotation choices offered in the dialog: (step in degrees, label).
+/// Rotation choices offered in the dialog: (step in degrees, i18n key).
 const ROTATIONS: [(f64, &str); 6] = [
-    (0.0, "0° only"),
-    (180.0, "0° / 180°"),
-    (90.0, "Every 90°"),
-    (45.0, "Every 45°"),
-    (30.0, "Every 30°"),
-    (15.0, "Every 15°"),
+    (0.0, "fill.rot.0"),
+    (180.0, "fill.rot.180"),
+    (90.0, "fill.rot.90"),
+    (45.0, "fill.rot.45"),
+    (30.0, "fill.rot.30"),
+    (15.0, "fill.rot.15"),
 ];
 
 struct Running {
@@ -89,7 +90,7 @@ impl App {
             (nest::rect_area(&self.bed_bbox()), Vec::new())
         };
         if area.is_empty() {
-            self.error("Fill: the selection has no closed outline to fill");
+            self.error(i18n::t("fill.err_no_outline"));
             return;
         }
         let plan = match nest::prepare_fill(&self.project, &path, self.settings.curve_tolerance, area, &skip, f.use_holes, opts) {
@@ -121,19 +122,19 @@ impl App {
         let Ok(r) = run.rx.try_recv() else {
             if matches!(run.rx.try_recv(), Err(std::sync::mpsc::TryRecvError::Disconnected)) {
                 self.fill.running = None;
-                self.error("Fill failed");
+                self.error(i18n::t("fill.err_failed"));
             }
             return;
         };
         let run = self.fill.running.take().unwrap();
         let secs = run.started.elapsed().as_secs_f64();
         if self.rev != run.rev {
-            self.error("Fill: the design changed while it was running – nothing was added, run Fill again");
+            self.error(i18n::t("fill.err_changed"));
             return;
         }
         let n = r.placements.len();
         let mut msg = if n == 0 {
-            let msg = format!("No room for a copy of {} (gap {} mm)", run.name, self.fill.gap);
+            let msg = i18n::tf("fill.no_room", &[("name", &run.name), ("gap", &self.fill.gap.to_string())]);
             self.fill.last = Some(msg.clone());
             msg
         } else {
@@ -141,8 +142,14 @@ impl App {
             let ids = nest::commit_fill(&mut self.project, &run.plan, &r.placements);
             self.sel = ids.into_iter().collect();
             let rotated = r.angles.iter().filter(|a| **a != 0.0).count();
-            self.fill.last = Some(format!("Placed {n} copies ({rotated} rotated)"));
-            format!("Placed {n} copies of {} ({rotated} rotated) in {secs:.1} s – Ctrl+Z to undo", run.name)
+            let count_s = n.to_string();
+            let rot_s = rotated.to_string();
+            let secs_s = format!("{secs:.1}");
+            self.fill.last = Some(i18n::tf("fill.placed_short", &[("count", &count_s), ("rotated", &rot_s)]));
+            i18n::tf(
+                "fill.placed_status",
+                &[("count", &count_s), ("name", &run.name), ("rotated", &rot_s), ("secs", &secs_s)],
+            )
         };
         if let Some(note) = &run.plan.import_notice {
             msg.push_str("; ");
@@ -168,61 +175,62 @@ impl App {
         let mut start = false;
         let mut browse = false;
         let busy = self.fill.running.is_some();
-        egui::Window::new(crate::i18n::t("dialog.fill_svg")).id(egui::Id::unique("fill_empty_space")).open(&mut open).resizable(false).default_width(320.0).show(ctx, |ui| {
-            ui.label("Adds as many moved / rotated copies of one SVG as fit around the current design.");
+        egui::Window::new(i18n::t("dialog.fill_svg")).id(egui::Id::unique("fill_empty_space")).open(&mut open).resizable(false).default_width(320.0).show(ctx, |ui| {
+            ui.label(i18n::t("fill.desc"));
             ui.separator();
             let f = &mut self.fill;
             egui::Grid::new("fill_grid").num_columns(2).show(ui, |ui| {
-                ui.label("Artwork");
+                ui.label(i18n::t("fill.artwork"));
                 ui.horizontal(|ui| {
-                    let name = f.filler.as_ref().and_then(|p| p.file_name()).map_or("(none)".into(), |n| n.to_string_lossy().into_owned());
+                    let name = f.filler.as_ref().and_then(|p| p.file_name()).map_or_else(|| i18n::t("fill.none"), |n| n.to_string_lossy().into_owned());
                     ui.label(RichText::new(name).strong());
-                    if ui.button("Browse…").clicked() {
+                    if ui.button(i18n::t("fill.browse")).clicked() {
                         browse = true;
                     }
                 });
                 ui.end_row();
-                ui.label("Gap");
+                ui.label(i18n::t("fill.gap"));
                 ui.add(egui::DragValue::new(&mut f.gap).speed(0.1).range(0.0..=100.0).max_decimals(2).suffix(" mm"))
-                    .on_hover_text("Minimum empty space between a copy and any other art (and between copies)");
+                    .on_hover_text(i18n::t("fill.gap_tip"));
                 ui.end_row();
-                ui.label("Edge margin");
+                ui.label(i18n::t("fill.margin"));
                 ui.add(egui::DragValue::new(&mut f.margin).speed(0.1).range(0.0..=100.0).max_decimals(2).suffix(" mm"))
-                    .on_hover_text("Keep copies this far inside the bed (or the selected outline)");
+                    .on_hover_text(i18n::t("fill.margin_tip"));
                 ui.end_row();
-                ui.label("Rotations");
+                ui.label(i18n::t("fill.rotations"));
+                let sel_rot = ROTATIONS.iter().find(|r| r.0 == f.rot_step).map_or_else(|| i18n::t("fill.rot.custom"), |r| i18n::t(r.1));
                 egui::ComboBox::from_id_salt("fill_rot")
-                    .selected_text(ROTATIONS.iter().find(|r| r.0 == f.rot_step).map_or("Custom", |r| r.1))
+                    .selected_text(sel_rot)
                     .show_ui(ui, |ui| {
-                        for (s, l) in ROTATIONS {
-                            ui.selectable_value(&mut f.rot_step, s, l);
+                        for (s, key) in ROTATIONS {
+                            ui.selectable_value(&mut f.rot_step, s, i18n::t(key));
                         }
                     })
                     .response
-                    .on_hover_text("Angles each copy may be turned to; finer steps pack odd shapes better");
+                    .on_hover_text(i18n::t("fill.rotations_tip"));
                 ui.end_row();
-                ui.label("Max copies");
+                ui.label(i18n::t("fill.max_copies"));
                 ui.add(egui::DragValue::new(&mut f.max_copies).range(0..=nest::MAX_COPIES))
-                    .on_hover_text("0 = as many as fit");
+                    .on_hover_text(i18n::t("fill.max_copies_tip"));
                 ui.end_row();
             });
-            ui.checkbox(&mut f.use_holes, "Use holes inside cut-out parts")
-                .on_hover_text("Free space inside a closed cut (Line layer) outline that sits inside another one, like a window in a part, can take copies");
-            ui.add_enabled(has_outline, egui::Checkbox::new(&mut f.inside_selection, "Only inside the selected outline"))
-                .on_hover_text("Use the selected closed shape as the material edge instead of the whole bed (it is not treated as art)");
+            ui.checkbox(&mut f.use_holes, i18n::t("fill.use_holes"))
+                .on_hover_text(i18n::t("fill.use_holes_tip"));
+            ui.add_enabled(has_outline, egui::Checkbox::new(&mut f.inside_selection, i18n::t("fill.inside_selection")))
+                .on_hover_text(i18n::t("fill.inside_selection_tip"));
             ui.separator();
             ui.horizontal(|ui| {
                 if busy {
                     ui.spinner();
-                    ui.label("Placing copies…");
-                } else if ui.add_enabled(f.filler.is_some(), egui::Button::new(RichText::new("Fill").strong())).clicked() {
+                    ui.label(i18n::t("fill.placing"));
+                } else if ui.add_enabled(f.filler.is_some(), egui::Button::new(RichText::new(i18n::t("fill.action")).strong())).clicked() {
                     start = true;
                 }
                 if let Some(l) = &f.last {
                     ui.label(l);
                 }
             });
-            ui.weak("Copies keep the SVG's colours (layers). Uses the true outlines; gaps may come out a fraction of a millimetre larger than set.");
+            ui.weak(i18n::t("fill.footnote"));
         });
         if browse {
             self.pick_filler();

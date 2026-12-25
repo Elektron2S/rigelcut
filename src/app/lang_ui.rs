@@ -1,8 +1,78 @@
 use std::sync::mpsc::{Receiver, TryRecvError};
 
-use eframe::egui;
+use eframe::egui::{self, Color32, Pos2, Rect, Shape, Stroke, StrokeKind, Vec2};
 
 use crate::i18n::{self, Catalog, Language};
+
+/// Paint a crisp 18×12 vector flag next to each language so flags render
+/// consistently on Linux, macOS, and Windows without relying on color emoji fonts.
+fn draw_flag(ui: &mut egui::Ui, lang: Language) {
+    let (rect, _) = ui.allocate_exact_size(Vec2::new(18.0, 12.0), egui::Sense::hover());
+    let p = ui.painter();
+    let (l, t, r, b) = (rect.left(), rect.top(), rect.right(), rect.bottom());
+    let (w, h) = (rect.width(), rect.height());
+    match lang {
+        Language::En => {
+            // Stripes + blue canton (US flag)
+            let red = Color32::from_rgb(191, 44, 52);
+            let white = Color32::from_rgb(245, 245, 245);
+            let blue = Color32::from_rgb(35, 62, 130);
+            let stripes = 6;
+            for i in 0..stripes {
+                let y0 = t + h * (i as f32 / stripes as f32);
+                let y1 = t + h * ((i + 1) as f32 / stripes as f32);
+                let color = if i % 2 == 0 { red } else { white };
+                p.rect_filled(Rect::from_min_max(Pos2::new(l, y0), Pos2::new(r, y1)), 0.0, color);
+            }
+            p.rect_filled(Rect::from_min_max(Pos2::new(l, t), Pos2::new(l + w * 0.45, t + h * 0.55)), 0.0, blue);
+        }
+        Language::Pt => {
+            // Brazil: green field, yellow diamond, blue globe
+            p.rect_filled(rect, 0.0, Color32::from_rgb(0, 155, 58));
+            let c = rect.center();
+            let diamond = vec![
+                Pos2::new(c.x, t + 1.5),
+                Pos2::new(r - 2.0, c.y),
+                Pos2::new(c.x, b - 1.5),
+                Pos2::new(l + 2.0, c.y),
+            ];
+            p.add(Shape::convex_polygon(diamond, Color32::from_rgb(254, 223, 0), Stroke::NONE));
+            p.circle_filled(c, 2.5, Color32::from_rgb(0, 39, 118));
+        }
+        Language::Fr => {
+            let w3 = w / 3.0;
+            p.rect_filled(Rect::from_min_max(Pos2::new(l, t), Pos2::new(l + w3, b)), 0.0, Color32::from_rgb(0, 85, 164));
+            p.rect_filled(Rect::from_min_max(Pos2::new(l + w3, t), Pos2::new(l + 2.0 * w3, b)), 0.0, Color32::from_rgb(245, 245, 245));
+            p.rect_filled(Rect::from_min_max(Pos2::new(l + 2.0 * w3, t), Pos2::new(r, b)), 0.0, Color32::from_rgb(239, 65, 53));
+        }
+        Language::It => {
+            let w3 = w / 3.0;
+            p.rect_filled(Rect::from_min_max(Pos2::new(l, t), Pos2::new(l + w3, b)), 0.0, Color32::from_rgb(0, 146, 70));
+            p.rect_filled(Rect::from_min_max(Pos2::new(l + w3, t), Pos2::new(l + 2.0 * w3, b)), 0.0, Color32::from_rgb(245, 245, 245));
+            p.rect_filled(Rect::from_min_max(Pos2::new(l + 2.0 * w3, t), Pos2::new(r, b)), 0.0, Color32::from_rgb(206, 43, 55));
+        }
+        Language::Ar => {
+            // Green field with crisp white emblem bar
+            p.rect_filled(rect, 0.0, Color32::from_rgb(0, 108, 53));
+            let c = rect.center();
+            p.rect_filled(Rect::from_center_size(Pos2::new(c.x, c.y - 1.5), Vec2::new(w * 0.55, 1.5)), 0.0, Color32::WHITE);
+            p.rect_filled(Rect::from_center_size(Pos2::new(c.x, c.y + 2.0), Vec2::new(w * 0.45, 1.2)), 0.0, Color32::WHITE);
+        }
+        Language::Ja => {
+            p.rect_filled(rect, 0.0, Color32::from_rgb(248, 248, 248));
+            p.circle_filled(rect.center(), 3.2, Color32::from_rgb(188, 0, 45));
+        }
+        Language::Zh => {
+            p.rect_filled(rect, 0.0, Color32::from_rgb(222, 41, 16));
+            let star = Pos2::new(l + 4.5, t + 4.2);
+            p.circle_filled(star, 2.0, Color32::from_rgb(255, 222, 0));
+            for (dx, dy) in [(3.5, -1.8), (4.4, -0.3), (4.4, 1.5), (3.5, 2.8)] {
+                p.circle_filled(Pos2::new(star.x + dx, star.y + dy), 0.7, Color32::from_rgb(255, 222, 0));
+            }
+        }
+    }
+    p.rect_stroke(rect, 1.0, Stroke::new(0.8, Color32::from_white_alpha(55)), StrokeKind::Inside);
+}
 
 pub(super) enum LanguageEvent {
     Applied(Language),
@@ -80,10 +150,13 @@ impl LanguageUi {
                 } else {
                     format!("   {}", lang.native_name())
                 };
-                if ui.button(label).clicked() {
-                    switched = self.select_installed(lang);
-                    ui.close();
-                }
+                ui.horizontal(|ui| {
+                    draw_flag(ui, lang);
+                    if ui.button(label).clicked() {
+                        switched = self.select_installed(lang);
+                        ui.close();
+                    }
+                });
             }
 
             ui.separator();
@@ -92,6 +165,7 @@ impl LanguageUi {
             for lang in Language::DOWNLOADABLE {
                 if downloading == Some(lang) {
                     ui.horizontal(|ui| {
+                        draw_flag(ui, lang);
                         ui.spinner();
                         ui.label(i18n::tf(
                             "menu.help.language_downloading",
@@ -123,26 +197,29 @@ impl LanguageUi {
                         &[("language", lang.native_name())],
                     )
                 };
-                let btn = ui.add_enabled(font_ok && downloading.is_none(), egui::Button::new(label));
-                let btn = if !font_ok {
-                    btn.on_disabled_hover_text(tip)
-                } else if !installed {
-                    btn.on_hover_text(tip)
-                } else {
-                    btn
-                };
-                if btn.clicked() {
-                    if installed {
-                        if let Some(applied) = self.select_installed(lang) {
-                            switched = Some(applied);
-                            ui.close();
+                ui.horizontal(|ui| {
+                    draw_flag(ui, lang);
+                    let btn = ui.add_enabled(font_ok && downloading.is_none(), egui::Button::new(label));
+                    let btn = if !font_ok {
+                        btn.on_disabled_hover_text(tip)
+                    } else if !installed {
+                        btn.on_hover_text(tip)
+                    } else {
+                        btn
+                    };
+                    if btn.clicked() {
+                        if installed {
+                            if let Some(applied) = self.select_installed(lang) {
+                                switched = Some(applied);
+                                ui.close();
+                            } else {
+                                self.start_download(lang, ui.ctx());
+                            }
                         } else {
                             self.start_download(lang, ui.ctx());
                         }
-                    } else {
-                        self.start_download(lang, ui.ctx());
                     }
-                }
+                });
             }
 
             if let Some((lang, err)) = &self.last_error {

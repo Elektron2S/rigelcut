@@ -3546,28 +3546,28 @@ impl App {
         let h = &mut self.history;
         egui::Window::new(i18n::t("dialog.job_history")).id(egui::Id::unique("job_history")).open(&mut open).default_width(760.0).show(ctx, |ui| {
             ui.horizontal(|ui| {
-                ui.label("Filter");
+                ui.label(i18n::t("history.filter"));
                 ui.text_edit_singleline(&mut h.filter);
-                if ui.button("Reload").clicked() {
+                if ui.button(i18n::t("history.reload")).clicked() {
                     reload = true;
                 }
-                let button = ui.add_enabled(blocked.is_none(), egui::Button::new("Open file"));
+                let button = ui.add_enabled(blocked.is_none(), egui::Button::new(i18n::t("history.open_file")));
                 open_file = match blocked {
                     Some(reason) => button.on_disabled_hover_text(reason).clicked(),
                     None => button.clicked(),
                 };
-                if ui.add_enabled(!h.rows.is_empty(), egui::Button::new("Clear history…")).clicked() {
+                if ui.add_enabled(!h.rows.is_empty(), egui::Button::new(i18n::t("history.clear"))).clicked() {
                     h.confirm_clear = true;
                 }
             });
             if h.confirm_clear {
                 ui.horizontal(|ui| {
-                    ui.colored_label(Color32::LIGHT_RED, "Delete all job history? This cannot be undone.");
-                    if ui.button("Delete").clicked() {
+                    ui.colored_label(Color32::LIGHT_RED, i18n::t("history.confirm_clear"));
+                    if ui.button(i18n::t("history.delete")).clicked() {
                         clear = true;
                         h.confirm_clear = false;
                     }
-                    if ui.button("Cancel").clicked() {
+                    if ui.button(i18n::t("dialog.cancel")).clicked() {
                         h.confirm_clear = false;
                     }
                 });
@@ -3577,7 +3577,10 @@ impl App {
                 return;
             }
             h.refresh_index();
-            ui.label(format!("{} of {} jobs (times are UTC)", h.filtered_idx.len(), h.rows.len()));
+            ui.label(i18n::tf(
+                "history.count",
+                &[("shown", &h.filtered_idx.len().to_string()), ("total", &h.rows.len().to_string())],
+            ));
             ui.separator();
             let widths = [130.0, 128.0, 95.0, 75.0, 59.0, 108.0, 97.0];
             let gap = ui.spacing().item_spacing.x;
@@ -3602,7 +3605,15 @@ impl App {
                         let id = ui.make_persistent_id(record_idx);
                         let mut ui = ui.new_child(egui::UiBuilder::new().scope_id(id).max_rect(rect));
                         let Some(record_idx) = record_idx else {
-                            for (i, name) in ["Start", "File", "Connection", "Estimated", "Actual", "Result"].iter().enumerate() {
+                            let cols = [
+                                i18n::t("history.col.start"),
+                                i18n::t("history.col.file"),
+                                i18n::t("history.col.connection"),
+                                i18n::t("history.col.estimated"),
+                                i18n::t("history.col.actual"),
+                                i18n::t("history.col.result"),
+                            ];
+                            for (i, name) in cols.iter().enumerate() {
                                 let arrow = if h.sort_col == i { if h.sort_desc { " ▼" } else { " ▲" } } else { "" };
                                 let button = egui::Button::new(RichText::new(format!("{name}{arrow}")).strong());
                                 if ui.place(cells[i], button).clicked() {
@@ -3615,7 +3626,7 @@ impl App {
                                     ctx.request_repaint();
                                 }
                             }
-                            ui.place(cells[6], egui::Label::new(RichText::new("Layers").strong()));
+                            ui.place(cells[6], egui::Label::new(RichText::new(i18n::t("history.col.layers")).strong()));
                             continue;
                         };
                         let r = &h.rows[record_idx];
@@ -3626,7 +3637,7 @@ impl App {
                         for (cell, text) in cells.into_iter().zip(texts) {
                             ui.place(cell, egui::Label::new(text).truncate());
                         }
-                        if ui.place(cells[6], egui::Button::new("Copy settings").small())
+                        if ui.place(cells[6], egui::Button::new(i18n::t("history.copy_settings")).small())
                             .on_hover_text(joblog::layers_text(r)).clicked()
                         {
                             copy = Some(joblog::settings_text(r));
@@ -3637,16 +3648,16 @@ impl App {
         if open_file
             && let Err(err) = history_file::open_in_background(path.as_deref(), ctx.clone(), self.history.open_error_tx.clone())
         {
-            self.error(format!("Could not open job history: {err}"));
+            self.error(i18n::tf("history.open_error", &[("error", &err.to_string())]));
             ctx.request_repaint();
         }
         if let Some(t) = copy {
             ctx.copy_text(t);
-            self.info("Job settings copied to clipboard");
+            self.info(i18n::t("history.copied"));
         }
         if clear {
             if let Some(Err(e)) = path.as_deref().map(joblog::clear) {
-                self.error(format!("Could not clear history: {e}"));
+                self.error(i18n::tf("history.clear_error", &[("error", &e.to_string())]));
             }
             reload = true;
         }
@@ -3662,10 +3673,22 @@ impl App {
         let mut action = 0;
         material_test_window(below_menu).open(&mut open).show(ctx, |ui| {
             let t = &mut self.test;
+            let test_kind_label = |k: TestKind| match k {
+                TestKind::Engrave => i18n::t("testgen.kind.engrave"),
+                TestKind::Score => i18n::t("testgen.kind.score"),
+                TestKind::Cut => i18n::t("testgen.kind.cut"),
+                TestKind::Image => i18n::t("testgen.kind.image"),
+                TestKind::FillText => i18n::t("testgen.kind.fill_text"),
+            };
+            let row_var_label = |rv: RowVar| match rv {
+                RowVar::Speed => i18n::t("testgen.rowvar.speed"),
+                RowVar::Passes => i18n::t("testgen.rowvar.passes"),
+                RowVar::Interval => i18n::t("testgen.rowvar.interval"),
+            };
             ui.horizontal_wrapped(|ui| {
-                ui.label("Test");
+                ui.label(i18n::t("testgen.test"));
                 for k in TestKind::ALL {
-                    if ui.selectable_label(t.kind == k, k.label()).clicked() && t.kind != k {
+                    if ui.selectable_label(t.kind == k, test_kind_label(k)).clicked() && t.kind != k {
                         let keep = (t.origin, t.labels, t.border, t.air_assist, t.cell_shape);
                         *t = TestParams::defaults(k);
                         (t.origin, t.labels, t.border, t.air_assist, t.cell_shape) = keep;
@@ -3673,30 +3696,30 @@ impl App {
                 }
             });
             ui.weak(match t.kind {
-                TestKind::Engrave => "Filled squares: find the speed/power for the darkness you want.",
-                TestKind::Score => "Outlines at low power: find settings that mark without cutting.",
-                TestKind::Cut => "Outlines at high power: find the fastest setting that cuts through.",
-                TestKind::Image => "A grayscale tower per cell: find image settings that keep the tones and detail.",
-                TestKind::FillText => "Letters at three sizes and the RigelCut logo per cell: find fill settings for crisp small detail.",
+                TestKind::Engrave => i18n::t("testgen.desc.engrave"),
+                TestKind::Score => i18n::t("testgen.desc.score"),
+                TestKind::Cut => i18n::t("testgen.desc.cut"),
+                TestKind::Image => i18n::t("testgen.desc.image"),
+                TestKind::FillText => i18n::t("testgen.desc.fill_text"),
             });
             ui.separator();
             egui::Grid::new("testgrid").num_columns(2).spacing([12.0, 6.0]).show(ui, |ui| {
-                ui.label("Columns: power");
+                ui.label(i18n::t("testgen.cols_power"));
                 ui.horizontal(|ui| {
                     ui.add(egui::DragValue::new(&mut t.cols).range(1..=10));
-                    ui.label("from");
+                    ui.label(i18n::t("testgen.from"));
                     ui.add(egui::DragValue::new(&mut t.power_min).range(0.0..=100.0).speed(0.5).suffix(" %"));
-                    ui.label("to");
+                    ui.label(i18n::t("testgen.to"));
                     ui.add(egui::DragValue::new(&mut t.power_max).range(0.0..=100.0).speed(0.5).suffix(" %"));
                 });
                 ui.end_row();
-                ui.label("Rows vary");
-                egui::ComboBox::from_id_salt("rowvar").selected_text(t.row_var.label()).show_ui(ui, |ui| {
+                ui.label(i18n::t("testgen.rows_vary"));
+                egui::ComboBox::from_id_salt("rowvar").selected_text(row_var_label(t.row_var)).show_ui(ui, |ui| {
                     let before = t.row_var;
-                    ui.selectable_value(&mut t.row_var, RowVar::Speed, RowVar::Speed.label());
-                    ui.selectable_value(&mut t.row_var, RowVar::Passes, RowVar::Passes.label());
+                    ui.selectable_value(&mut t.row_var, RowVar::Speed, row_var_label(RowVar::Speed));
+                    ui.selectable_value(&mut t.row_var, RowVar::Passes, row_var_label(RowVar::Passes));
                     if t.kind.uses_interval() {
-                        ui.selectable_value(&mut t.row_var, RowVar::Interval, RowVar::Interval.label());
+                        ui.selectable_value(&mut t.row_var, RowVar::Interval, row_var_label(RowVar::Interval));
                     }
                     if t.row_var != before {
                         (t.row_min, t.row_max) = match t.row_var {
@@ -3710,37 +3733,37 @@ impl App {
                     }
                 });
                 ui.end_row();
-                ui.label("Rows");
+                ui.label(i18n::t("testgen.rows"));
                 ui.horizontal(|ui| {
                     ui.add(egui::DragValue::new(&mut t.rows).range(1..=10));
-                    ui.label("from");
+                    ui.label(i18n::t("testgen.from"));
                     let (sp, dec) = match t.row_var {
                         RowVar::Speed => (10.0, 0),
                         RowVar::Passes => (0.1, 0),
                         RowVar::Interval => (0.005, 3),
                     };
                     ui.add(egui::DragValue::new(&mut t.row_min).speed(sp).max_decimals(dec).range(0.0..=MAX_RATE));
-                    ui.label("to");
+                    ui.label(i18n::t("testgen.to"));
                     ui.add(egui::DragValue::new(&mut t.row_max).speed(sp).max_decimals(dec).range(0.0..=MAX_RATE));
                 });
                 ui.end_row();
                 if t.row_var != RowVar::Speed {
-                    ui.label("Speed");
+                    ui.label(i18n::t("testgen.rowvar.speed"));
                     ui.add(egui::DragValue::new(&mut t.speed).range(1.0..=MAX_RATE).speed(10.0).suffix(" mm/min"));
                     ui.end_row();
                 }
                 if t.row_var != RowVar::Passes {
-                    ui.label("Passes");
+                    ui.label(i18n::t("testgen.rowvar.passes"));
                     ui.add(egui::DragValue::new(&mut t.passes).range(1..=20));
                     ui.end_row();
                 }
                 if t.kind.uses_interval() && t.row_var != RowVar::Interval {
-                    ui.label("Line interval");
+                    ui.label(i18n::t("testgen.rowvar.interval"));
                     ui.add(egui::DragValue::new(&mut t.interval).range(0.02..=1.0).speed(0.005).max_decimals(3).suffix(" mm"));
                     ui.end_row();
                 }
                 if t.kind == TestKind::Image {
-                    ui.label("Dither");
+                    ui.label(i18n::t("testgen.dither"));
                     egui::ComboBox::from_id_salt("testdither").selected_text(t.dither.label()).show_ui(ui, |ui| {
                         for d in Dither::ALL {
                             ui.selectable_value(&mut t.dither, d, d.label());
@@ -3749,44 +3772,40 @@ impl App {
                     ui.end_row();
                 }
                 if t.kind == TestKind::Score {
-                    ui.label("Cell shape");
+                    ui.label(i18n::t("testgen.cell_shape"));
                     ui.horizontal(|ui| {
                         for shape in [CellShape::Square, CellShape::Spiral] {
-                            let help = match shape {
-                                CellShape::Square => "Square outlines, one per cell (the default).",
-                                CellShape::Spiral => {
-                                    "A little spiral in the middle of each cell instead of a square outline.\n\
-                                     Spirals pack more marked length into the cell and show how the mark looks on curves,\n\
-                                     without the corners of a square."
-                                }
+                            let (label, help) = match shape {
+                                CellShape::Square => (i18n::t("testgen.shape.square"), i18n::t("testgen.shape.square_tip")),
+                                CellShape::Spiral => (i18n::t("testgen.shape.spiral"), i18n::t("testgen.shape.spiral_tip")),
                             };
-                            ui.selectable_value(&mut t.cell_shape, shape, shape.label()).on_hover_text(help);
+                            ui.selectable_value(&mut t.cell_shape, shape, label).on_hover_text(help);
                         }
                     })
                     .response
-                    .on_hover_text("Shape drawn in each cell of the Score test.");
+                    .on_hover_text(i18n::t("testgen.cell_shape_tip"));
                     ui.end_row();
                 }
                 ui.label(match t.kind {
-                    TestKind::Image => "Tower height / gap",
-                    TestKind::FillText => "Block width / gap",
-                    _ => "Cell size / gap",
+                    TestKind::Image => i18n::t("testgen.size_image"),
+                    TestKind::FillText => i18n::t("testgen.size_fill_text"),
+                    _ => i18n::t("testgen.size_cell"),
                 });
                 ui.horizontal(|ui| {
                     ui.add(egui::DragValue::new(&mut t.cell).range(2.0..=50.0).speed(0.2).suffix(" mm"));
                     ui.add(egui::DragValue::new(&mut t.gap).range(0.5..=20.0).speed(0.2).suffix(" mm"));
                 });
                 ui.end_row();
-                ui.label("Position (bottom-left)");
+                ui.label(i18n::t("testgen.position"));
                 ui.horizontal(|ui| {
                     ui.add(egui::DragValue::new(&mut t.origin.x).range(0.0..=3000.0).suffix(" mm"));
                     ui.add(egui::DragValue::new(&mut t.origin.y).range(0.0..=3000.0).suffix(" mm"));
                 });
                 ui.end_row();
-                ui.label("Air assist");
+                ui.label(i18n::t("testgen.air_assist"));
                 ui.checkbox(&mut t.air_assist, "");
                 ui.end_row();
-                ui.label("Labels");
+                ui.label(i18n::t("testgen.labels"));
                 ui.horizontal(|ui| {
                     ui.checkbox(&mut t.labels, "");
                     ui.add_enabled_ui(t.labels, |ui| {
@@ -3795,7 +3814,7 @@ impl App {
                     });
                 });
                 ui.end_row();
-                ui.label("Cut out border");
+                ui.label(i18n::t("testgen.cut_border"));
                 ui.horizontal(|ui| {
                     ui.checkbox(&mut t.border, "");
                     ui.add_enabled_ui(t.border, |ui| {
@@ -3807,37 +3826,54 @@ impl App {
                 ui.end_row();
             });
             let (w, h) = t.size();
-            ui.label(format!("Piece ≈ {w:.0} × {h:.0} mm, {} cells", t.rows * t.cols));
+            ui.label(i18n::tf(
+                "testgen.piece_summary",
+                &[
+                    ("w", &format!("{w:.0}")),
+                    ("h", &format!("{h:.0}")),
+                    ("cells", &(t.rows * t.cols).to_string()),
+                ],
+            ));
             ui.horizontal(|ui| {
                 let cell = &mut self.presets.test_cell;
-                ui.label("Best cell: row");
+                ui.label(i18n::t("testgen.best_cell_row"));
                 ui.add(egui::DragValue::new(&mut cell.0).range(1..=t.rows.max(1)));
-                ui.label("col");
+                ui.label(i18n::t("testgen.col"));
                 ui.add(egui::DragValue::new(&mut cell.1).range(1..=t.cols.max(1)));
                 let (r, c) = ((cell.0.clamp(1, t.rows.max(1))) - 1, (cell.1.clamp(1, t.cols.max(1))) - 1);
                 let l = t.cell_layer(r, c);
-                let hint = format!("Row 1 = top, col 1 = left (lowest power).\n{:.0} mm/min · {}% · x{}", l.speed, l.power, l.passes);
-                if ui.button("Save cell as preset…").on_hover_text(hint).clicked() {
+                let hint = i18n::tf(
+                    "testgen.save_preset_tip",
+                    &[
+                        ("speed", &format!("{:.0}", l.speed)),
+                        ("power", &l.power.to_string()),
+                        ("passes", &l.passes.to_string()),
+                    ],
+                );
+                if ui.button(i18n::t("testgen.save_preset")).on_hover_text(hint).clicked() {
                     action = 4;
                 }
             });
             ui.separator();
             let n = testgen::test_count(&self.project);
-            ui.checkbox(&mut self.test_autoplace, "Put it on a free spot if that position is taken")
-                .on_hover_text("Lets you add several tests to one job: each new test goes beside what is already on the bed.");
-            ui.checkbox(&mut self.test_clear, "Replace the whole design (clears the canvas, undo-able)")
-                .on_hover_text("Leave this off to add another test to the design. Every test keeps its own layers (T1, T2, ...), so they can be moved, edited and deleted separately.");
+            ui.checkbox(&mut self.test_autoplace, i18n::t("testgen.autoplace"))
+                .on_hover_text(i18n::t("testgen.autoplace_tip"));
+            ui.checkbox(&mut self.test_clear, i18n::t("testgen.replace_design"))
+                .on_hover_text(i18n::t("testgen.replace_design_tip"));
             if n > 0 && !self.test_clear {
-                ui.weak(format!("{n} material test{} in the design – this one will be added as test {}.", if n == 1 { "" } else { "s" }, testgen::next_group(&self.project)));
+                ui.weak(i18n::tf(
+                    "testgen.existing_count",
+                    &[("count", &n.to_string()), ("next", &testgen::next_group(&self.project).to_string())],
+                ));
             }
             ui.horizontal(|ui| {
-                if ui.button(RichText::new("Add to design").strong()).clicked() {
+                if ui.button(RichText::new(i18n::t("testgen.add_to_design")).strong()).clicked() {
                     action = 1;
                 }
-                if ui.add_enabled(self.job_gen.is_none(), egui::Button::new("Save G-code…")).clicked() {
+                if ui.add_enabled(self.job_gen.is_none(), egui::Button::new(i18n::t("laser.save_gcode"))).clicked() {
                     action = 2;
                 }
-                if ui.button("Save SVG…").on_hover_text("Open in Inkscape or keep for later").clicked() {
+                if ui.button(i18n::t("testgen.save_svg")).on_hover_text(i18n::t("testgen.save_svg_tip")).clicked() {
                     action = 3;
                 }
             });
@@ -3893,72 +3929,66 @@ impl App {
                 if load_failed {
                     ui.colored_label(
                         Color32::from_rgb(220, 120, 0),
-                        "Existing settings file could not be loaded; auto-save is paused. Click Save to overwrite it.",
+                        i18n::t("settings.load_failed_banner"),
                     );
                     ui.separator();
                 }
                 let s = &mut self.settings;
                 egui::Grid::new("settings").num_columns(2).show(ui, |ui| {
-                    ui.label("Bed width");
+                    ui.label(i18n::t("settings.bed_width"));
                     ui.add(egui::DragValue::new(&mut s.bed_width).range(10.0..=3000.0).suffix(" mm"));
                     ui.end_row();
-                    ui.label("Bed height");
+                    ui.label(i18n::t("settings.bed_height"));
                     ui.add(egui::DragValue::new(&mut s.bed_height).range(10.0..=3000.0).suffix(" mm"));
                     ui.end_row();
-                    ui.label("Machine origin");
+                    ui.label(i18n::t("settings.machine_origin"));
                     origin_changed = origin_picker(ui, &mut s.machine_origin);
                     ui.end_row();
-                    ui.label("Max S value ($30)");
+                    ui.label(i18n::t("settings.s_max"));
                     ui.add(egui::DragValue::new(&mut s.s_max).range(1..=100000));
                     ui.end_row();
-                    ui.label("Baud rate");
+                    ui.label(i18n::t("settings.baud_rate"));
                     baud_combo(ui, "settings_baud", &mut s.baud, None);
                     ui.end_row();
-                    ui.label("Frame speed");
+                    ui.label(i18n::t("settings.frame_speed"));
                     ui.add(egui::DragValue::new(&mut s.frame_speed).range(10.0..=MAX_RATE).suffix(" mm/min"));
                     ui.end_row();
-                    ui.label("Frame laser power");
-                    ui.add(egui::Slider::new(&mut s.frame_power, 0.0..=10.0).suffix(" %")).on_hover_text("0 = laser off while framing");
+                    ui.label(i18n::t("settings.frame_power"));
+                    ui.add(egui::Slider::new(&mut s.frame_power, 0.0..=10.0).suffix(" %")).on_hover_text(i18n::t("settings.frame_power_tip"));
                     ui.end_row();
-                    ui.label("Return to origin after job");
+                    ui.label(i18n::t("settings.return_to_origin"));
                     ui.checkbox(&mut s.return_to_origin, "");
                     ui.end_row();
-                    ui.label("Inkscape command");
+                    ui.label(i18n::t("settings.inkscape_cmd"));
                     ui.text_edit_singleline(&mut s.inkscape_cmd);
                     ui.end_row();
-                    ui.label("Curve tolerance");
+                    ui.label(i18n::t("settings.curve_tolerance"));
                     ui.add(egui::DragValue::new(&mut s.curve_tolerance).speed(0.001).range(0.001..=1.0).suffix(" mm"));
                     ui.end_row();
-                    ui.label("Arcs (G2/G3)");
-                    ui.checkbox(&mut s.emit_arcs, "").on_hover_text(
-                        "Line layers: send curves as G2/G3 arcs (within the curve tolerance) instead of many short G1 moves. Smaller G-code, smoother motion.",
-                    );
+                    ui.label(i18n::t("settings.arcs"));
+                    ui.checkbox(&mut s.emit_arcs, "").on_hover_text(i18n::t("settings.arcs_tip"));
                     ui.end_row();
-                    ui.label("Min. gap for rapid jump");
-                    ui.add(egui::DragValue::new(&mut s.rapid_gap_min).speed(0.1).range(0.0..=10000.0).suffix(" mm")).on_hover_text(
-                        "Fill/Image rows: blank gaps are crossed with a fast G0 move (overscan out and back in) \
-                         instead of at engrave speed when that is estimated to be faster. \
-                         0 = automatic; a value here also requires the gap to be at least this wide. \
-                         Set very large to disable.",
-                    );
+                    ui.label(i18n::t("settings.rapid_gap_min"));
+                    ui.add(egui::DragValue::new(&mut s.rapid_gap_min).speed(0.1).range(0.0..=10000.0).suffix(" mm"))
+                        .on_hover_text(i18n::t("settings.rapid_gap_min_tip"));
                     ui.end_row();
-                    ui.label("Snap to grid");
-                    ui.checkbox(&mut s.snap_grid, "").on_hover_text("Snap while drawing, moving, or scaling (hold Ctrl to snap, Alt to disable)");
+                    ui.label(i18n::t("settings.snap_grid"));
+                    ui.checkbox(&mut s.snap_grid, "").on_hover_text(i18n::t("settings.snap_grid_tip"));
                     ui.end_row();
-                    ui.label("Snap grid size");
+                    ui.label(i18n::t("settings.snap_size"));
                     ui.add(egui::DragValue::new(&mut s.snap_size).speed(0.1).range(0.01..=100.0).max_decimals(2).suffix(" mm"));
                     ui.end_row();
                 });
                 ui.separator();
                 let c = &mut s.checklist;
-                ui.collapsing("Pre-start checklist", |ui| {
-                    ui.checkbox(&mut c.enabled, "Require checklist before starting a job");
+                ui.collapsing(i18n::t("settings.checklist.title"), |ui| {
+                    ui.checkbox(&mut c.enabled, i18n::t("settings.checklist.require"));
                     ui.add_enabled_ui(c.enabled, |ui| {
-                        ui.checkbox(&mut c.air_assist, "Air assist on");
-                        ui.checkbox(&mut c.extraction, "Extraction running");
-                        ui.checkbox(&mut c.focus, "Focus set");
-                        ui.checkbox(&mut c.lid, "Lid closed");
-                        ui.label("Custom items:");
+                        ui.checkbox(&mut c.air_assist, i18n::t("settings.checklist.air_assist"));
+                        ui.checkbox(&mut c.extraction, i18n::t("settings.checklist.extraction"));
+                        ui.checkbox(&mut c.focus, i18n::t("settings.checklist.focus"));
+                        ui.checkbox(&mut c.lid, i18n::t("settings.checklist.lid"));
+                        ui.label(i18n::t("settings.checklist.custom_items"));
                         let n = c.custom.len();
                         let (mut del, mut swap) = (None, None);
                         for (i, t) in c.custom.iter_mut().enumerate() {
@@ -3981,21 +4011,21 @@ impl App {
                         if let Some(i) = del {
                             c.custom.remove(i);
                         }
-                        if ui.button("+ Add item").clicked() {
+                        if ui.button(i18n::t("settings.checklist.add_item")).clicked() {
                             c.custom.push(String::new());
                         }
                     });
                 });
                 ui.horizontal(|ui| {
-                    if ui.button("Save").clicked() {
+                    if ui.button(i18n::t("dialog.save")).clicked() {
                         save_clicked = true;
                         self.fitted = false;
                         self.invalidate_preview();
                     }
                     if ui
-                        .add_enabled(can_probe, egui::Button::new("Probe machine…"))
-                        .on_hover_text("Read the bed size, max S and max rate from the connected controller and offer to apply them")
-                        .on_disabled_hover_text("Connect to the controller first")
+                        .add_enabled(can_probe, egui::Button::new(i18n::t("settings.probe_machine")))
+                        .on_hover_text(i18n::t("settings.probe_machine_tip"))
+                        .on_disabled_hover_text(i18n::t("settings.connect_first"))
                         .clicked()
                     {
                         probe = true;
@@ -4121,15 +4151,22 @@ impl App {
 /// seen from above (back row on top). True when the choice changed.
 fn origin_picker(ui: &mut egui::Ui, origin: &mut MachineOrigin) -> bool {
     let before = *origin;
+    let origin_label = |o: MachineOrigin| match o {
+        MachineOrigin::TopLeft => i18n::t("settings.origin.top_left"),
+        MachineOrigin::TopRight => i18n::t("settings.origin.top_right"),
+        MachineOrigin::BottomLeft => i18n::t("settings.origin.bottom_left"),
+        MachineOrigin::BottomRight => i18n::t("settings.origin.bottom_right"),
+    };
     ui.vertical(|ui| {
-        let (w, h) = (96.0, 22.0);
+        let (w, h) = (108.0, 22.0);
+        let tip = i18n::t("settings.origin_corner_tip");
         let mut cell = |ui: &mut egui::Ui, o: MachineOrigin| {
-            let text = format!("{} {}", if *origin == o { "◉" } else { "○" }, o.label());
-            if ui.add_sized([w, h], egui::Button::new(text).selected(*origin == o)).on_hover_text("(0, 0) is at this corner of the bed").clicked() {
+            let text = format!("{} {}", if *origin == o { "◉" } else { "○" }, origin_label(o));
+            if ui.add_sized([w, h], egui::Button::new(text).selected(*origin == o)).on_hover_text(&tip).clicked() {
                 *origin = o;
             }
         };
-        ui.weak("back of the machine");
+        ui.weak(i18n::t("settings.origin_back"));
         egui::Grid::new("origin_picker").spacing(Vec2::splat(3.0)).show(ui, |ui| {
             cell(ui, MachineOrigin::TopLeft);
             cell(ui, MachineOrigin::TopRight);
@@ -4138,24 +4175,25 @@ fn origin_picker(ui: &mut egui::Ui, origin: &mut MachineOrigin) -> bool {
             cell(ui, MachineOrigin::BottomRight);
             ui.end_row();
         });
-        ui.weak("front of the machine");
-        ui.weak("(0, 0) is at this corner;");
-        ui.weak("X / Y grow into the bed.");
+        ui.weak(i18n::t("settings.origin_front"));
+        ui.weak(i18n::t("settings.origin_hint_1"));
+        ui.weak(i18n::t("settings.origin_hint_2"));
     });
     *origin != before
 }
 
 fn baud_combo(ui: &mut egui::Ui, id: &str, baud: &mut u32, detected: Option<u32>) -> egui::Response {
-    let label = |b: u32| if b == device::BAUD_AUTO { "Auto".to_string() } else { b.to_string() };
+    let auto_lbl = i18n::t("settings.baud_auto");
+    let label = |b: u32| if b == device::BAUD_AUTO { auto_lbl.clone() } else { b.to_string() };
     let shown = match (*baud, detected) {
-        (device::BAUD_AUTO, Some(d)) => format!("Auto ({d})"),
+        (device::BAUD_AUTO, Some(d)) => format!("{auto_lbl} ({d})"),
         (b, _) => label(b),
     };
     egui::ComboBox::from_id_salt(id)
         .width(90.0)
         .selected_text(shown)
         .show_ui(ui, |ui| {
-            ui.selectable_value(baud, device::BAUD_AUTO, "Auto");
+            ui.selectable_value(baud, device::BAUD_AUTO, &auto_lbl);
             let custom = (*baud != device::BAUD_AUTO && !device::BAUD_RATES.contains(baud)).then_some(*baud);
             for b in device::BAUD_RATES.iter().copied().chain(custom) {
                 ui.selectable_value(baud, b, label(b));
