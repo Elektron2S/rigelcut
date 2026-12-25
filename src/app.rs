@@ -3974,9 +3974,7 @@ impl App {
         if self.pending_unsaved.is_some() {
             self.unsaved_window(ctx, below_menu);
         }
-        let job_active = self.machine.is_busy();
-        self.about.finish_download(job_active);
-        self.about.show(ctx, below_menu, job_active);
+        self.about.show(ctx, below_menu, self.machine.is_busy());
     }
 
     fn unsaved_window(&mut self, ctx: &egui::Context, below_menu: Rect) {
@@ -4210,14 +4208,15 @@ fn finish_job_on_exit(job: Option<JobRun>, events: &Receiver<DevEvent>, job_log_
 impl eframe::App for App {
     fn logic(&mut self, ctx: &egui::Context, _frame: &mut eframe::Frame) {
         self.fit_window_to_monitor(ctx);
+        self.poll_device();
+        self.about.poll();
         self.handle_close_request(ctx, ctx.input(|i| i.viewport().close_requested()));
+        self.about.finish_download(self.machine.is_busy());
     }
 
     fn ui(&mut self, ui: &mut egui::Ui, _frame: &mut eframe::Frame) {
         let ctx = ui.ctx().clone();
-        self.poll_device();
         self.poll_ports();
-        self.about.poll();
         self.poll_preview();
         self.poll_history_file();
         let msgs: Vec<ipc::Msg> = self.ipc.as_ref().map(|rx| rx.try_iter().collect()).unwrap_or_default();
