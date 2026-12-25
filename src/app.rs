@@ -16,6 +16,7 @@ use crate::discover::{self, Found};
 use crate::gcode::{self, JobOptions, Seg, Stats};
 use crate::geom::{dist_point_segment, point_in_polygon, Affine, BBox, P};
 use crate::dxf;
+use crate::i18n;
 use crate::import;
 use crate::joblog::{self, JobStart};
 use crate::machine_state::{Conn, JobRun, MachineEffect, MachineState};
@@ -32,6 +33,7 @@ mod about_ui;
 mod arrange_ui;
 mod fill_ui;
 mod history_file;
+mod lang_ui;
 mod layers_ui;
 mod preview_raster;
 mod probe_ui;
@@ -309,6 +311,7 @@ pub struct App {
     egui_ctx: egui::Context,
     brand_icon: egui::TextureHandle,
     about: about_ui::AboutUi,
+    lang_ui: lang_ui::LanguageUi,
     show_settings: bool,
     lock_ratio: bool,
     rotate_deg: f64,
@@ -397,6 +400,10 @@ impl App {
             ),
         };
         let settings_load_failed = settings_error.is_some();
+        let active_lang = i18n::init_from_code(&settings.language);
+        if !uiutil::has_script_font(active_lang) {
+            let _ = i18n::activate_installed(i18n::Language::En);
+        }
         let (materials, materials_warning) = MaterialStore::load();
         let mut app = Self::with_device(cc.egui_ctx.clone(), settings, materials, dev, events);
         app.settings_load_failed = settings_load_failed;
@@ -465,6 +472,7 @@ impl App {
             pending_start: None,
             preview_task: None,
             about: Default::default(),
+            lang_ui: Default::default(),
             job_gen: None,
             egui_ctx,
             brand_icon,
@@ -2040,31 +2048,32 @@ impl App {
                 ui.spacing_mut().item_spacing.x = 4.0;
                 ui.image((self.brand_icon.id(), Vec2::splat(23.0)));
                 ui.label(wordmark);
-            }).response.on_hover_text("LASER ENGRAVING SOFTWARE\nCompatible with FluidNC and GRBL");
+            }).response.on_hover_text(i18n::t("app.tagline"));
             ui.separator();
-            ui.menu_button("File", |ui| {
-                if ui.button("New").clicked() {
+            ui.menu_button(i18n::t("menu.file"), |ui| {
+                if ui.button(i18n::t("menu.file.new")).clicked() {
                     self.request_transition(ui.ctx(), PendingUnsaved::New);
                 }
-                if ui.button("Open project…  Ctrl+O").clicked() {
+                if ui.button(i18n::t("menu.file.open")).clicked() {
                     self.dialog_open();
                 }
                 let mut open_recent = None;
                 let mut clear_recent = false;
                 ui.add_enabled_ui(!self.settings.recent_files.is_empty(), |ui| {
-                    ui.menu_button("Open recent", |ui| {
+                    ui.menu_button(i18n::t("menu.file.open_recent"), |ui| {
                         for p in &self.settings.recent_files {
                             let name = p.file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_else(|| p.display().to_string());
                             let missing = !p.exists();
                             let label = if missing { egui::RichText::new(name).weak().strikethrough() } else { egui::RichText::new(name) };
-                            let tip = if missing { format!("{} (not found – click to remove)", p.display()) } else { p.parent().map(|d| d.display().to_string()).unwrap_or_default() };
+                            let path_str = p.display().to_string();
+                            let tip = if missing { i18n::tf("menu.file.not_found_remove", &[("path", path_str.as_str())]) } else { p.parent().map(|d| d.display().to_string()).unwrap_or_default() };
                             if ui.button(label).on_hover_text(tip).clicked() {
                                 open_recent = Some(p.clone());
                                 ui.close();
                             }
                         }
                         ui.separator();
-                        if ui.button("Clear list").clicked() {
+                        if ui.button(i18n::t("menu.file.clear_recent")).clicked() {
                             clear_recent = true;
                             ui.close();
                         }
@@ -2077,127 +2086,133 @@ impl App {
                     self.settings.recent_files.clear();
                     self.save_settings();
                 }
-                if ui.button("Import…  Ctrl+I").clicked() {
+                if ui.button(i18n::t("menu.file.import")).clicked() {
                     self.dialog_import();
                 }
-                if ui.button("Edit in Inkscape  Ctrl+E").clicked() {
+                if ui.button(i18n::t("menu.file.edit_inkscape")).clicked() {
                     self.edit_in_inkscape();
                 }
-                if ui.add_enabled(self.project.linked_file.is_some(), egui::Button::new("Unlink SVG file")).clicked() {
+                if ui.add_enabled(self.project.linked_file.is_some(), egui::Button::new(i18n::t("menu.file.unlink_svg"))).clicked() {
                     self.unlink();
                 }
                 ui.separator();
-                if ui.button("Save project  Ctrl+S").clicked() {
+                if ui.button(i18n::t("menu.file.save")).clicked() {
                     self.save_project(false);
                 }
-                if ui.button("Save project as…").clicked() {
+                if ui.button(i18n::t("menu.file.save_as")).clicked() {
                     self.save_project(true);
                 }
-                if ui.add_enabled(self.job_gen.is_none(), egui::Button::new("Save G-code…")).clicked() {
+                if ui.add_enabled(self.job_gen.is_none(), egui::Button::new(i18n::t("menu.file.save_gcode"))).clicked() {
                     self.save_gcode();
                 }
                 ui.separator();
-                if ui.button("Machine settings…").clicked() {
+                if ui.button(i18n::t("menu.file.machine_settings")).clicked() {
                     self.show_settings = true;
                 }
-                if ui.add_enabled(self.connected() && self.setup.is_none(), egui::Button::new("Machine setup from controller…")).clicked() {
+                if ui.add_enabled(self.connected() && self.setup.is_none(), egui::Button::new(i18n::t("menu.file.machine_setup"))).clicked() {
                     self.open_setup(true);
                 }
-                if ui.button("Quit").clicked() {
+                if ui.button(i18n::t("menu.file.quit")).clicked() {
                     self.request_quit(ui.ctx());
                 }
             });
-            ui.menu_button("Edit", |ui| {
-                if ui.add_enabled(!self.undo.is_empty(), egui::Button::new("Undo  Ctrl+Z")).clicked() {
+            ui.menu_button(i18n::t("menu.edit"), |ui| {
+                if ui.add_enabled(!self.undo.is_empty(), egui::Button::new(i18n::t("menu.edit.undo"))).clicked() {
                     self.do_undo();
                 }
-                if ui.add_enabled(!self.redo.is_empty(), egui::Button::new("Redo  Ctrl+Y")).clicked() {
+                if ui.add_enabled(!self.redo.is_empty(), egui::Button::new(i18n::t("menu.edit.redo"))).clicked() {
                     self.do_redo();
                 }
                 ui.separator();
-                if ui.button("Select all  Ctrl+A").clicked() {
+                if ui.button(i18n::t("menu.edit.select_all")).clicked() {
                     self.sel = self.project.objects.iter().map(|o| o.id).collect();
                 }
-                if ui.button("Duplicate  Ctrl+D").clicked() {
+                if ui.button(i18n::t("menu.edit.duplicate")).clicked() {
                     self.duplicate_selection();
                 }
-                if ui.button("Delete  Del").clicked() {
+                if ui.button(i18n::t("menu.edit.delete")).clicked() {
                     self.delete_selection();
                 }
                 ui.separator();
                 if ui
-                    .add_enabled(!self.sel.is_empty(), egui::Button::new("Weld"))
-                    .on_hover_text("Merge the selected overlapping shapes (one layer) into one outline, so shared edges are cut once. Open paths are kept as they are.")
+                    .add_enabled(!self.sel.is_empty(), egui::Button::new(i18n::t("menu.edit.weld")))
+                    .on_hover_text(i18n::t("menu.edit.weld_tip"))
                     .clicked()
                 {
                     self.weld_selection();
                 }
-                if ui.add_enabled(!self.sel.is_empty(), egui::Button::new("Array…")).clicked() {
+                if ui.add_enabled(!self.sel.is_empty(), egui::Button::new(i18n::t("menu.edit.array"))).clicked() {
                     self.open_array();
                 }
             });
-            ui.menu_button("Arrange", |ui| {
-                if ui.button("Mirror horizontal").clicked() {
+            ui.menu_button(i18n::t("menu.arrange"), |ui| {
+                if ui.button(i18n::t("menu.arrange.mirror_h")).clicked() {
                     self.mirror(true);
                 }
-                if ui.button("Mirror vertical").clicked() {
+                if ui.button(i18n::t("menu.arrange.mirror_v")).clicked() {
                     self.mirror(false);
                 }
-                if ui.button("Rotate 90° CW").clicked() {
+                if ui.button(i18n::t("menu.arrange.rotate_cw")).clicked() {
                     self.rotate(-90.0);
                 }
-                if ui.button("Rotate 90° CCW").clicked() {
+                if ui.button(i18n::t("menu.arrange.rotate_ccw")).clicked() {
                     self.rotate(90.0);
                 }
-                if ui.button("Center on bed").clicked() {
+                if ui.button(i18n::t("menu.arrange.center_bed")).clicked() {
                     self.center_on_bed();
                 }
                 ui.separator();
-                if ui.button("Fill empty space with SVG…").clicked() {
+                if ui.button(i18n::t("menu.arrange.fill_svg")).clicked() {
                     self.open_fill();
                 }
                 ui.separator();
                 self.align_menu(ui);
             });
-            ui.menu_button("Materials", |ui| {
+            ui.menu_button(i18n::t("menu.materials"), |ui| {
                 if ui
-                    .add_enabled(!self.presets.store.presets.is_empty(), egui::Button::new("Export presets…"))
-                    .on_hover_text("Save the material preset library to a JSON file")
+                    .add_enabled(!self.presets.store.presets.is_empty(), egui::Button::new(i18n::t("menu.materials.export")))
+                    .on_hover_text(i18n::t("menu.materials.export_tip"))
                     .clicked()
                 {
                     self.export_presets();
                     ui.close();
                 }
                 if ui
-                    .button("Load presets…")
-                    .on_hover_text("Add presets from a JSON file (e.g. an exported file or materials.json); presets with the same name are replaced")
+                    .button(i18n::t("menu.materials.load"))
+                    .on_hover_text(i18n::t("menu.materials.load_tip"))
                     .clicked()
                 {
                     self.load_presets();
                     ui.close();
                 }
                 ui.separator();
-                if ui.button("Manage presets…").clicked() {
+                if ui.button(i18n::t("menu.materials.manage")).clicked() {
                     self.presets.open_manager();
                     ui.close();
                 }
             });
-            ui.menu_button("Tools", |ui| {
-                if ui.button("🧪 Material test generator…").clicked() {
+            ui.menu_button(i18n::t("menu.tools"), |ui| {
+                if ui.button(i18n::t("menu.tools.material_test")).clicked() {
                     self.show_test = true;
                 }
-                if ui.button("Job history…").clicked() {
+                if ui.button(i18n::t("menu.tools.job_history")).clicked() {
                     self.open_history();
                 }
             });
-            ui.menu_button("View", |ui| {
-                if ui.button("Zoom to bed").clicked() {
+            ui.menu_button(i18n::t("menu.view"), |ui| {
+                if ui.button(i18n::t("menu.view.zoom_bed")).clicked() {
                     self.fitted = false;
                 }
-                ui.checkbox(&mut self.show_preview, "Preview toolpaths");
+                ui.checkbox(&mut self.show_preview, i18n::t("menu.view.preview_toolpaths"));
             });
-            ui.menu_button("Help", |ui| {
-                if ui.button("About RigelCut…").clicked() {
+            ui.menu_button(i18n::t("menu.help"), |ui| {
+                if let Some(lang) = self.lang_ui.menu(ui) {
+                    self.settings.language = lang.code().into();
+                    self.save_settings();
+                    self.info(i18n::tf("menu.help.language_applied", &[("language", lang.native_name())]));
+                }
+                ui.separator();
+                if ui.button(i18n::t("menu.help.about")).clicked() {
                     self.about.open(ui.ctx());
                     ui.close();
                 }
@@ -2207,50 +2222,50 @@ impl App {
 
     fn toolbar(&mut self, ui: &mut egui::Ui) {
         ui.horizontal(|ui| {
-            ui.selectable_value(&mut self.tool, Tool::Select, "↖ Select").on_hover_text("Select / move (Esc)");
-            ui.selectable_value(&mut self.tool, Tool::Rect, "▭ Rect").on_hover_text("Draw rectangle (hold Ctrl to snap to grid, Shift for a square)");
-            ui.selectable_value(&mut self.tool, Tool::Ellipse, "◯ Ellipse").on_hover_text("Draw ellipse (hold Ctrl to snap to grid, Shift for a circle)");
+            ui.selectable_value(&mut self.tool, Tool::Select, i18n::t("toolbar.select")).on_hover_text(i18n::t("toolbar.select_tip"));
+            ui.selectable_value(&mut self.tool, Tool::Rect, i18n::t("toolbar.rect")).on_hover_text(i18n::t("toolbar.rect_tip"));
+            ui.selectable_value(&mut self.tool, Tool::Ellipse, i18n::t("toolbar.ellipse")).on_hover_text(i18n::t("toolbar.ellipse_tip"));
             ui.separator();
-            if ui.button("📂 Import").clicked() {
+            if ui.button(i18n::t("toolbar.import")).clicked() {
                 self.dialog_import();
             }
-            if ui.button("💾 Save").clicked() {
+            if ui.button(i18n::t("toolbar.save")).clicked() {
                 self.save_project(false);
             }
-            if ui.button("🧪 Material test").on_hover_text("Generate engraving / cutting test grids").clicked() {
+            if ui.button(i18n::t("toolbar.material_test")).on_hover_text(i18n::t("toolbar.material_test_tip")).clicked() {
                 self.show_test = true;
             }
-            if ui.button("✏ Edit in Inkscape").on_hover_text("Open the linked SVG in Inkscape; saving there reloads it here (Ctrl+E)").clicked() {
+            if ui.button(i18n::t("toolbar.edit_inkscape")).on_hover_text(i18n::t("toolbar.edit_inkscape_tip")).clicked() {
                 self.edit_in_inkscape();
             }
             ui.separator();
             let has = !self.sel.is_empty();
-            if ui.add_enabled(has, egui::Button::new("⇔")).on_hover_text("Mirror horizontal").clicked() {
+            if ui.add_enabled(has, egui::Button::new("⇔")).on_hover_text(i18n::t("menu.arrange.mirror_h")).clicked() {
                 self.mirror(true);
             }
-            if ui.add_enabled(has, egui::Button::new("⇕")).on_hover_text("Mirror vertical").clicked() {
+            if ui.add_enabled(has, egui::Button::new("⇕")).on_hover_text(i18n::t("menu.arrange.mirror_v")).clicked() {
                 self.mirror(false);
             }
-            if ui.add_enabled(has, egui::Button::new("⟲")).on_hover_text("Rotate 90° CCW").clicked() {
+            if ui.add_enabled(has, egui::Button::new("⟲")).on_hover_text(i18n::t("menu.arrange.rotate_ccw")).clicked() {
                 self.rotate(90.0);
             }
-            if ui.add_enabled(has, egui::Button::new("⟳")).on_hover_text("Rotate 90° CW").clicked() {
+            if ui.add_enabled(has, egui::Button::new("⟳")).on_hover_text(i18n::t("menu.arrange.rotate_cw")).clicked() {
                 self.rotate(-90.0);
             }
-            if ui.add_enabled(has, egui::Button::new("⊕")).on_hover_text("Center on bed").clicked() {
+            if ui.add_enabled(has, egui::Button::new("⊕")).on_hover_text(i18n::t("menu.arrange.center_bed")).clicked() {
                 self.center_on_bed();
             }
-            if ui.add_enabled(has, egui::Button::new("🗑")).on_hover_text("Delete").clicked() {
+            if ui.add_enabled(has, egui::Button::new("🗑")).on_hover_text(i18n::t("toolbar.delete")).clicked() {
                 self.delete_selection();
             }
             self.arrange_toolbar(ui);
             ui.separator();
-            ui.toggle_value(&mut self.show_preview, "👁 Preview");
-            if ui.button("⛶ Fit").on_hover_text("Zoom to bed").clicked() {
+            ui.toggle_value(&mut self.show_preview, i18n::t("toolbar.preview"));
+            if ui.button(i18n::t("toolbar.fit")).on_hover_text(i18n::t("menu.view.zoom_bed")).clicked() {
                 self.fitted = false;
             }
             ui.separator();
-            if ui.button("ℹ About").clicked() {
+            if ui.button(i18n::t("toolbar.about")).clicked() {
                 self.about.open(ui.ctx());
             }
         });
@@ -2258,7 +2273,7 @@ impl App {
         let bb = self.sel_bbox();
         if bb.is_empty() {
             ui.horizontal(|ui| {
-                ui.weak("Nothing selected — click or drag on the canvas, or Import (Ctrl+I) / drop files here.");
+                ui.weak(i18n::t("toolbar.nothing_selected"));
             });
             return;
         }
@@ -2276,10 +2291,10 @@ impl App {
                 let wc = ui.add(egui::DragValue::new(&mut w).speed(0.1).range(0.01..=10000.0).max_decimals(3).suffix(" mm")).changed();
                 ui.label("H");
                 let hc = ui.add(egui::DragValue::new(&mut h).speed(0.1).range(0.01..=10000.0).max_decimals(3).suffix(" mm")).changed();
-                ui.checkbox(&mut self.lock_ratio, "🔒").on_hover_text("Lock aspect ratio");
+                ui.checkbox(&mut self.lock_ratio, "🔒").on_hover_text(i18n::t("toolbar.lock_ratio"));
                 ui.separator();
                 ui.add(egui::DragValue::new(&mut self.rotate_deg).speed(1.0).range(-360.0..=360.0).suffix("°"));
-                if ui.button("Rotate").clicked() {
+                if ui.button(i18n::t("toolbar.rotate")).clicked() {
                     self.rotate(self.rotate_deg);
                 }
                 if !bb.is_empty() && (edited || wc || hc) {
@@ -2304,9 +2319,9 @@ impl App {
     /// The "Cuts / Layers" section: the scrollable layer list, then the selected layer's settings.
     /// panel_height is the side panel's height, used to bound the list (see layers_ui.rs).
     fn layers_panel(&mut self, ui: &mut egui::Ui, panel_height: f32) {
-        ui.heading("Cuts / Layers");
+        ui.heading(i18n::t("layers.heading"));
         if self.project.layers.is_empty() {
-            ui.weak("Import a file or draw a shape to create layers.");
+            ui.weak(i18n::t("layers.empty_hint"));
         }
         let before_list = self.project.layers.clone();
         if self.layer_list(ui, panel_height) {
@@ -2537,25 +2552,25 @@ impl App {
                 let detected = self.machine.detected_baud();
                 ui.add_enabled_ui(self.machine.is_disconnected(), |ui| {
                     baud_combo(ui, "conn_baud", &mut self.settings.baud, detected)
-                        .on_hover_text("Serial baud rate. Auto tries the common rates until the controller answers.");
+                        .on_hover_text(i18n::t("laser.baud_tip"));
                 });
             }
             let scanning = self.port_scan.is_scanning();
-            if ui.add_enabled(!scanning, egui::Button::new("↻")).on_hover_text("Rescan ports").clicked() {
+            if ui.add_enabled(!scanning, egui::Button::new("↻")).on_hover_text(i18n::t("laser.rescan_ports")).clicked() {
                 self.port_scan.start(ui.ctx());
             }
             if scanning {
-                ui.spinner().on_hover_text("Scanning ports…");
+                ui.spinner().on_hover_text(i18n::t("laser.scanning_ports"));
             }
             match self.machine.conn() {
                 Conn::Disconnected => {
-                    if ui.add_enabled(!self.settings.port.is_empty(), egui::Button::new("Connect")).clicked() {
+                    if ui.add_enabled(!self.settings.port.is_empty(), egui::Button::new(i18n::t("laser.connect"))).clicked() {
                         self.save_settings();
                         let _ = self.dev.send(DevCmd::Connect { port: self.settings.port.clone(), baud: self.settings.baud });
                     }
                 }
                 _ => {
-                    if ui.button("Disconnect").clicked() {
+                    if ui.button(i18n::t("laser.disconnect")).clicked() {
                         self.cancel_frame_preflight();
                         let _ = self.dev.send(DevCmd::Disconnect);
                     }
@@ -2566,13 +2581,15 @@ impl App {
             if self.search.is_some() {
                 ui.spinner();
                 let (c, t) = self.search_progress;
-                ui.label(format!("Searching WiFi… {c}/{t}"));
-            } else if ui.button("📶 Search WiFi").on_hover_text("Find laser controllers on the network (mDNS + port 23 scan)").clicked() {
+                let cs = c.to_string();
+                let ts = t.to_string();
+                ui.label(i18n::tf("laser.searching_wifi", &[("current", &cs), ("total", &ts)]));
+            } else if ui.button(i18n::t("laser.search_wifi")).on_hover_text(i18n::t("laser.search_wifi_tip")).clicked() {
                 self.start_search(ui.ctx().clone());
             }
-            let r = ui.add(egui::TextEdit::singleline(&mut self.manual_host).hint_text("IP or hostname").desired_width(120.0));
+            let r = ui.add(egui::TextEdit::singleline(&mut self.manual_host).hint_text(i18n::t("laser.ip_hint")).desired_width(120.0));
             let enter = r.lost_focus() && ui.input(|i| i.key_pressed(Key::Enter));
-            if (ui.button("Add").clicked() || enter) && !self.manual_host.trim().is_empty() {
+            if (ui.button(i18n::t("laser.add")).clicked() || enter) && !self.manual_host.trim().is_empty() {
                 let h = std::mem::take(&mut self.manual_host);
                 let h = h.trim().trim_start_matches("telnet://").trim_start_matches("http://").trim_end_matches('/');
                 let url = if h.contains(':') { format!("telnet://{h}") } else { discover::telnet_url(h, discover::TELNET_PORT) };
@@ -2581,14 +2598,14 @@ impl App {
             }
         });
         if self.over_wifi() {
-            ui.checkbox(&mut self.settings.sd_upload, "Upload job to SD card, then run it (recommended over WiFi)")
-                .on_hover_text("The job keeps running even if WiFi drops. Needs an SD card in the controller. Off = stream line by line over telnet.");
+            ui.checkbox(&mut self.settings.sd_upload, i18n::t("laser.sd_upload"))
+                .on_hover_text(i18n::t("laser.sd_upload_tip"));
         }
         let (state, color) = match (self.machine.conn(), self.machine.status()) {
-            (Conn::Disconnected, _) => ("Disconnected".to_string(), Color32::GRAY),
-            (Conn::Connecting, _) => ("Connecting… (board may reboot)".to_string(), Color32::from_rgb(200, 150, 0)),
-            (Conn::Rehandshaking, _) => ("Waiting for controller after reset…".to_string(), Color32::from_rgb(200, 150, 0)),
-            (Conn::Connected, None) => ("Connected".to_string(), Color32::from_rgb(0, 150, 0)),
+            (Conn::Disconnected, _) => (i18n::t("laser.state.disconnected"), Color32::GRAY),
+            (Conn::Connecting, _) => (i18n::t("laser.state.connecting"), Color32::from_rgb(200, 150, 0)),
+            (Conn::Rehandshaking, _) => (i18n::t("laser.state.rehandshaking"), Color32::from_rgb(200, 150, 0)),
+            (Conn::Connected, None) => (i18n::t("laser.state.connected"), Color32::from_rgb(0, 150, 0)),
             (Conn::Connected, Some(s)) => {
                 let c = if s.state.starts_with("Alarm") {
                     Color32::RED
@@ -2615,62 +2632,62 @@ impl App {
         let generating = self.job_gen.is_some();
         let can_start = self.machine.can_start_job();
         ui.horizontal(|ui| {
-            if ui.add_enabled(ok && !busy, egui::Button::new("🏠 Home")).clicked() {
+            if ui.add_enabled(ok && !busy, egui::Button::new(i18n::t("laser.home"))).clicked() {
                 self.send("$H");
             }
-            if ui.add_enabled(ok && !busy, egui::Button::new("🔓 Unlock")).clicked() {
+            if ui.add_enabled(ok && !busy, egui::Button::new(i18n::t("laser.unlock"))).clicked() {
                 self.send("$X");
             }
-            if ui.add_enabled(can_start && !generating, egui::Button::new("⬚ Frame")).on_hover_text("Trace the job outline").clicked() {
+            if ui.add_enabled(can_start && !generating, egui::Button::new(i18n::t("laser.frame"))).on_hover_text(i18n::t("laser.frame_tip")).clicked() {
                 self.prepare_motion(MotionAction::Frame);
             }
         });
         ui.horizontal(|ui| {
-            let start = egui::Button::new(RichText::new("▶ Start").strong()).fill(Color32::from_rgb(40, 140, 60));
+            let start = egui::Button::new(RichText::new(i18n::t("laser.start")).strong()).fill(Color32::from_rgb(40, 140, 60));
             let r = ui.add_enabled(can_start && !generating, start);
-            let r = if generating { r.on_disabled_hover_text("Generating G-code…") } else { r };
+            let r = if generating { r.on_disabled_hover_text(i18n::t("laser.generating")) } else { r };
             if r.clicked() {
                 self.prepare_motion(MotionAction::Start);
             }
             let held = self.machine.is_held();
             if held {
-                if ui.add_enabled(ok, egui::Button::new("⏵ Resume")).clicked() {
+                if ui.add_enabled(ok, egui::Button::new(i18n::t("laser.resume"))).clicked() {
                     let _ = self.dev.send(DevCmd::Realtime(b'~'));
                 }
-            } else if ui.add_enabled(ok, egui::Button::new("⏸ Pause")).clicked() {
+            } else if ui.add_enabled(ok, egui::Button::new(i18n::t("laser.pause"))).clicked() {
                 let _ = self.dev.send(DevCmd::Realtime(b'!'));
             }
-            let stop = egui::Button::new(RichText::new("■ Stop").strong().color(Color32::WHITE)).fill(Color32::from_rgb(190, 30, 30));
+            let stop = egui::Button::new(RichText::new(i18n::t("laser.stop")).strong().color(Color32::WHITE)).fill(Color32::from_rgb(190, 30, 30));
             if ui.add_enabled(ok, stop).clicked() {
                 self.cancel_frame_preflight();
                 let _ = self.dev.send(DevCmd::Stop);
             }
         });
-        if self.resume.available() && !busy && ui.button("↻ Resume job…").on_hover_text("Continue the interrupted job from a layer or line").clicked() {
+        if self.resume.available() && !busy && ui.button(i18n::t("laser.resume_job")).on_hover_text(i18n::t("laser.resume_job_tip")).clicked() {
             self.resume.open();
         }
         ui.horizontal(|ui| {
-            ui.label("Start from");
+            ui.label(i18n::t("laser.start_from"));
             egui::ComboBox::from_id_salt("startfrom")
                 .selected_text(match self.settings.start_from {
-                    StartFrom::Absolute => "Absolute coords",
-                    StartFrom::CurrentPosition => "Current position",
+                    StartFrom::Absolute => i18n::t("laser.start_from.absolute"),
+                    StartFrom::CurrentPosition => i18n::t("laser.start_from.current"),
                 })
                 .show_ui(ui, |ui| {
-                    ui.selectable_value(&mut self.settings.start_from, StartFrom::Absolute, "Absolute coords");
-                    ui.selectable_value(&mut self.settings.start_from, StartFrom::CurrentPosition, "Current position");
+                    ui.selectable_value(&mut self.settings.start_from, StartFrom::Absolute, i18n::t("laser.start_from.absolute"));
+                    ui.selectable_value(&mut self.settings.start_from, StartFrom::CurrentPosition, i18n::t("laser.start_from.current"));
                 });
-            ui.label("Frame");
+            ui.label(i18n::t("laser.frame_label"));
             egui::ComboBox::from_id_salt("frameshape")
                 .selected_text(match self.settings.frame_shape {
-                    FrameShape::Box => "Box",
-                    FrameShape::Hull => "Hull",
+                    FrameShape::Box => i18n::t("laser.frame_shape.box"),
+                    FrameShape::Hull => i18n::t("laser.frame_shape.hull"),
                 })
                 .show_ui(ui, |ui| {
-                    ui.selectable_value(&mut self.settings.frame_shape, FrameShape::Box, "Box")
-                        .on_hover_text("Trace the job's bounding box");
-                    ui.selectable_value(&mut self.settings.frame_shape, FrameShape::Hull, "Hull")
-                        .on_hover_text("Trace the convex hull of all output geometry (tighter for irregular jobs)");
+                    ui.selectable_value(&mut self.settings.frame_shape, FrameShape::Box, i18n::t("laser.frame_shape.box"))
+                        .on_hover_text(i18n::t("laser.frame_shape.box_tip"));
+                    ui.selectable_value(&mut self.settings.frame_shape, FrameShape::Hull, i18n::t("laser.frame_shape.hull"))
+                        .on_hover_text(i18n::t("laser.frame_shape.hull_tip"));
                 });
         });
         if self.settings.start_from == StartFrom::CurrentPosition {
@@ -2689,22 +2706,22 @@ impl App {
             ui.add(egui::ProgressBar::new(f).text(text));
         }
         if self.machine.can_setup_usb_wifi() {
-            egui::CollapsingHeader::new("📶 WiFi setup (over USB)").show(ui, |ui| {
-                ui.weak("Joins the controller to your WiFi (falls back to its own access point if it can't connect), then restarts it.");
+            egui::CollapsingHeader::new(i18n::t("laser.wifi_setup")).id_salt("wifi_setup").show(ui, |ui| {
+                ui.weak(i18n::t("laser.wifi_setup_hint"));
                 egui::Grid::new("wifi").num_columns(2).show(ui, |ui| {
-                    ui.label("Network (SSID)");
+                    ui.label(i18n::t("laser.wifi_ssid"));
                     ui.text_edit_singleline(&mut self.wifi_ssid);
                     ui.end_row();
-                    ui.label("Password");
+                    ui.label(i18n::t("laser.wifi_password"));
                     ui.add(egui::TextEdit::singleline(&mut self.wifi_pass).password(true));
                     ui.end_row();
-                    ui.label("Hostname");
+                    ui.label(i18n::t("laser.wifi_hostname"));
                     ui.text_edit_singleline(&mut self.wifi_hostname);
                     ui.end_row();
                 });
                 ui.horizontal(|ui| {
                     let ok = !self.wifi_ssid.trim().is_empty() && !self.wifi_hostname.trim().is_empty();
-                    if ui.add_enabled(ok, egui::Button::new("Apply & restart controller")).clicked() {
+                    if ui.add_enabled(ok, egui::Button::new(i18n::t("laser.wifi_apply"))).clicked() {
                         self.send(&format!("$Sta/SSID={}", self.wifi_ssid.trim()));
                         self.send(&format!("$Sta/Password={}", self.wifi_pass));
                         self.send(&format!("$Hostname={}", self.wifi_hostname.trim()));
@@ -2713,7 +2730,7 @@ impl App {
                         self.wifi_pass.clear();
                         self.info("WiFi settings sent; the controller is restarting. Then use 📶 Search WiFi.");
                     }
-                    if ui.button("Show WiFi status").clicked() {
+                    if ui.button(i18n::t("laser.wifi_status")).clicked() {
                         self.send("[ESP420]");
                         self.tab = Tab::Console;
                     }
@@ -2722,10 +2739,10 @@ impl App {
         }
         ui.separator();
         ui.horizontal(|ui| {
-            if ui.add_enabled(self.job_gen.is_none(), egui::Button::new("Save G-code…")).clicked() {
+            if ui.add_enabled(self.job_gen.is_none(), egui::Button::new(i18n::t("menu.file.save_gcode"))).clicked() {
                 self.save_gcode();
             }
-            if ui.button("Machine settings…").clicked() {
+            if ui.button(i18n::t("menu.file.machine_settings")).clicked() {
                 self.show_settings = true;
             }
         });
@@ -2740,21 +2757,21 @@ impl App {
                 p.stats.lines,
                 if self.preview_task.is_some() { " (updating…)" } else { "" }
             ));
-            ui.add(egui::Slider::new(&mut self.preview_t, 0.0..=1.0).text("progress").show_value(false));
+            ui.add(egui::Slider::new(&mut self.preview_t, 0.0..=1.0).text(i18n::t("laser.preview_progress")).show_value(false));
         }
     }
 
     fn move_tab(&mut self, ui: &mut egui::Ui) {
         let ok = self.connected() && !self.busy();
         ui.horizontal(|ui| {
-            ui.label("Step");
+            ui.label(i18n::t("move.step"));
             for s in [0.1, 1.0, 10.0, 50.0] {
                 ui.selectable_value(&mut self.settings.jog_step, s, format!("{s}"));
             }
             ui.add(egui::DragValue::new(&mut self.settings.jog_step).speed(0.1).range(0.01..=400.0).suffix(" mm"));
         });
         ui.horizontal(|ui| {
-            ui.label("Speed");
+            ui.label(i18n::t("move.speed"));
             ui.add(egui::DragValue::new(&mut self.settings.jog_feed).speed(10.0).range(10.0..=MAX_RATE).suffix(" mm/min"));
         });
         let step = self.settings.jog_step;
@@ -2771,7 +2788,7 @@ impl App {
                 if b(ui, "↗") { jog = Some(mo.jog_vector(step, step)); }
                 ui.end_row();
                 if b(ui, "←") { jog = Some(mo.jog_vector(-step, 0.0)); }
-                if ui.add_sized([44.0, 36.0], egui::Button::new("⌂")).on_hover_text("Go to work origin (G0 X0 Y0) – the machine origin corner unless you set another origin").clicked() {
+                if ui.add_sized([44.0, 36.0], egui::Button::new("⌂")).on_hover_text(i18n::t("move.go_origin_tip")).clicked() {
                     self.send("G0 X0 Y0");
                 }
                 if b(ui, "→") { jog = Some(mo.jog_vector(step, 0.0)); }
@@ -2785,16 +2802,16 @@ impl App {
                 self.send(&format!("$J=G91 G21 X{dx:.3} Y{dy:.3} F{feed:.0}"));
             }
             ui.horizontal(|ui| {
-                if ui.button("Set origin here").on_hover_text("G10 L20 P1 X0 Y0").clicked() {
+                if ui.button(i18n::t("move.set_origin")).on_hover_text("G10 L20 P1 X0 Y0").clicked() {
                     self.set_work_origin(true);
                 }
-                if ui.button("Clear origin").on_hover_text("G10 L2 P1 X0 Y0 (work = machine coords)").clicked() {
+                if ui.button(i18n::t("move.clear_origin")).on_hover_text("G10 L2 P1 X0 Y0 (work = machine coords)").clicked() {
                     self.set_work_origin(false);
                 }
             });
         });
         self.pulse_ui(ui);
-        if self.connected() && ui.button("Cancel jog").clicked() {
+        if self.connected() && ui.button(i18n::t("move.cancel_jog")).clicked() {
             let _ = self.dev.send(DevCmd::Realtime(0x85));
         }
         ui.weak(match mo {
@@ -2808,9 +2825,9 @@ impl App {
     /// "Pulse" button with power / duration: a short stationary test fire for aligning mirrors and lens.
     fn pulse_ui(&mut self, ui: &mut egui::Ui) {
         ui.separator();
-        ui.label(RichText::new("Alignment pulse").strong());
+        ui.label(RichText::new(i18n::t("move.pulse_heading")).strong());
         ui.horizontal(|ui| {
-            ui.label("Power");
+            ui.label(i18n::t("move.power"));
             ui.add(
                 egui::DragValue::new(&mut self.settings.pulse_power)
                     .speed(0.1)
@@ -2819,7 +2836,7 @@ impl App {
                     .suffix(" %"),
             )
             .on_hover_text(format!("{} – {} % of max S ({})", pulse::MIN_POWER, pulse::MAX_POWER, self.settings.s_max));
-            ui.label("Time");
+            ui.label(i18n::t("move.time"));
             ui.add(egui::DragValue::new(&mut self.settings.pulse_ms).speed(1.0).range(pulse::MIN_MS..=pulse::MAX_MS).suffix(" ms"))
                 .on_hover_text(format!("{} – {} ms", pulse::MIN_MS, pulse::MAX_MS));
         });
@@ -2836,7 +2853,7 @@ impl App {
             pulse::power_s(self.settings.pulse_power, self.settings.s_max),
             self.settings.pulse_ms
         );
-        let btn = egui::Button::new(RichText::new("🔴 Pulse").strong());
+        let btn = egui::Button::new(RichText::new(i18n::t("move.pulse")).strong());
         let r = ui.add_enabled(blocked.is_none(), btn).on_hover_text(tip);
         let r = match blocked {
             Some(why) => r.on_disabled_hover_text(why),
@@ -2845,7 +2862,7 @@ impl App {
         if r.clicked() && blocked.is_none() {
             self.fire_pulse();
         }
-        ui.weak("Test fire at the current position. Wear laser safety glasses.");
+        ui.weak(i18n::t("move.pulse_hint"));
     }
 
     /// Send one alignment pulse (see `pulse::pulse_lines`), if the machine is connected and idle.
@@ -2881,9 +2898,9 @@ impl App {
         });
         let ok = self.connected();
         ui.horizontal(|ui| {
-            let r = ui.add_enabled(ok, egui::TextEdit::singleline(&mut self.console_in).hint_text("G-code or $ command").desired_width(220.0));
+            let r = ui.add_enabled(ok, egui::TextEdit::singleline(&mut self.console_in).hint_text(i18n::t("console.hint")).desired_width(220.0));
             let enter = r.lost_focus() && ui.input(|i| i.key_pressed(Key::Enter));
-            if (ui.add_enabled(ok, egui::Button::new("Send")).clicked() || enter) && !self.console_in.trim().is_empty() {
+            if (ui.add_enabled(ok, egui::Button::new(i18n::t("console.send"))).clicked() || enter) && !self.console_in.trim().is_empty() {
                 let l = std::mem::take(&mut self.console_in);
                 self.send(&l);
                 r.request_focus();
@@ -2896,7 +2913,7 @@ impl App {
                         self.send(c);
                     }
                 }
-                if ui.small_button("Clear").clicked() {
+                if ui.small_button(i18n::t("console.clear")).clicked() {
                     self.log.clear();
                 }
             });
@@ -2912,7 +2929,7 @@ impl App {
                 if resp.hovered() {
                     ui.painter().rect_stroke(r, 2.0, Stroke::new(2.0, ui.visuals().strong_text_color()), StrokeKind::Outside);
                 }
-                if resp.on_hover_text("Assign selection to this colour/layer").clicked() {
+                if resp.on_hover_text(i18n::t("status.assign_color_tip")).clicked() {
                     self.assign_color(c);
                 }
             }
@@ -2921,12 +2938,14 @@ impl App {
                 ui.monospace(format!("{:7.2}, {:7.2} mm", p.x, p.y));
             }
             ui.separator();
-            ui.label(format!("{} objects, {} selected", self.project.objects.len(), self.sel.len()));
+            let obj_s = self.project.objects.len().to_string();
+            let sel_s = self.sel.len().to_string();
+            ui.label(i18n::tf("status.objects_selected", &[("objects", &obj_s), ("selected", &sel_s)]));
             if let Some(p) = self.project.linked_file.clone() {
                 ui.separator();
                 let name = p.file_name().map(|f| f.to_string_lossy().into_owned()).unwrap_or_default();
                 ui.label(format!("🔗 {name}")).on_hover_text(format!("{}\nReloads automatically when saved", p.display()));
-                if ui.small_button("Unlink").clicked() {
+                if ui.small_button(i18n::t("status.unlink")).clicked() {
                     self.unlink();
                 }
             }
@@ -3525,30 +3544,30 @@ impl App {
         let path = self.job_log_path.clone();
         let blocked = history_file::available_path(path.as_deref()).err();
         let h = &mut self.history;
-        egui::Window::new("Job history").open(&mut open).default_width(760.0).show(ctx, |ui| {
+        egui::Window::new(i18n::t("dialog.job_history")).id(egui::Id::unique("job_history")).open(&mut open).default_width(760.0).show(ctx, |ui| {
             ui.horizontal(|ui| {
-                ui.label("Filter");
+                ui.label(i18n::t("history.filter"));
                 ui.text_edit_singleline(&mut h.filter);
-                if ui.button("Reload").clicked() {
+                if ui.button(i18n::t("history.reload")).clicked() {
                     reload = true;
                 }
-                let button = ui.add_enabled(blocked.is_none(), egui::Button::new("Open file"));
+                let button = ui.add_enabled(blocked.is_none(), egui::Button::new(i18n::t("history.open_file")));
                 open_file = match blocked {
                     Some(reason) => button.on_disabled_hover_text(reason).clicked(),
                     None => button.clicked(),
                 };
-                if ui.add_enabled(!h.rows.is_empty(), egui::Button::new("Clear history…")).clicked() {
+                if ui.add_enabled(!h.rows.is_empty(), egui::Button::new(i18n::t("history.clear"))).clicked() {
                     h.confirm_clear = true;
                 }
             });
             if h.confirm_clear {
                 ui.horizontal(|ui| {
-                    ui.colored_label(Color32::LIGHT_RED, "Delete all job history? This cannot be undone.");
-                    if ui.button("Delete").clicked() {
+                    ui.colored_label(Color32::LIGHT_RED, i18n::t("history.confirm_clear"));
+                    if ui.button(i18n::t("history.delete")).clicked() {
                         clear = true;
                         h.confirm_clear = false;
                     }
-                    if ui.button("Cancel").clicked() {
+                    if ui.button(i18n::t("dialog.cancel")).clicked() {
                         h.confirm_clear = false;
                     }
                 });
@@ -3558,7 +3577,10 @@ impl App {
                 return;
             }
             h.refresh_index();
-            ui.label(format!("{} of {} jobs (times are UTC)", h.filtered_idx.len(), h.rows.len()));
+            ui.label(i18n::tf(
+                "history.count",
+                &[("shown", &h.filtered_idx.len().to_string()), ("total", &h.rows.len().to_string())],
+            ));
             ui.separator();
             let widths = [130.0, 128.0, 95.0, 75.0, 59.0, 108.0, 97.0];
             let gap = ui.spacing().item_spacing.x;
@@ -3583,7 +3605,15 @@ impl App {
                         let id = ui.make_persistent_id(record_idx);
                         let mut ui = ui.new_child(egui::UiBuilder::new().scope_id(id).max_rect(rect));
                         let Some(record_idx) = record_idx else {
-                            for (i, name) in ["Start", "File", "Connection", "Estimated", "Actual", "Result"].iter().enumerate() {
+                            let cols = [
+                                i18n::t("history.col.start"),
+                                i18n::t("history.col.file"),
+                                i18n::t("history.col.connection"),
+                                i18n::t("history.col.estimated"),
+                                i18n::t("history.col.actual"),
+                                i18n::t("history.col.result"),
+                            ];
+                            for (i, name) in cols.iter().enumerate() {
                                 let arrow = if h.sort_col == i { if h.sort_desc { " ▼" } else { " ▲" } } else { "" };
                                 let button = egui::Button::new(RichText::new(format!("{name}{arrow}")).strong());
                                 if ui.place(cells[i], button).clicked() {
@@ -3596,7 +3626,7 @@ impl App {
                                     ctx.request_repaint();
                                 }
                             }
-                            ui.place(cells[6], egui::Label::new(RichText::new("Layers").strong()));
+                            ui.place(cells[6], egui::Label::new(RichText::new(i18n::t("history.col.layers")).strong()));
                             continue;
                         };
                         let r = &h.rows[record_idx];
@@ -3607,7 +3637,7 @@ impl App {
                         for (cell, text) in cells.into_iter().zip(texts) {
                             ui.place(cell, egui::Label::new(text).truncate());
                         }
-                        if ui.place(cells[6], egui::Button::new("Copy settings").small())
+                        if ui.place(cells[6], egui::Button::new(i18n::t("history.copy_settings")).small())
                             .on_hover_text(joblog::layers_text(r)).clicked()
                         {
                             copy = Some(joblog::settings_text(r));
@@ -3618,16 +3648,16 @@ impl App {
         if open_file
             && let Err(err) = history_file::open_in_background(path.as_deref(), ctx.clone(), self.history.open_error_tx.clone())
         {
-            self.error(format!("Could not open job history: {err}"));
+            self.error(i18n::tf("history.open_error", &[("error", &err.to_string())]));
             ctx.request_repaint();
         }
         if let Some(t) = copy {
             ctx.copy_text(t);
-            self.info("Job settings copied to clipboard");
+            self.info(i18n::t("history.copied"));
         }
         if clear {
             if let Some(Err(e)) = path.as_deref().map(joblog::clear) {
-                self.error(format!("Could not clear history: {e}"));
+                self.error(i18n::tf("history.clear_error", &[("error", &e.to_string())]));
             }
             reload = true;
         }
@@ -3643,10 +3673,22 @@ impl App {
         let mut action = 0;
         material_test_window(below_menu).open(&mut open).show(ctx, |ui| {
             let t = &mut self.test;
+            let test_kind_label = |k: TestKind| match k {
+                TestKind::Engrave => i18n::t("testgen.kind.engrave"),
+                TestKind::Score => i18n::t("testgen.kind.score"),
+                TestKind::Cut => i18n::t("testgen.kind.cut"),
+                TestKind::Image => i18n::t("testgen.kind.image"),
+                TestKind::FillText => i18n::t("testgen.kind.fill_text"),
+            };
+            let row_var_label = |rv: RowVar| match rv {
+                RowVar::Speed => format!("{} (mm/min)", i18n::t("testgen.rowvar.speed")),
+                RowVar::Passes => i18n::t("testgen.rowvar.passes"),
+                RowVar::Interval => format!("{} (mm)", i18n::t("testgen.rowvar.interval")),
+            };
             ui.horizontal_wrapped(|ui| {
-                ui.label("Test");
+                ui.label(i18n::t("testgen.test"));
                 for k in TestKind::ALL {
-                    if ui.selectable_label(t.kind == k, k.label()).clicked() && t.kind != k {
+                    if ui.selectable_label(t.kind == k, test_kind_label(k)).clicked() && t.kind != k {
                         let keep = (t.origin, t.labels, t.border, t.air_assist, t.cell_shape);
                         *t = TestParams::defaults(k);
                         (t.origin, t.labels, t.border, t.air_assist, t.cell_shape) = keep;
@@ -3654,30 +3696,30 @@ impl App {
                 }
             });
             ui.weak(match t.kind {
-                TestKind::Engrave => "Filled squares: find the speed/power for the darkness you want.",
-                TestKind::Score => "Outlines at low power: find settings that mark without cutting.",
-                TestKind::Cut => "Outlines at high power: find the fastest setting that cuts through.",
-                TestKind::Image => "A grayscale tower per cell: find image settings that keep the tones and detail.",
-                TestKind::FillText => "Letters at three sizes and the RigelCut logo per cell: find fill settings for crisp small detail.",
+                TestKind::Engrave => i18n::t("testgen.desc.engrave"),
+                TestKind::Score => i18n::t("testgen.desc.score"),
+                TestKind::Cut => i18n::t("testgen.desc.cut"),
+                TestKind::Image => i18n::t("testgen.desc.image"),
+                TestKind::FillText => i18n::t("testgen.desc.fill_text"),
             });
             ui.separator();
             egui::Grid::new("testgrid").num_columns(2).spacing([12.0, 6.0]).show(ui, |ui| {
-                ui.label("Columns: power");
+                ui.label(i18n::t("testgen.cols_power"));
                 ui.horizontal(|ui| {
                     ui.add(egui::DragValue::new(&mut t.cols).range(1..=10));
-                    ui.label("from");
+                    ui.label(i18n::t("testgen.from"));
                     ui.add(egui::DragValue::new(&mut t.power_min).range(0.0..=100.0).speed(0.5).suffix(" %"));
-                    ui.label("to");
+                    ui.label(i18n::t("testgen.to"));
                     ui.add(egui::DragValue::new(&mut t.power_max).range(0.0..=100.0).speed(0.5).suffix(" %"));
                 });
                 ui.end_row();
-                ui.label("Rows vary");
-                egui::ComboBox::from_id_salt("rowvar").selected_text(t.row_var.label()).show_ui(ui, |ui| {
+                ui.label(i18n::t("testgen.rows_vary"));
+                egui::ComboBox::from_id_salt("rowvar").selected_text(row_var_label(t.row_var)).show_ui(ui, |ui| {
                     let before = t.row_var;
-                    ui.selectable_value(&mut t.row_var, RowVar::Speed, RowVar::Speed.label());
-                    ui.selectable_value(&mut t.row_var, RowVar::Passes, RowVar::Passes.label());
+                    ui.selectable_value(&mut t.row_var, RowVar::Speed, row_var_label(RowVar::Speed));
+                    ui.selectable_value(&mut t.row_var, RowVar::Passes, row_var_label(RowVar::Passes));
                     if t.kind.uses_interval() {
-                        ui.selectable_value(&mut t.row_var, RowVar::Interval, RowVar::Interval.label());
+                        ui.selectable_value(&mut t.row_var, RowVar::Interval, row_var_label(RowVar::Interval));
                     }
                     if t.row_var != before {
                         (t.row_min, t.row_max) = match t.row_var {
@@ -3691,37 +3733,37 @@ impl App {
                     }
                 });
                 ui.end_row();
-                ui.label("Rows");
+                ui.label(i18n::t("testgen.rows"));
                 ui.horizontal(|ui| {
                     ui.add(egui::DragValue::new(&mut t.rows).range(1..=10));
-                    ui.label("from");
+                    ui.label(i18n::t("testgen.from"));
                     let (sp, dec) = match t.row_var {
                         RowVar::Speed => (10.0, 0),
                         RowVar::Passes => (0.1, 0),
                         RowVar::Interval => (0.005, 3),
                     };
                     ui.add(egui::DragValue::new(&mut t.row_min).speed(sp).max_decimals(dec).range(0.0..=MAX_RATE));
-                    ui.label("to");
+                    ui.label(i18n::t("testgen.to"));
                     ui.add(egui::DragValue::new(&mut t.row_max).speed(sp).max_decimals(dec).range(0.0..=MAX_RATE));
                 });
                 ui.end_row();
                 if t.row_var != RowVar::Speed {
-                    ui.label("Speed");
+                    ui.label(i18n::t("testgen.rowvar.speed"));
                     ui.add(egui::DragValue::new(&mut t.speed).range(1.0..=MAX_RATE).speed(10.0).suffix(" mm/min"));
                     ui.end_row();
                 }
                 if t.row_var != RowVar::Passes {
-                    ui.label("Passes");
+                    ui.label(i18n::t("testgen.rowvar.passes"));
                     ui.add(egui::DragValue::new(&mut t.passes).range(1..=20));
                     ui.end_row();
                 }
                 if t.kind.uses_interval() && t.row_var != RowVar::Interval {
-                    ui.label("Line interval");
+                    ui.label(i18n::t("testgen.rowvar.interval"));
                     ui.add(egui::DragValue::new(&mut t.interval).range(0.02..=1.0).speed(0.005).max_decimals(3).suffix(" mm"));
                     ui.end_row();
                 }
                 if t.kind == TestKind::Image {
-                    ui.label("Dither");
+                    ui.label(i18n::t("testgen.dither"));
                     egui::ComboBox::from_id_salt("testdither").selected_text(t.dither.label()).show_ui(ui, |ui| {
                         for d in Dither::ALL {
                             ui.selectable_value(&mut t.dither, d, d.label());
@@ -3730,44 +3772,40 @@ impl App {
                     ui.end_row();
                 }
                 if t.kind == TestKind::Score {
-                    ui.label("Cell shape");
+                    ui.label(i18n::t("testgen.cell_shape"));
                     ui.horizontal(|ui| {
                         for shape in [CellShape::Square, CellShape::Spiral] {
-                            let help = match shape {
-                                CellShape::Square => "Square outlines, one per cell (the default).",
-                                CellShape::Spiral => {
-                                    "A little spiral in the middle of each cell instead of a square outline.\n\
-                                     Spirals pack more marked length into the cell and show how the mark looks on curves,\n\
-                                     without the corners of a square."
-                                }
+                            let (label, help) = match shape {
+                                CellShape::Square => (i18n::t("testgen.shape.square"), i18n::t("testgen.shape.square_tip")),
+                                CellShape::Spiral => (i18n::t("testgen.shape.spiral"), i18n::t("testgen.shape.spiral_tip")),
                             };
-                            ui.selectable_value(&mut t.cell_shape, shape, shape.label()).on_hover_text(help);
+                            ui.selectable_value(&mut t.cell_shape, shape, label).on_hover_text(help);
                         }
                     })
                     .response
-                    .on_hover_text("Shape drawn in each cell of the Score test.");
+                    .on_hover_text(i18n::t("testgen.cell_shape_tip"));
                     ui.end_row();
                 }
                 ui.label(match t.kind {
-                    TestKind::Image => "Tower height / gap",
-                    TestKind::FillText => "Block width / gap",
-                    _ => "Cell size / gap",
+                    TestKind::Image => i18n::t("testgen.size_image"),
+                    TestKind::FillText => i18n::t("testgen.size_fill_text"),
+                    _ => i18n::t("testgen.size_cell"),
                 });
                 ui.horizontal(|ui| {
                     ui.add(egui::DragValue::new(&mut t.cell).range(2.0..=50.0).speed(0.2).suffix(" mm"));
                     ui.add(egui::DragValue::new(&mut t.gap).range(0.5..=20.0).speed(0.2).suffix(" mm"));
                 });
                 ui.end_row();
-                ui.label("Position (bottom-left)");
+                ui.label(i18n::t("testgen.position"));
                 ui.horizontal(|ui| {
                     ui.add(egui::DragValue::new(&mut t.origin.x).range(0.0..=3000.0).suffix(" mm"));
                     ui.add(egui::DragValue::new(&mut t.origin.y).range(0.0..=3000.0).suffix(" mm"));
                 });
                 ui.end_row();
-                ui.label("Air assist");
+                ui.label(i18n::t("testgen.air_assist"));
                 ui.checkbox(&mut t.air_assist, "");
                 ui.end_row();
-                ui.label("Labels");
+                ui.label(i18n::t("testgen.labels"));
                 ui.horizontal(|ui| {
                     ui.checkbox(&mut t.labels, "");
                     ui.add_enabled_ui(t.labels, |ui| {
@@ -3776,7 +3814,7 @@ impl App {
                     });
                 });
                 ui.end_row();
-                ui.label("Cut out border");
+                ui.label(i18n::t("testgen.cut_border"));
                 ui.horizontal(|ui| {
                     ui.checkbox(&mut t.border, "");
                     ui.add_enabled_ui(t.border, |ui| {
@@ -3788,37 +3826,54 @@ impl App {
                 ui.end_row();
             });
             let (w, h) = t.size();
-            ui.label(format!("Piece ≈ {w:.0} × {h:.0} mm, {} cells", t.rows * t.cols));
+            ui.label(i18n::tf(
+                "testgen.piece_summary",
+                &[
+                    ("w", &format!("{w:.0}")),
+                    ("h", &format!("{h:.0}")),
+                    ("cells", &(t.rows * t.cols).to_string()),
+                ],
+            ));
             ui.horizontal(|ui| {
                 let cell = &mut self.presets.test_cell;
-                ui.label("Best cell: row");
+                ui.label(i18n::t("testgen.best_cell_row"));
                 ui.add(egui::DragValue::new(&mut cell.0).range(1..=t.rows.max(1)));
-                ui.label("col");
+                ui.label(i18n::t("testgen.col"));
                 ui.add(egui::DragValue::new(&mut cell.1).range(1..=t.cols.max(1)));
                 let (r, c) = ((cell.0.clamp(1, t.rows.max(1))) - 1, (cell.1.clamp(1, t.cols.max(1))) - 1);
                 let l = t.cell_layer(r, c);
-                let hint = format!("Row 1 = top, col 1 = left (lowest power).\n{:.0} mm/min · {}% · x{}", l.speed, l.power, l.passes);
-                if ui.button("Save cell as preset…").on_hover_text(hint).clicked() {
+                let hint = i18n::tf(
+                    "testgen.save_preset_tip",
+                    &[
+                        ("speed", &format!("{:.0}", l.speed)),
+                        ("power", &l.power.to_string()),
+                        ("passes", &l.passes.to_string()),
+                    ],
+                );
+                if ui.button(i18n::t("testgen.save_preset")).on_hover_text(hint).clicked() {
                     action = 4;
                 }
             });
             ui.separator();
             let n = testgen::test_count(&self.project);
-            ui.checkbox(&mut self.test_autoplace, "Put it on a free spot if that position is taken")
-                .on_hover_text("Lets you add several tests to one job: each new test goes beside what is already on the bed.");
-            ui.checkbox(&mut self.test_clear, "Replace the whole design (clears the canvas, undo-able)")
-                .on_hover_text("Leave this off to add another test to the design. Every test keeps its own layers (T1, T2, ...), so they can be moved, edited and deleted separately.");
+            ui.checkbox(&mut self.test_autoplace, i18n::t("testgen.autoplace"))
+                .on_hover_text(i18n::t("testgen.autoplace_tip"));
+            ui.checkbox(&mut self.test_clear, i18n::t("testgen.replace_design"))
+                .on_hover_text(i18n::t("testgen.replace_design_tip"));
             if n > 0 && !self.test_clear {
-                ui.weak(format!("{n} material test{} in the design – this one will be added as test {}.", if n == 1 { "" } else { "s" }, testgen::next_group(&self.project)));
+                ui.weak(i18n::tf(
+                    "testgen.existing_count",
+                    &[("count", &n.to_string()), ("next", &testgen::next_group(&self.project).to_string())],
+                ));
             }
             ui.horizontal(|ui| {
-                if ui.button(RichText::new("Add to design").strong()).clicked() {
+                if ui.button(RichText::new(i18n::t("testgen.add_to_design")).strong()).clicked() {
                     action = 1;
                 }
-                if ui.add_enabled(self.job_gen.is_none(), egui::Button::new("Save G-code…")).clicked() {
+                if ui.add_enabled(self.job_gen.is_none(), egui::Button::new(i18n::t("menu.file.save_gcode"))).clicked() {
                     action = 2;
                 }
-                if ui.button("Save SVG…").on_hover_text("Open in Inkscape or keep for later").clicked() {
+                if ui.button(i18n::t("testgen.save_svg")).on_hover_text(i18n::t("testgen.save_svg_tip")).clicked() {
                     action = 3;
                 }
             });
@@ -3874,72 +3929,66 @@ impl App {
                 if load_failed {
                     ui.colored_label(
                         Color32::from_rgb(220, 120, 0),
-                        "Existing settings file could not be loaded; auto-save is paused. Click Save to overwrite it.",
+                        i18n::t("settings.load_failed_banner"),
                     );
                     ui.separator();
                 }
                 let s = &mut self.settings;
                 egui::Grid::new("settings").num_columns(2).show(ui, |ui| {
-                    ui.label("Bed width");
+                    ui.label(i18n::t("settings.bed_width"));
                     ui.add(egui::DragValue::new(&mut s.bed_width).range(10.0..=3000.0).suffix(" mm"));
                     ui.end_row();
-                    ui.label("Bed height");
+                    ui.label(i18n::t("settings.bed_height"));
                     ui.add(egui::DragValue::new(&mut s.bed_height).range(10.0..=3000.0).suffix(" mm"));
                     ui.end_row();
-                    ui.label("Machine origin");
+                    ui.label(i18n::t("settings.machine_origin"));
                     origin_changed = origin_picker(ui, &mut s.machine_origin);
                     ui.end_row();
-                    ui.label("Max S value ($30)");
+                    ui.label(i18n::t("settings.s_max"));
                     ui.add(egui::DragValue::new(&mut s.s_max).range(1..=100000));
                     ui.end_row();
-                    ui.label("Baud rate");
+                    ui.label(i18n::t("settings.baud_rate"));
                     baud_combo(ui, "settings_baud", &mut s.baud, None);
                     ui.end_row();
-                    ui.label("Frame speed");
+                    ui.label(i18n::t("settings.frame_speed"));
                     ui.add(egui::DragValue::new(&mut s.frame_speed).range(10.0..=MAX_RATE).suffix(" mm/min"));
                     ui.end_row();
-                    ui.label("Frame laser power");
-                    ui.add(egui::Slider::new(&mut s.frame_power, 0.0..=10.0).suffix(" %")).on_hover_text("0 = laser off while framing");
+                    ui.label(i18n::t("settings.frame_power"));
+                    ui.add(egui::Slider::new(&mut s.frame_power, 0.0..=10.0).suffix(" %")).on_hover_text(i18n::t("settings.frame_power_tip"));
                     ui.end_row();
-                    ui.label("Return to origin after job");
+                    ui.label(i18n::t("settings.return_to_origin"));
                     ui.checkbox(&mut s.return_to_origin, "");
                     ui.end_row();
-                    ui.label("Inkscape command");
+                    ui.label(i18n::t("settings.inkscape_cmd"));
                     ui.text_edit_singleline(&mut s.inkscape_cmd);
                     ui.end_row();
-                    ui.label("Curve tolerance");
+                    ui.label(i18n::t("settings.curve_tolerance"));
                     ui.add(egui::DragValue::new(&mut s.curve_tolerance).speed(0.001).range(0.001..=1.0).suffix(" mm"));
                     ui.end_row();
-                    ui.label("Arcs (G2/G3)");
-                    ui.checkbox(&mut s.emit_arcs, "").on_hover_text(
-                        "Line layers: send curves as G2/G3 arcs (within the curve tolerance) instead of many short G1 moves. Smaller G-code, smoother motion.",
-                    );
+                    ui.label(i18n::t("settings.arcs"));
+                    ui.checkbox(&mut s.emit_arcs, "").on_hover_text(i18n::t("settings.arcs_tip"));
                     ui.end_row();
-                    ui.label("Min. gap for rapid jump");
-                    ui.add(egui::DragValue::new(&mut s.rapid_gap_min).speed(0.1).range(0.0..=10000.0).suffix(" mm")).on_hover_text(
-                        "Fill/Image rows: blank gaps are crossed with a fast G0 move (overscan out and back in) \
-                         instead of at engrave speed when that is estimated to be faster. \
-                         0 = automatic; a value here also requires the gap to be at least this wide. \
-                         Set very large to disable.",
-                    );
+                    ui.label(i18n::t("settings.rapid_gap_min"));
+                    ui.add(egui::DragValue::new(&mut s.rapid_gap_min).speed(0.1).range(0.0..=10000.0).suffix(" mm"))
+                        .on_hover_text(i18n::t("settings.rapid_gap_min_tip"));
                     ui.end_row();
-                    ui.label("Snap to grid");
-                    ui.checkbox(&mut s.snap_grid, "").on_hover_text("Snap while drawing, moving, or scaling (hold Ctrl to snap, Alt to disable)");
+                    ui.label(i18n::t("settings.snap_grid"));
+                    ui.checkbox(&mut s.snap_grid, "").on_hover_text(i18n::t("settings.snap_grid_tip"));
                     ui.end_row();
-                    ui.label("Snap grid size");
+                    ui.label(i18n::t("settings.snap_size"));
                     ui.add(egui::DragValue::new(&mut s.snap_size).speed(0.1).range(0.01..=100.0).max_decimals(2).suffix(" mm"));
                     ui.end_row();
                 });
                 ui.separator();
                 let c = &mut s.checklist;
-                ui.collapsing("Pre-start checklist", |ui| {
-                    ui.checkbox(&mut c.enabled, "Require checklist before starting a job");
+                ui.collapsing(i18n::t("settings.checklist.title"), |ui| {
+                    ui.checkbox(&mut c.enabled, i18n::t("settings.checklist.require"));
                     ui.add_enabled_ui(c.enabled, |ui| {
-                        ui.checkbox(&mut c.air_assist, "Air assist on");
-                        ui.checkbox(&mut c.extraction, "Extraction running");
-                        ui.checkbox(&mut c.focus, "Focus set");
-                        ui.checkbox(&mut c.lid, "Lid closed");
-                        ui.label("Custom items:");
+                        ui.checkbox(&mut c.air_assist, i18n::t("settings.checklist.air_assist"));
+                        ui.checkbox(&mut c.extraction, i18n::t("settings.checklist.extraction"));
+                        ui.checkbox(&mut c.focus, i18n::t("settings.checklist.focus"));
+                        ui.checkbox(&mut c.lid, i18n::t("settings.checklist.lid"));
+                        ui.label(i18n::t("settings.checklist.custom_items"));
                         let n = c.custom.len();
                         let (mut del, mut swap) = (None, None);
                         for (i, t) in c.custom.iter_mut().enumerate() {
@@ -3962,21 +4011,21 @@ impl App {
                         if let Some(i) = del {
                             c.custom.remove(i);
                         }
-                        if ui.button("+ Add item").clicked() {
+                        if ui.button(i18n::t("settings.checklist.add_item")).clicked() {
                             c.custom.push(String::new());
                         }
                     });
                 });
                 ui.horizontal(|ui| {
-                    if ui.button("Save").clicked() {
+                    if ui.button(i18n::t("dialog.save")).clicked() {
                         save_clicked = true;
                         self.fitted = false;
                         self.invalidate_preview();
                     }
                     if ui
-                        .add_enabled(can_probe, egui::Button::new("Probe machine…"))
-                        .on_hover_text("Read the bed size, max S and max rate from the connected controller and offer to apply them")
-                        .on_disabled_hover_text("Connect to the controller first")
+                        .add_enabled(can_probe, egui::Button::new(i18n::t("settings.probe_machine")))
+                        .on_hover_text(i18n::t("settings.probe_machine_tip"))
+                        .on_disabled_hover_text(i18n::t("settings.connect_first"))
                         .clicked()
                     {
                         probe = true;
@@ -4006,21 +4055,23 @@ impl App {
             let can_start = self.machine.can_start_job();
             egui::Modal::new(egui::Id::unique("confirm_start")).show(ctx, |ui| {
                 let p = self.pending_start.as_mut().unwrap();
-                ui.heading("Start job?");
-                ui.label(format!("Estimated time: {}", gcode::fmt_duration(p.stats.seconds)));
+                ui.heading(i18n::t("dialog.start_job.heading"));
+                let dur = gcode::fmt_duration(p.stats.seconds);
+                ui.label(i18n::tf("dialog.start_job.estimated_time", &[("duration", &dur)]));
                 if let Some(bbox) = p.stats.motion_bbox {
                     ui.label(format!(
                         "Area: X {:.1}–{:.1}, Y {:.1}–{:.1} mm ({:.1} × {:.1})",
                         bbox.min.x, bbox.max.x, bbox.min.y, bbox.max.y, bbox.width(), bbox.height()
                     ));
                 }
-                ui.label(format!("{} G-code lines", p.stats.lines));
+                let lines_s = p.stats.lines.to_string();
+                ui.label(i18n::tf("dialog.start_job.gcode_lines", &[("count", &lines_s)]));
                 for w in &p.warnings {
                     ui.label(RichText::new(format!("⚠ {w}")).color(Color32::from_rgb(220, 120, 0)));
                 }
                 if !p.checklist.is_empty() {
                     ui.separator();
-                    ui.label(RichText::new("Before you start:").strong());
+                    ui.label(RichText::new(i18n::t("dialog.start_job.before_start")).strong());
                     for (e, t) in p.checklist.iter().zip(p.ticks.iter_mut()) {
                         ui.horizontal(|ui| {
                             ui.checkbox(t, &e.label);
@@ -4033,12 +4084,12 @@ impl App {
                 }
                 let ready = can_start && Checklist::can_start(&p.checklist, &p.ticks);
                 ui.horizontal(|ui| {
-                    let start = ui.add_enabled(ready, egui::Button::new(RichText::new("▶ Start").strong()));
-                    let start = if can_start { start } else { start.on_disabled_hover_text("Wait for the controller to report Idle") };
+                    let start = ui.add_enabled(ready, egui::Button::new(RichText::new(i18n::t("laser.start")).strong()));
+                    let start = if can_start { start } else { start.on_disabled_hover_text(i18n::t("dialog.start_job.wait_idle")) };
                     if start.clicked() {
                         action = Some(true);
                     }
-                    if ui.button("Cancel").clicked() {
+                    if ui.button(i18n::t("dialog.cancel")).clicked() {
                         action = Some(false);
                     }
                 });
@@ -4075,12 +4126,12 @@ impl App {
             egui::ScrollArea::vertical()
                 .max_height((below_menu.height() - margin).max(0.0))
                 .show(ui, |ui| {
-                    ui.heading("Unsaved changes");
-                    ui.label("Save changes to the current project?");
+                    ui.heading(i18n::t("dialog.unsaved.heading"));
+                    ui.label(i18n::t("dialog.unsaved.prompt"));
                     ui.horizontal(|ui| {
-                        save = ui.button("Save").clicked();
-                        discard = ui.button("Discard").clicked();
-                        cancel = ui.button("Cancel").clicked();
+                        save = ui.button(i18n::t("dialog.save")).clicked();
+                        discard = ui.button(i18n::t("dialog.discard")).clicked();
+                        cancel = ui.button(i18n::t("dialog.cancel")).clicked();
                     });
                 });
         });
@@ -4100,15 +4151,22 @@ impl App {
 /// seen from above (back row on top). True when the choice changed.
 fn origin_picker(ui: &mut egui::Ui, origin: &mut MachineOrigin) -> bool {
     let before = *origin;
+    let origin_label = |o: MachineOrigin| match o {
+        MachineOrigin::TopLeft => i18n::t("settings.origin.top_left"),
+        MachineOrigin::TopRight => i18n::t("settings.origin.top_right"),
+        MachineOrigin::BottomLeft => i18n::t("settings.origin.bottom_left"),
+        MachineOrigin::BottomRight => i18n::t("settings.origin.bottom_right"),
+    };
     ui.vertical(|ui| {
-        let (w, h) = (96.0, 22.0);
+        let (w, h) = (108.0, 22.0);
+        let tip = i18n::t("settings.origin_corner_tip");
         let mut cell = |ui: &mut egui::Ui, o: MachineOrigin| {
-            let text = format!("{} {}", if *origin == o { "◉" } else { "○" }, o.label());
-            if ui.add_sized([w, h], egui::Button::new(text).selected(*origin == o)).on_hover_text("(0, 0) is at this corner of the bed").clicked() {
+            let text = format!("{} {}", if *origin == o { "◉" } else { "○" }, origin_label(o));
+            if ui.add_sized([w, h], egui::Button::new(text).selected(*origin == o)).on_hover_text(&tip).clicked() {
                 *origin = o;
             }
         };
-        ui.weak("back of the machine");
+        ui.weak(i18n::t("settings.origin_back"));
         egui::Grid::new("origin_picker").spacing(Vec2::splat(3.0)).show(ui, |ui| {
             cell(ui, MachineOrigin::TopLeft);
             cell(ui, MachineOrigin::TopRight);
@@ -4117,24 +4175,25 @@ fn origin_picker(ui: &mut egui::Ui, origin: &mut MachineOrigin) -> bool {
             cell(ui, MachineOrigin::BottomRight);
             ui.end_row();
         });
-        ui.weak("front of the machine");
-        ui.weak("(0, 0) is at this corner;");
-        ui.weak("X / Y grow into the bed.");
+        ui.weak(i18n::t("settings.origin_front"));
+        ui.weak(i18n::t("settings.origin_hint_1"));
+        ui.weak(i18n::t("settings.origin_hint_2"));
     });
     *origin != before
 }
 
 fn baud_combo(ui: &mut egui::Ui, id: &str, baud: &mut u32, detected: Option<u32>) -> egui::Response {
-    let label = |b: u32| if b == device::BAUD_AUTO { "Auto".to_string() } else { b.to_string() };
+    let auto_lbl = i18n::t("settings.baud_auto");
+    let label = |b: u32| if b == device::BAUD_AUTO { auto_lbl.clone() } else { b.to_string() };
     let shown = match (*baud, detected) {
-        (device::BAUD_AUTO, Some(d)) => format!("Auto ({d})"),
+        (device::BAUD_AUTO, Some(d)) => format!("{auto_lbl} ({d})"),
         (b, _) => label(b),
     };
     egui::ComboBox::from_id_salt(id)
         .width(90.0)
         .selected_text(shown)
         .show_ui(ui, |ui| {
-            ui.selectable_value(baud, device::BAUD_AUTO, "Auto");
+            ui.selectable_value(baud, device::BAUD_AUTO, &auto_lbl);
             let custom = (*baud != device::BAUD_AUTO && !device::BAUD_RATES.contains(baud)).then_some(*baud);
             for b in device::BAUD_RATES.iter().copied().chain(custom) {
                 ui.selectable_value(baud, b, label(b));
@@ -4252,9 +4311,9 @@ impl LayerEditTracker {
 
 fn layer_selection_controls(ui: &mut egui::Ui, has_selection: bool) -> bool {
     ui.horizontal(|ui| {
-        let clicked = ui.button("Select layer objects").clicked();
+        let clicked = ui.button(i18n::t("layers.select_objects")).clicked();
         if !has_selection {
-            let hint = RichText::new("(select objects, then click a palette colour to move them)").weak();
+            let hint = RichText::new(i18n::t("layers.palette_hint")).weak();
             ui.add(egui::Label::new(hint).truncate());
         }
         clicked
@@ -4263,11 +4322,16 @@ fn layer_selection_controls(ui: &mut egui::Ui, has_selection: bool) -> bool {
 }
 
 fn machine_settings_window(below_menu: Rect) -> egui::Window<'static> {
-    egui::Window::new("Machine settings").resizable(false).constrain_to(below_menu).vscroll(true)
+    egui::Window::new(i18n::t("dialog.machine_settings"))
+        .id(egui::Id::unique("machine_settings"))
+        .resizable(false)
+        .constrain_to(below_menu)
+        .vscroll(true)
 }
 
 fn material_test_window(below_menu: Rect) -> egui::Window<'static> {
-    egui::Window::new("🧪 Material test generator")
+    egui::Window::new(i18n::t("dialog.material_test"))
+        .id(egui::Id::unique("material_test"))
         .resizable(false)
         .default_width(380.0)
         .constrain_to(below_menu)
@@ -4292,6 +4356,21 @@ impl eframe::App for App {
         self.fit_window_to_monitor(ctx);
         self.poll_device();
         self.about.poll();
+        if let Some(ev) = self.lang_ui.poll() {
+            match ev {
+                lang_ui::LanguageEvent::Applied(lang) => {
+                    self.settings.language = lang.code().into();
+                    self.save_settings();
+                    self.info(i18n::tf("menu.help.language_applied", &[("language", lang.native_name())]));
+                }
+                lang_ui::LanguageEvent::Failed(lang, err) => {
+                    self.error(i18n::tf(
+                        "menu.help.language_download_failed",
+                        &[("language", lang.native_name()), ("error", err.as_str())],
+                    ));
+                }
+            }
+        }
         self.handle_close_request(ctx, ctx.input(|i| i.viewport().close_requested()));
         self.about.finish_download(self.machine.is_busy());
     }
@@ -4333,9 +4412,9 @@ impl eframe::App for App {
                 self.layers_panel(ui, panel_h);
                 ui.separator();
                 ui.horizontal(|ui| {
-                    ui.selectable_value(&mut self.tab, Tab::Laser, "Laser");
-                    ui.selectable_value(&mut self.tab, Tab::Move, "Move");
-                    ui.selectable_value(&mut self.tab, Tab::Console, "Console");
+                    ui.selectable_value(&mut self.tab, Tab::Laser, i18n::t("tab.laser"));
+                    ui.selectable_value(&mut self.tab, Tab::Move, i18n::t("tab.move"));
+                    ui.selectable_value(&mut self.tab, Tab::Console, i18n::t("tab.console"));
                 });
                 ui.separator();
                 match self.tab {
@@ -4351,7 +4430,7 @@ impl eframe::App for App {
         self.windows(&ctx, below_menu);
         crate::uiutil::set_title_if_changed(&ctx, &self.window_title());
         self.update_generation(&ctx);
-        if self.machine.is_busy() || self.machine.is_connecting() || self.setup.is_some() {
+        if self.machine.is_busy() || self.machine.is_connecting() || self.setup.is_some() || self.lang_ui.is_downloading() {
             ctx.request_repaint_after(std::time::Duration::from_millis(250));
         }
     }

@@ -278,7 +278,7 @@ impl PresetsUi {
         let mut ask_delete: Option<String> = None;
         let mut do_delete = false;
         let mut cancel_delete = false;
-        egui::Window::new("Material presets").resizable(true).default_width(420.0).open(&mut open).show(ctx, |ui| {
+        egui::Window::new(crate::i18n::t("dialog.material_presets")).id(egui::Id::unique("material_presets")).resizable(true).default_width(420.0).open(&mut open).show(ctx, |ui| {
             if let Some(path) = &self.store.path {
                 ui.weak(format!("Stored in {}", path.display()));
             }

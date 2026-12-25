@@ -6,6 +6,7 @@ use eframe::egui::{self, Color32, Painter, RichText, Shape, Stroke};
 use super::App;
 use crate::arrange::{self, CircleCentre, CircularArray, GridArray, HAlign, Spacing, VAlign, MAX_ARRAY_ITEMS};
 use crate::geom::{Affine, BBox, P};
+use crate::i18n;
 use crate::model::ObjKind;
 
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -62,7 +63,7 @@ impl App {
     pub(super) fn open_array(&mut self) {
         let bb = self.sel_bbox();
         if bb.is_empty() {
-            self.info("Select the objects to array first");
+            self.info(i18n::t("arrange.select_first"));
             return;
         }
         if !self.arrange.show_array {
@@ -84,10 +85,11 @@ impl App {
         let new = arrange::apply_array(&mut self.project, &ids, &ts);
         let n = new.len();
         self.sel.extend(new);
+        let n_str = n.to_string();
         if self.bed_bbox().contains_box(&out) {
-            self.info(format!("Array: added {n} copies"));
+            self.info(i18n::tf("arrange.added", &[("count", &n_str)]));
         } else {
-            self.error(format!("Array: added {n} copies — some are outside the bed"));
+            self.error(i18n::tf("arrange.added_outside", &[("count", &n_str)]));
         }
     }
 
@@ -99,42 +101,42 @@ impl App {
         let mut open = true;
         let mut apply = false;
         let mut close = false;
-        egui::Window::new("Array").open(&mut open).resizable(false).default_width(300.0).show(ctx, |ui| {
+        egui::Window::new(i18n::t("dialog.array")).id(egui::Id::unique("arrange_array")).open(&mut open).resizable(false).default_width(300.0).show(ctx, |ui| {
             if bb.is_empty() {
-                ui.label("Select the objects to array.");
+                ui.label(i18n::t("arrange.select_prompt"));
                 return;
             }
             let a = &mut self.arrange;
             ui.horizontal(|ui| {
-                ui.selectable_value(&mut a.kind, ArrayKind::Grid, "▦ Grid");
-                ui.selectable_value(&mut a.kind, ArrayKind::Circular, "◎ Circular");
+                ui.selectable_value(&mut a.kind, ArrayKind::Grid, i18n::t("arrange.grid"));
+                ui.selectable_value(&mut a.kind, ArrayKind::Circular, i18n::t("arrange.circular"));
             });
             ui.separator();
             match a.kind {
                 ArrayKind::Grid => {
                     let g = &mut a.grid;
                     egui::Grid::new("array_grid").num_columns(2).show(ui, |ui| {
-                        ui.label("Columns");
+                        ui.label(i18n::t("arrange.columns"));
                         ui.add(egui::DragValue::new(&mut g.cols).range(1..=100));
                         ui.end_row();
-                        ui.label("Rows");
+                        ui.label(i18n::t("arrange.rows"));
                         ui.add(egui::DragValue::new(&mut g.rows).range(1..=100));
                         ui.end_row();
-                        ui.label("Spacing");
+                        ui.label(i18n::t("arrange.spacing"));
                         ui.horizontal(|ui| {
-                            ui.radio_value(&mut g.spacing, Spacing::Gap, "Gap").on_hover_text("Empty space between copies");
-                            ui.radio_value(&mut g.spacing, Spacing::Pitch, "Pitch").on_hover_text("Distance from one copy to the next (centre to centre)");
+                            ui.radio_value(&mut g.spacing, Spacing::Gap, i18n::t("arrange.gap")).on_hover_text(i18n::t("arrange.gap_tip"));
+                            ui.radio_value(&mut g.spacing, Spacing::Pitch, i18n::t("arrange.pitch")).on_hover_text(i18n::t("arrange.pitch_tip"));
                         });
                         ui.end_row();
                         let lo = if g.spacing == Spacing::Gap { -1000.0 } else { 0.0 };
-                        ui.label("X spacing");
+                        ui.label(i18n::t("arrange.x_spacing"));
                         ui.horizontal(|ui| {
                             ui.add(egui::DragValue::new(&mut g.dx).speed(0.1).range(lo..=3000.0).max_decimals(3).suffix(" mm"));
                             ui.selectable_value(&mut g.left, false, "→");
                             ui.selectable_value(&mut g.left, true, "←");
                         });
                         ui.end_row();
-                        ui.label("Y spacing");
+                        ui.label(i18n::t("arrange.y_spacing"));
                         ui.horizontal(|ui| {
                             ui.add(egui::DragValue::new(&mut g.dy).speed(0.1).range(lo..=3000.0).max_decimals(3).suffix(" mm"));
                             ui.selectable_value(&mut g.down, true, "↓");
@@ -150,53 +152,61 @@ impl App {
                 ArrayKind::Circular => {
                     let c = &mut a.circ;
                     egui::Grid::new("array_circ").num_columns(2).show(ui, |ui| {
-                        ui.label("Count");
-                        ui.add(egui::DragValue::new(&mut c.count).range(1..=360)).on_hover_text("Total, including the original");
+                        ui.label(i18n::t("arrange.count"));
+                        ui.add(egui::DragValue::new(&mut c.count).range(1..=360)).on_hover_text(i18n::t("arrange.count_tip"));
                         ui.end_row();
-                        ui.label("Centre");
+                        ui.label(i18n::t("arrange.centre"));
                         ui.horizontal(|ui| {
-                            ui.radio_value(&mut a.use_point, false, "Radius");
-                            ui.radio_value(&mut a.use_point, true, "Point");
+                            ui.radio_value(&mut a.use_point, false, i18n::t("arrange.radius"));
+                            ui.radio_value(&mut a.use_point, true, i18n::t("arrange.point"));
                         });
                         ui.end_row();
                         if a.use_point {
-                            ui.label("Centre X / Y");
+                            ui.label(i18n::t("arrange.centre_xy"));
                             ui.horizontal(|ui| {
                                 ui.add(egui::DragValue::new(&mut a.centre.x).speed(0.1).max_decimals(3).suffix(" mm"));
                                 ui.add(egui::DragValue::new(&mut a.centre.y).speed(0.1).max_decimals(3).suffix(" mm"));
                             });
                             ui.end_row();
                         } else {
-                            ui.label("Radius");
+                            ui.label(i18n::t("arrange.radius"));
                             ui.add(egui::DragValue::new(&mut a.radius).speed(0.1).range(0.0..=3000.0).max_decimals(3).suffix(" mm"));
                             ui.end_row();
-                            ui.label("Start angle");
+                            ui.label(i18n::t("arrange.start_angle"));
                             ui.add(egui::DragValue::new(&mut c.start_deg).speed(1.0).range(-360.0..=360.0).suffix("°"))
-                                .on_hover_text("Where the original sits on the circle (0° = right of the centre, 90° = above it)");
+                                .on_hover_text(i18n::t("arrange.start_angle_tip"));
                             ui.end_row();
                         }
-                        ui.label("Rotate copies");
-                        ui.checkbox(&mut c.rotate, "").on_hover_text("Turn each copy to face the centre; off = only move them");
+                        ui.label(i18n::t("arrange.rotate_copies"));
+                        ui.checkbox(&mut c.rotate, "").on_hover_text(i18n::t("arrange.rotate_copies_tip"));
                         ui.end_row();
                     });
                     if a.use_point {
                         let (_, r, ang) = CircularArray { centre: CircleCentre::Point(a.centre), ..*c }.geometry(bb.center());
-                        ui.weak(format!("Radius {r:.2} mm, original at {ang:.1}°"));
+                        ui.weak(i18n::tf("arrange.radius_summary", &[("r", &format!("{r:.2}")), ("ang", &format!("{ang:.1}"))]));
                     }
                 }
             }
             ui.separator();
             let ts = self.array_transforms();
             let out = arrange::result_bbox(&bb, &ts);
-            ui.label(format!("{} items ({} new) · {:.1} × {:.1} mm", ts.len(), ts.len().saturating_sub(1), out.width(), out.height()));
+            ui.label(i18n::tf(
+                "arrange.result_summary",
+                &[
+                    ("total", &ts.len().to_string()),
+                    ("new", &ts.len().saturating_sub(1).to_string()),
+                    ("w", &format!("{:.1}", out.width())),
+                    ("h", &format!("{:.1}", out.height())),
+                ],
+            ));
             if !out.is_empty() && !self.bed_bbox().contains_box(&out) {
-                ui.label(RichText::new("⚠ Part of the result is outside the bed").color(Color32::from_rgb(220, 120, 0)));
+                ui.label(RichText::new(i18n::t("arrange.outside_bed")).color(Color32::from_rgb(220, 120, 0)));
             }
             ui.horizontal(|ui| {
-                if ui.add_enabled(ts.len() > 1, egui::Button::new(RichText::new("Apply").strong())).clicked() {
+                if ui.add_enabled(ts.len() > 1, egui::Button::new(RichText::new(i18n::t("arrange.apply")).strong())).clicked() {
                     apply = true;
                 }
-                if ui.button("Close").clicked() {
+                if ui.button(i18n::t("dialog.close")).clicked() {
                     close = true;
                 }
             });
@@ -270,7 +280,7 @@ impl App {
         }
         let to_bed = self.arrange.align_to_bed;
         if !to_bed && boxes.len() < 2 {
-            self.info("Align: select two or more objects, or align to the bed");
+            self.info(i18n::t("arrange.align_need_two"));
             return;
         }
         let target = if to_bed { self.bed_bbox() } else { self.sel_bbox() };
@@ -284,7 +294,7 @@ impl App {
     fn distribute(&mut self, horizontal: bool) {
         let (ids, boxes) = self.selected_boxes();
         if boxes.len() < 3 {
-            self.info("Distribute: select three or more objects");
+            self.info(i18n::t("arrange.distribute_need_three"));
             return;
         }
         let offs = arrange::distribute_offsets(&boxes, horizontal);
@@ -296,32 +306,32 @@ impl App {
     /// Align / distribute entries for the Arrange menu.
     pub(super) fn align_menu(&mut self, ui: &mut egui::Ui) {
         let has = !self.sel.is_empty();
-        ui.menu_button("Align", |ui| {
-            ui.checkbox(&mut self.arrange.align_to_bed, "Relative to bed").on_hover_text("Off: relative to the selection bounding box");
+        ui.menu_button(i18n::t("arrange.align"), |ui| {
+            ui.checkbox(&mut self.arrange.align_to_bed, i18n::t("arrange.relative_to_bed")).on_hover_text(i18n::t("arrange.relative_to_bed_tip"));
             ui.separator();
             let items: [(&str, Option<HAlign>, Option<VAlign>); 6] = [
-                ("⇤ Left", Some(HAlign::Left), None),
-                ("↔ Centre", Some(HAlign::Center), None),
-                ("⇥ Right", Some(HAlign::Right), None),
-                ("⤒ Top", None, Some(VAlign::Top)),
-                ("↕ Middle", None, Some(VAlign::Middle)),
-                ("⤓ Bottom", None, Some(VAlign::Bottom)),
+                ("arrange.align_left", Some(HAlign::Left), None),
+                ("arrange.align_centre", Some(HAlign::Center), None),
+                ("arrange.align_right", Some(HAlign::Right), None),
+                ("arrange.align_top", None, Some(VAlign::Top)),
+                ("arrange.align_middle", None, Some(VAlign::Middle)),
+                ("arrange.align_bottom", None, Some(VAlign::Bottom)),
             ];
-            for (i, (label, h, v)) in items.into_iter().enumerate() {
+            for (i, (key, h, v)) in items.into_iter().enumerate() {
                 if i == 3 {
                     ui.separator();
                 }
-                if ui.add_enabled(has, egui::Button::new(label)).clicked() {
+                if ui.add_enabled(has, egui::Button::new(i18n::t(key))).clicked() {
                     self.align(h, v);
                 }
             }
         });
-        ui.menu_button("Distribute", |ui| {
+        ui.menu_button(i18n::t("arrange.distribute"), |ui| {
             let ok = self.sel.len() >= 3;
-            if ui.add_enabled(ok, egui::Button::new("Horizontally (equal gaps)")).clicked() {
+            if ui.add_enabled(ok, egui::Button::new(i18n::t("arrange.dist_h"))).clicked() {
                 self.distribute(true);
             }
-            if ui.add_enabled(ok, egui::Button::new("Vertically (equal gaps)")).clicked() {
+            if ui.add_enabled(ok, egui::Button::new(i18n::t("arrange.dist_v"))).clicked() {
                 self.distribute(false);
             }
         });
@@ -329,17 +339,17 @@ impl App {
 
     /// Toolbar controls: Array… and the snap-to-grid toggle.
     pub(super) fn arrange_toolbar(&mut self, ui: &mut egui::Ui) {
-        if ui.add_enabled(!self.sel.is_empty(), egui::Button::new("▦")).on_hover_text("Array… (grid / circular copies)").clicked() {
+        if ui.add_enabled(!self.sel.is_empty(), egui::Button::new("▦")).on_hover_text(i18n::t("arrange.toolbar_array_tip")).clicked() {
             self.open_array();
         }
-        if ui.button("▣").on_hover_text("Fill empty space with SVG… (copies of one artwork around the design)").clicked() {
+        if ui.button("▣").on_hover_text(i18n::t("arrange.toolbar_fill_tip")).clicked() {
             self.open_fill();
         }
         let s = &mut self.settings;
-        ui.toggle_value(&mut s.snap_grid, "🧲").on_hover_text("Snap to grid while drawing, moving, or scaling (hold Ctrl to snap, Alt to disable)");
+        ui.toggle_value(&mut s.snap_grid, "🧲").on_hover_text(i18n::t("settings.snap_grid_tip"));
         if s.snap_grid {
             ui.add(egui::DragValue::new(&mut s.snap_size).speed(0.1).range(0.01..=100.0).max_decimals(2).suffix(" mm"))
-                .on_hover_text("Snap grid size");
+                .on_hover_text(i18n::t("settings.snap_size"));
         }
     }
 

@@ -17,7 +17,7 @@ use std::collections::HashSet;
 use std::path::{Path, PathBuf};
 
 use rigelcut::{
-    arrange, device, discover, dxf, gcode, geom, import, jobgen, joblog, machine, machine_state,
+    arrange, device, discover, dxf, gcode, geom, i18n, import, jobgen, joblog, machine, machine_state,
     materials, model, nest, preview_png, pulse, resume, svg_export, testgen, updater, viewcache, weld,
 };
 

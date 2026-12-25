@@ -20,6 +20,7 @@ use eframe::egui::{self, Color32, RichText};
 
 use super::{short_port, App};
 use crate::device::{DevCmd, LogKind};
+use crate::i18n;
 use crate::machine::{self, MachineConfig, Probe, Proposal, Source, Step};
 use crate::model::Settings;
 
@@ -173,17 +174,19 @@ impl App {
         let mut apply = false;
         let mut skip = false;
         let mut open = true;
-        egui::Window::new("Machine setup")
+        egui::Window::new(i18n::t("dialog.machine_setup"))
+            .id(egui::Id::unique("machine_setup"))
             .open(&mut open)
             .collapsible(false)
             .resizable(false)
             .anchor(egui::Align2::CENTER_CENTER, [0.0, 0.0])
             .show(ctx, |ui| {
-                ui.heading("Set up this machine");
+                ui.heading(i18n::t("probe.heading"));
+                let sp = short_port(&st.port);
                 if st.manual {
-                    ui.label(format!("Reading the parameters of {}.", short_port(&st.port)));
+                    ui.label(i18n::tf("probe.reading_port", &[("port", &sp)]));
                 } else {
-                    ui.label(format!("First connection to {}.", short_port(&st.port)));
+                    ui.label(i18n::tf("probe.first_connection", &[("port", &sp)]));
                 }
                 if let Some(c) = &st.cfg {
                     let name = [c.name.as_deref(), c.board.as_deref(), c.firmware.as_deref()].into_iter().flatten().collect::<Vec<_>>().join(" — ");
@@ -195,18 +198,18 @@ impl App {
                 ui.horizontal(|ui| match &st.read {
                     ConfigRead::Waiting(_) | ConfigRead::Reading { .. } => {
                         ui.spinner();
-                        ui.label("Asking the controller for its parameters…");
+                        ui.label(i18n::t("probe.asking"));
                     }
                     ConfigRead::Done => {
                         let (src, color) = match st.cfg.as_ref().map(|c| c.source) {
-                            Some(Source::Grbl) => ("GRBL settings ($$)", Color32::from_rgb(0, 150, 0)),
-                            _ => ("controller config", Color32::from_rgb(0, 150, 0)),
+                            Some(Source::Grbl) => (i18n::t("probe.source_grbl"), Color32::from_rgb(0, 150, 0)),
+                            _ => (i18n::t("probe.source_config"), Color32::from_rgb(0, 150, 0)),
                         };
-                        ui.label(RichText::new(format!("✔ Read the {src}. Tick what to apply.")).color(color));
+                        ui.label(RichText::new(i18n::tf("probe.read_ok", &[("source", &src)])).color(color));
                     }
                     ConfigRead::Failed(why) => {
-                        ui.label(RichText::new(format!("⚠ Couldn't read the machine parameters: {why}. Your settings are unchanged.")).color(Color32::from_rgb(220, 120, 0)));
-                        if connected && ui.button("Retry").clicked() {
+                        ui.label(RichText::new(i18n::tf("probe.read_failed", &[("reason", why)])).color(Color32::from_rgb(220, 120, 0)));
+                        if connected && ui.button(i18n::t("probe.retry")).clicked() {
                             st.read = ConfigRead::Waiting(Instant::now());
                         }
                     }
@@ -215,13 +218,13 @@ impl App {
                     ui.add_space(4.0);
                     let source = st.cfg.as_ref().map(|c| c.source).unwrap_or_default();
                     if st.props.is_empty() {
-                        ui.label("The controller reported nothing that changes RigelCut's settings.");
+                        ui.label(i18n::t("probe.no_changes"));
                     } else {
                         egui::Grid::new("probe_props").num_columns(4).striped(true).spacing([14.0, 4.0]).show(ui, |ui| {
-                            ui.strong("Apply");
-                            ui.strong("Setting");
-                            ui.strong("Current");
-                            ui.strong("Detected");
+                            ui.strong(i18n::t("probe.col_apply"));
+                            ui.strong(i18n::t("probe.col_setting"));
+                            ui.strong(i18n::t("probe.col_current"));
+                            ui.strong(i18n::t("probe.col_detected"));
                             ui.end_row();
                             for p in &mut st.props {
                                 let differs = p.differs();
@@ -231,7 +234,7 @@ impl App {
                                 if differs {
                                     ui.label(RichText::new(fmt_value(p.detected, p.param.unit())).strong());
                                 } else {
-                                    ui.weak("✔ same");
+                                    ui.weak(i18n::t("probe.same"));
                                 }
                                 ui.end_row();
                             }
@@ -243,32 +246,32 @@ impl App {
                 }
                 ui.add_space(6.0);
                 egui::Grid::new("setup_grid").num_columns(2).show(ui, |ui| {
-                    ui.label("Frame laser power");
-                    ui.add(egui::Slider::new(&mut st.frame_power, 0.0..=10.0).suffix(" %")).on_hover_text("0 = laser off while framing");
+                    ui.label(i18n::t("settings.frame_power"));
+                    ui.add(egui::Slider::new(&mut st.frame_power, 0.0..=10.0).suffix(" %")).on_hover_text(i18n::t("settings.frame_power_tip"));
                     ui.end_row();
-                    ui.label("Return to origin after job");
+                    ui.label(i18n::t("settings.return_to_origin"));
                     ui.checkbox(&mut st.return_to_origin, "");
                     ui.end_row();
                 });
                 ui.add_space(4.0);
-                ui.weak("Next: click 🏠 Home, then jog a few mm in the Move tab to check the directions.");
+                ui.weak(i18n::t("probe.next_hint"));
                 ui.separator();
                 if st.any_ticked() {
-                    ui.checkbox(&mut st.confirmed, "I confirm the ticked values match my laser").on_hover_text("Required before applying");
+                    ui.checkbox(&mut st.confirmed, i18n::t("probe.confirm")).on_hover_text(i18n::t("probe.confirm_tip"));
                 }
-                ui.checkbox(&mut st.dont_ask, "Don't ask when a new machine is connected").on_hover_text("You can still use File ▸ Machine setup from controller… or Machine settings ▸ Probe machine…");
+                ui.checkbox(&mut st.dont_ask, i18n::t("probe.dont_ask")).on_hover_text(i18n::t("probe.dont_ask_tip"));
                 if settings_load_failed {
                     ui.colored_label(
                         Color32::from_rgb(220, 120, 0),
-                        "Existing settings file could not be loaded; changes apply in memory only until you click Save in Machine settings.",
+                        i18n::t("probe.settings_load_failed"),
                     );
                 }
                 ui.horizontal(|ui| {
-                    let label = if st.any_ticked() { "✔ Apply ticked values" } else { "✔ Save" };
+                    let label = if st.any_ticked() { i18n::t("probe.apply_ticked") } else { i18n::t("probe.save") };
                     if ui.add_enabled(st.can_apply(), egui::Button::new(RichText::new(label).strong())).clicked() {
                         apply = true;
                     }
-                    if ui.button("Skip").on_hover_text("Keep the current settings and don't ask again for this port").clicked() {
+                    if ui.button(i18n::t("probe.skip")).on_hover_text(i18n::t("probe.skip_tip")).clicked() {
                         skip = true;
                     }
                 });
@@ -317,34 +320,34 @@ fn controller_notes(ui: &mut egui::Ui, c: &MachineConfig) {
     match c.source {
         Source::FluidNc => {
             if !c.has_laser {
-                ui.label(RichText::new("⚠ No Laser: section in the config. The laser won't fire until the controller has one.").color(warn));
+                ui.label(RichText::new(i18n::t("probe.warn_no_laser")).color(warn));
             } else if c.s_max.is_none() {
-                ui.label(RichText::new("⚠ No speed_map in the Laser: section. Check Max S value by hand.").color(warn));
+                ui.label(RichText::new(i18n::t("probe.warn_no_speed_map")).color(warn));
             }
         }
         Source::Grbl => {
             if c.laser_mode == Some(false) {
-                ui.label(RichText::new("⚠ Laser mode is off ($32=0). Set $32=1 or the laser stays on during rapid moves.").color(warn));
+                ui.label(RichText::new(i18n::t("probe.warn_laser_mode_off")).color(warn));
             }
         }
         Source::None => {}
     }
     if !c.homing {
-        ui.label(RichText::new("ℹ No homing cycle on X/Y. Set the work origin in the Move tab before jobs."));
+        ui.label(RichText::new(i18n::t("probe.info_no_homing")));
     }
-    let rows: Vec<(&str, String)> = [
-        ("Max rate X", c.max_rate_x.map(|v| fmt_value(v, "mm/min"))),
-        ("Max rate Y", c.max_rate_y.map(|v| fmt_value(v, "mm/min"))),
-        ("Acceleration X", c.accel_x.map(|v| fmt_value(v, "mm/s²"))),
-        ("Acceleration Y", c.accel_y.map(|v| fmt_value(v, "mm/s²"))),
-        ("Laser mode", c.laser_mode.map(|m| if m { "on ($32=1)".to_string() } else { "off ($32=0)".to_string() })),
-        ("Laser PWM", c.laser_pwm_hz.map(|v| format!("{v} Hz"))),
+    let rows: Vec<(String, String)> = [
+        (i18n::t("probe.info.max_rate_x"), c.max_rate_x.map(|v| fmt_value(v, "mm/min"))),
+        (i18n::t("probe.info.max_rate_y"), c.max_rate_y.map(|v| fmt_value(v, "mm/min"))),
+        (i18n::t("probe.info.accel_x"), c.accel_x.map(|v| fmt_value(v, "mm/s²"))),
+        (i18n::t("probe.info.accel_y"), c.accel_y.map(|v| fmt_value(v, "mm/s²"))),
+        (i18n::t("probe.info.laser_mode"), c.laser_mode.map(|m| if m { i18n::t("probe.laser_on") } else { i18n::t("probe.laser_off") })),
+        (i18n::t("probe.info.laser_pwm"), c.laser_pwm_hz.map(|v| format!("{v} Hz"))),
     ]
     .into_iter()
     .filter_map(|(k, v)| Some((k, v?)))
     .collect();
     if !rows.is_empty() {
-        egui::CollapsingHeader::new("Also reported (for information, not saved)").show(ui, |ui| {
+        egui::CollapsingHeader::new(i18n::t("probe.also_reported")).show(ui, |ui| {
             egui::Grid::new("probe_info").num_columns(2).show(ui, |ui| {
                 for (k, v) in rows {
                     ui.label(k);
