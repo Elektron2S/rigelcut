@@ -1,7 +1,8 @@
 use std::cmp::Ordering;
 use std::fs;
+use std::io::{self, ErrorKind};
 use std::path::{Path, PathBuf};
-use std::process::{Command, Stdio};
+use std::process::{Command, Output, Stdio};
 use std::sync::mpsc::{self, Receiver};
 use std::thread;
 use std::time::{SystemTime, UNIX_EPOCH};
@@ -12,6 +13,37 @@ use url::Url;
 pub const VERSION: &str = env!("CARGO_PKG_VERSION");
 pub const REPOSITORY: &str = "https://github.com/Elektron2S/rigelcut";
 const RELEASE_API: &str = "https://api.github.com/repos/Elektron2S/rigelcut/releases/latest";
+const USER_AGENT: &str = concat!("RigelCut/", env!("CARGO_PKG_VERSION"));
+const ACCEPT: &str = "application/vnd.github+json";
+const PYTHON_TRANSFER: &str = r#"
+import sys
+from urllib.parse import urlsplit
+from urllib.request import HTTPSHandler, HTTPRedirectHandler, Request, build_opener
+
+class HTTPSRedirects(HTTPRedirectHandler):
+    def redirect_request(self, req, fp, code, msg, headers, newurl):
+        if urlsplit(newurl).scheme != "https":
+            raise ValueError("Refusing an insecure redirect")
+        return super().redirect_request(req, fp, code, msg, headers, newurl)
+
+url, timeout, agent, accept, limit, dest = sys.argv[1:]
+if urlsplit(url).scheme != "https":
+    raise ValueError("Expected an HTTPS URL")
+headers = {"User-Agent": agent}
+if accept:
+    headers["Accept"] = accept
+with build_opener(HTTPSHandler(), HTTPSRedirects()).open(Request(url, headers=headers), timeout=int(timeout)) as response:
+    if not dest:
+        sys.stdout.buffer.write(response.read())
+    else:
+        remaining = int(limit)
+        with open(dest, "wb") as output:
+            while chunk := response.read(min(65536, remaining + 1)):
+                remaining -= len(chunk)
+                if remaining < 0:
+                    raise ValueError("Installer exceeds its expected size")
+                output.write(chunk)
+"#;
 
 #[derive(Debug, Deserialize)]
 pub struct Release {
@@ -172,39 +204,166 @@ fn parse_release(bytes: &[u8]) -> Result<Release, String> {
     Ok(release)
 }
 
-fn curl(seconds: &str) -> Command {
-    let mut command = Command::new("curl");
-    command.args([
-        "--disable",
-        "-fSLs",
-        "--proto",
-        "=https",
-        "--proto-redir",
-        "=https",
-        "--max-time",
-        seconds,
-        "--user-agent",
-        concat!("RigelCut/", env!("CARGO_PKG_VERSION")),
-    ]);
+fn transfer(
+    url: &str,
+    download: Option<(&Path, u64)>,
+    mut run: impl FnMut(&mut Command) -> io::Result<Output>,
+) -> Result<Vec<u8>, String> {
+    let (seconds, accept) = if download.is_some() {
+        ("300", "")
+    } else {
+        ("15", ACCEPT)
+    };
+    for program in ["curl", "wget", "python3"] {
+        match run_transfer(program, url, download, seconds, accept, &mut run) {
+            Err(error) if error.kind() == ErrorKind::NotFound => continue,
+            Err(error) => return Err(format!("Could not run {program}: {error}")),
+            Ok(output) if output.status.success() => return Ok(output.stdout),
+            Ok(output) => {
+                let stderr = String::from_utf8_lossy(&output.stderr);
+                let detail = if program == "wget" {
+                    stderr
+                        .lines()
+                        .map(str::trim)
+                        .rfind(|line| line.starts_with("HTTP/"))
+                        .unwrap_or("See the release page for a manual download.")
+                } else {
+                    stderr.trim()
+                };
+                return Err(format!(
+                    "GitHub request failed ({program}, {}): {detail}",
+                    output.status
+                ));
+            }
+        }
+    }
+    Err("Could not find curl, wget, or python3. Install one to check for updates.".into())
+}
+
+fn run_transfer(
+    program: &str,
+    url: &str,
+    download: Option<(&Path, u64)>,
+    seconds: &str,
+    accept: &str,
+    run: &mut impl FnMut(&mut Command) -> io::Result<Output>,
+) -> io::Result<Output> {
+    let mut url = url.to_owned();
+    for _ in 0..10 {
+        let output = run(&mut transfer_command(
+            program, &url, download, seconds, accept,
+        ))?;
+        if program != "wget" || output.status.success() {
+            return Ok(output);
+        }
+        let Some(location) = wget_redirect(&output.stderr) else {
+            return Ok(output);
+        };
+        let next = Url::parse(&url)
+            .and_then(|base| base.join(&location))
+            .map_err(|error| io::Error::new(ErrorKind::InvalidData, error))?;
+        if next.scheme() != "https" {
+            return Err(io::Error::new(
+                ErrorKind::InvalidData,
+                "Refusing an insecure redirect",
+            ));
+        }
+        url = next.into();
+    }
+    Err(io::Error::new(ErrorKind::InvalidData, "Too many redirects"))
+}
+
+fn wget_redirect(stderr: &[u8]) -> Option<String> {
+    let stderr = String::from_utf8_lossy(stderr);
+    let response = stderr
+        .lines()
+        .map(str::trim)
+        .rfind(|line| line.starts_with("HTTP/"))?;
+    let status = response.split_whitespace().nth(1)?;
+    if !matches!(status, "301" | "302" | "303" | "307" | "308") {
+        return None;
+    }
+    let (_, headers) = stderr.rsplit_once(response)?;
+    headers.lines().find_map(|line| {
+        let (name, value) = line.trim().split_once(':')?;
+        name.eq_ignore_ascii_case("Location")
+            .then(|| value.trim().to_owned())
+    })
+}
+
+fn transfer_command(
+    program: &str,
+    url: &str,
+    download: Option<(&Path, u64)>,
+    seconds: &str,
+    accept: &str,
+) -> Command {
+    let mut command = Command::new(program);
+    match program {
+        "curl" => {
+            command.args([
+                "--disable",
+                "-fSLs",
+                "--proto",
+                "=https",
+                "--proto-redir",
+                "=https",
+                "--max-time",
+                seconds,
+                "--user-agent",
+                USER_AGENT,
+            ]);
+            if let Some((path, size)) = download {
+                command
+                    .args(["--max-filesize", &size.to_string(), "-o"])
+                    .arg(path);
+            } else {
+                command.args(["--header", &format!("Accept: {accept}")]);
+            }
+            command.args(["--", url]);
+        }
+        "wget" => {
+            command.args([
+                "--no-config",
+                "--server-response",
+                "--max-redirect=0",
+                "--no-verbose",
+                "--tries=1",
+                "--timeout",
+                seconds,
+                "--user-agent",
+                USER_AGENT,
+            ]);
+            if let Some((path, _)) = download {
+                command.arg("-O").arg(path);
+            } else {
+                command.args(["-O", "-", "--header", &format!("Accept: {accept}")]);
+            }
+            command.args(["--", url]);
+        }
+        "python3" => {
+            let (path, size) = download.unwrap_or((Path::new(""), 0));
+            command
+                .args([
+                    "-I",
+                    "-c",
+                    PYTHON_TRANSFER,
+                    url,
+                    seconds,
+                    USER_AGENT,
+                    accept,
+                    &size.to_string(),
+                ])
+                .arg(path);
+        }
+        _ => unreachable!(),
+    }
     #[cfg(windows)]
     {
         use std::os::windows::process::CommandExt;
         command.creation_flags(0x08000000); // CREATE_NO_WINDOW
     }
     command
-}
-
-fn curl_output(command: &mut Command) -> Result<Vec<u8>, String> {
-    let output = command
-        .output()
-        .map_err(|error| format!("Could not run curl: {error}"))?;
-    if !output.status.success() {
-        return Err(format!(
-            "GitHub request failed: {}",
-            String::from_utf8_lossy(&output.stderr).trim()
-        ));
-    }
-    Ok(output.stdout)
 }
 
 fn worker<T: Send + 'static>(
@@ -224,11 +383,7 @@ pub fn check_for_updates(
 ) -> Receiver<Result<Update, String>> {
     worker(
         || {
-            let data = curl_output(curl("15").args([
-                "--header",
-                "Accept: application/vnd.github+json",
-                RELEASE_API,
-            ]))?;
+            let data = transfer(RELEASE_API, None, Command::output)?;
             let release = parse_release(&data)?;
             if is_newer_version(VERSION, &release.tag_name)? {
                 Ok(Update::Available(release))
@@ -297,11 +452,10 @@ pub fn download_update(
 }
 
 fn download_installer(asset: &Asset, path: &Path) -> Result<(), String> {
-    curl_output(
-        curl("300")
-            .args(["--max-filesize", &asset.size.to_string(), "-o"])
-            .arg(path)
-            .args(["--", &asset.browser_download_url]),
+    transfer(
+        &asset.browser_download_url,
+        Some((path, asset.size)),
+        Command::output,
     )?;
     let size = fs::metadata(path)
         .map_err(|error| format!("Could not read the downloaded installer: {error}"))?
@@ -388,6 +542,119 @@ fn linux_installer_frontend() -> bool {
 mod tests {
     use super::*;
     use serde_json::json;
+
+    fn exit_status(code: i32) -> std::process::ExitStatus {
+        #[cfg(unix)]
+        {
+            use std::os::unix::process::ExitStatusExt;
+            std::process::ExitStatus::from_raw(code << 8)
+        }
+        #[cfg(windows)]
+        {
+            use std::os::windows::process::ExitStatusExt;
+            std::process::ExitStatus::from_raw(code as u32)
+        }
+    }
+
+    #[test]
+    fn uses_the_first_installed_transfer_client_for_checks_and_downloads() {
+        let path = Path::new("an installer with spaces.run");
+        for download in [None, Some((path, 123))] {
+            let url = if download.is_some() {
+                REPOSITORY
+            } else {
+                RELEASE_API
+            };
+            let programs = ["curl", "wget", "python3"];
+            for available in 0..programs.len() {
+                let mut seen = Vec::new();
+                let result = transfer(url, download, |command| {
+                    let program = command.get_program().to_str().unwrap();
+                    seen.push(program.to_owned());
+                    if program != programs[available] {
+                        return Err(ErrorKind::NotFound.into());
+                    }
+                    let args: Vec<_> = command.get_args().collect();
+                    assert!(args.contains(&std::ffi::OsStr::new(url)));
+                    assert!(args.contains(&std::ffi::OsStr::new(USER_AGENT)));
+                    if let Some((path, _)) = download {
+                        assert!(args.contains(&path.as_os_str()));
+                    } else if program == "python3" {
+                        assert!(args.contains(&std::ffi::OsStr::new(ACCEPT)));
+                    } else {
+                        assert!(args.contains(&std::ffi::OsStr::new(&format!("Accept: {ACCEPT}"))));
+                    }
+                    Ok(Output {
+                        status: exit_status(0),
+                        stdout: b"response".to_vec(),
+                        stderr: vec![],
+                    })
+                });
+                assert_eq!(result.unwrap(), b"response");
+                assert_eq!(seen, programs[..=available]);
+            }
+        }
+    }
+
+    #[test]
+    fn does_not_fall_back_after_a_request_or_permission_failure() {
+        let error = transfer(RELEASE_API, None, |command| {
+            assert_eq!(command.get_program(), "curl");
+            Ok(Output {
+                status: exit_status(22),
+                stdout: vec![],
+                stderr: b"HTTP 403".to_vec(),
+            })
+        })
+        .unwrap_err();
+        assert!(error.contains("HTTP 403"));
+        let error = transfer(RELEASE_API, None, |command| {
+            assert_eq!(command.get_program(), "curl");
+            Err(ErrorKind::PermissionDenied.into())
+        })
+        .unwrap_err();
+        assert!(error.contains("Could not run curl"));
+        assert!(
+            transfer(RELEASE_API, None, |_| Err(ErrorKind::NotFound.into()))
+                .unwrap_err()
+                .contains("Could not find curl, wget, or python3")
+        );
+    }
+
+    #[test]
+    fn wget_only_follows_https_redirects() {
+        for (location, allowed) in [("/installer", true), ("http://example.com/file", false)] {
+            let mut requests = 0;
+            let result = transfer(
+                RELEASE_API,
+                Some((Path::new("update.run"), 123)),
+                |command| {
+                    if command.get_program() == "curl" {
+                        return Err(ErrorKind::NotFound.into());
+                    }
+                    assert_eq!(command.get_program(), "wget");
+                    requests += 1;
+                    if requests == 1 {
+                        return Ok(Output {
+                        status: exit_status(8), stdout: vec![],
+                        stderr: format!("  HTTP/1.1 302 Found\n  Location: {location}\n0 redirections exceeded.").into_bytes(),
+                    });
+                    }
+                    assert_eq!(
+                        command.get_args().last().unwrap(),
+                        "https://api.github.com/installer"
+                    );
+                    Ok(Output {
+                        status: exit_status(0),
+                        stdout: vec![],
+                        stderr: vec![],
+                    })
+                },
+            );
+            assert_eq!(result.is_ok(), allowed);
+            assert_eq!(requests, if allowed { 2 } else { 1 });
+        }
+    }
 
     #[test]
     fn semver_orders_core_and_prerelease_versions() {
