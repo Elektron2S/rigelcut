@@ -1,4 +1,4 @@
-use eframe::egui::{self, Align2, Color32, FontId, Painter, Pos2, Rect, RichText, Sense, Shape, Stroke, StrokeKind, pos2, vec2};
+use eframe::egui::{self, Align2, Color32, FontId, Painter, Pos2, Rect, RichText, Sense, Shape, Stroke, StrokeKind, Vec2, pos2, vec2};
 
 use super::App;
 use crate::pulse;
@@ -136,6 +136,7 @@ pub(super) struct AlignState {
     step: Step,
     side_offset: Option<usize>,
     central_offset: Option<usize>,
+    correction_started_at: f64,
 }
 
 impl AlignState {
@@ -179,6 +180,32 @@ impl Turn {
             Self::Tighten => 1.0,
             Self::Loosen => -1.0,
         }
+    }
+}
+
+#[derive(Clone, Copy)]
+struct CorrectionFrame {
+    progress: f32,
+}
+
+impl CorrectionFrame {
+    const MOTION_SECS: f64 = 1.6;
+    const CYCLE_SECS: f64 = 2.55;
+    const ALIGNED: Self = Self { progress: 1.0 };
+
+    fn at(elapsed: f64) -> Self {
+        let t = (elapsed.max(0.0).rem_euclid(Self::CYCLE_SECS) / Self::MOTION_SECS).min(1.0) as f32;
+        Self {
+            progress: t * t * (3.0 - 2.0 * t),
+        }
+    }
+
+    fn dot(self, start: Vec2) -> Vec2 {
+        start * (1.0 - self.progress)
+    }
+
+    fn aligned(self) -> bool {
+        self.progress == 1.0
     }
 }
 
@@ -298,7 +325,7 @@ impl App {
                         self.guided_pulse_ui(ui);
                         ui.separator();
                         ui.label("Where did the second mark land relative to the first?");
-                        adjustment_ui(ui, Mirror::Side, &mut align.side_offset);
+                        adjustment_ui(ui, Mirror::Side, &mut align.side_offset, &mut align.correction_started_at);
                     }
                     Step::CentralPulse => {
                         ui.label("Confirm the side mirror is aligned first. Place masking tape over the laser head exit (nozzle), then fire a test pulse.");
@@ -307,7 +334,7 @@ impl App {
                     }
                     Step::CentralAdjust => {
                         ui.label("Where did the mark land relative to the center of the nozzle?");
-                        adjustment_ui(ui, Mirror::Central, &mut align.central_offset);
+                        adjustment_ui(ui, Mirror::Central, &mut align.central_offset, &mut align.correction_started_at);
                         ui.label("After adjusting, place fresh tape over the nozzle and fire again to verify. Remove the tape when you're done.");
                         align.record_central_verification(self.guided_pulse_ui(ui));
                     }
@@ -528,8 +555,9 @@ fn path_point(nodes: &[Pos2; 6], phase: f32) -> Pos2 {
     nodes[5]
 }
 
-fn adjustment_ui(ui: &mut egui::Ui, mirror: Mirror, selection: &mut Option<usize>) {
+fn adjustment_ui(ui: &mut egui::Ui, mirror: Mirror, selection: &mut Option<usize>, started_at: &mut f64) {
     let offsets = mirror.offsets();
+    let time = ui.ctx().input(|i| i.time);
     let available = ui.available_width();
     let spacing = ui.spacing().item_spacing.x;
     let columns = ((available + spacing) / (126.0 + spacing)).floor().clamp(1.0, 3.0) as usize;
@@ -543,6 +571,7 @@ fn adjustment_ui(ui: &mut egui::Ui, mirror: Mirror, selection: &mut Option<usize
                 let index = row * columns + col;
                 if offset_card(ui, width, *offset, mirror, *selection == Some(index)) {
                     *selection = Some(index);
+                    *started_at = time;
                 }
             }
         });
@@ -554,7 +583,7 @@ fn adjustment_ui(ui: &mut egui::Ui, mirror: Mirror, selection: &mut Option<usize
         ui.weak("Select the tile that matches your tape.");
     }
     ui.weak("Screw layout (schematic)");
-    screw_diagram(ui, mirror, selected.and_then(|offset| offset.adjustment));
+    adjustment_diagrams(ui, mirror, selected, time - *started_at);
     ui.horizontal_wrapped(|ui| {
         let dark = ui.visuals().dark_mode;
         ui.colored_label(Turn::Tighten.color(dark), "+ Tighten (clockwise)");
@@ -606,6 +635,11 @@ fn tape_target(painter: &Painter, visuals: &egui::Visuals, center: Pos2, offset:
     let radius = 19.0;
     let mark = offset.mark_position(center, radius);
     let laser = laser_color(visuals.dark_mode);
+    target_face(painter, visuals, center, radius, mirror);
+    target_mark(painter, laser, mark, mirror);
+}
+
+fn target_face(painter: &Painter, visuals: &egui::Visuals, center: Pos2, radius: f32, mirror: Mirror) {
     painter.circle(
         center,
         radius,
@@ -625,6 +659,11 @@ fn tape_target(painter: &Painter, visuals: &egui::Visuals, center: Pos2, offset:
             Color32::from_rgb(50, 58, 76)
         };
         painter.circle_filled(center, 2.5, near);
+    }
+}
+
+fn target_mark(painter: &Painter, laser: Color32, mark: Pos2, mirror: Mirror) {
+    if mirror == Mirror::Side {
         painter.circle_stroke(mark, 4.0, Stroke::new(2.0, laser));
     } else {
         painter.circle_filled(mark, 6.0, laser.gamma_multiply(0.22));
@@ -632,14 +671,102 @@ fn tape_target(painter: &Painter, visuals: &egui::Visuals, center: Pos2, offset:
     }
 }
 
-fn screw_diagram(ui: &mut egui::Ui, mirror: Mirror, adjustment: Option<(Turn, &[usize])>) {
-    let (response, painter) = ui.allocate_painter(vec2(ui.available_width(), 132.0), Sense::hover());
+fn adjustment_diagrams(ui: &mut egui::Ui, mirror: Mirror, offset: Option<&Offset>, elapsed: f64) {
+    let width = ui.available_width();
+    let stacked = offset.is_some() && width < 456.0;
+    let height = if stacked { 272.0 } else { 132.0 };
+    let (response, painter) = ui.allocate_painter(vec2(width, height), Sense::hover());
     let bounds = response.rect;
     if !ui.is_rect_visible(bounds) {
         return;
     }
-    let r = Rect::from_center_size(bounds.center(), vec2(bounds.width().min(420.0), bounds.height()));
+    let adjustment = offset.and_then(|offset| offset.adjustment);
+    let frame = if adjustment.is_some() {
+        ui.ctx().request_repaint();
+        CorrectionFrame::at(elapsed)
+    } else {
+        CorrectionFrame::ALIGNED
+    };
+
+    let mount_width = if offset.is_some() && !stacked { width - 146.0 } else { width }.min(420.0);
+    let mount_origin = if offset.is_some() && !stacked {
+        bounds.left_top() + vec2((width - mount_width - 146.0) * 0.5, 0.0)
+    } else {
+        pos2(bounds.center().x - mount_width * 0.5, bounds.top())
+    };
+    let mount = Rect::from_min_size(mount_origin, vec2(mount_width, 132.0));
     let v = ui.visuals();
+    screw_diagram(&painter, v, mount, mirror, adjustment, frame);
+    if let Some(offset) = offset {
+        let preview_width = width.min(138.0);
+        let preview_origin = if stacked {
+            pos2(bounds.center().x - preview_width * 0.5, mount.bottom() + 8.0)
+        } else {
+            mount.right_top() + vec2(8.0, 0.0)
+        };
+        let preview = Rect::from_min_size(preview_origin, vec2(preview_width, 132.0));
+        result_preview(&painter, v, preview, mirror, offset, frame);
+    }
+}
+
+fn result_preview(painter: &Painter, v: &egui::Visuals, rect: Rect, mirror: Mirror, offset: &Offset, frame: CorrectionFrame) {
+    let font = FontId::proportional(12.0);
+    let laser = laser_color(v.dark_mode);
+    let aligned = Turn::Tighten.color(v.dark_mode);
+    painter.rect(rect, 9.0, v.extreme_bg_color, v.window_stroke, StrokeKind::Inside);
+    painter.text(
+        rect.center_top() + vec2(0.0, 10.0),
+        Align2::CENTER_TOP,
+        "Result preview",
+        font.clone(),
+        v.text_color(),
+    );
+
+    let center = rect.center() - vec2(0.0, 2.0);
+    let radius = (rect.width() * 0.24).min(30.0);
+    target_face(painter, v, center, radius, mirror);
+    let start = offset.mark_position(center, radius);
+    let displacement = start - center;
+    if displacement != Vec2::ZERO {
+        let inward = -displacement.normalized();
+        painter.circle_stroke(start, 4.0, Stroke::new(1.0, laser.gamma_multiply(0.40)));
+        painter.arrow(
+            start + inward * 5.0,
+            inward * (displacement.length() - 9.0).max(0.0),
+            Stroke::new(1.0, v.weak_text_color().gamma_multiply(0.55)),
+        );
+    }
+    if frame.aligned() {
+        painter.circle_stroke(center, radius, Stroke::new(1.5, aligned));
+        painter.circle_filled(center, 8.0, aligned.gamma_multiply(0.16));
+    }
+    let dot = center + frame.dot(displacement);
+    painter.circle_filled(dot, 7.0, laser.gamma_multiply(0.23));
+    target_mark(painter, laser, dot, mirror);
+
+    let (label, color) = if frame.aligned() {
+        (if mirror == Mirror::Side { "Marks overlap" } else { "Dot centered" }, aligned)
+    } else {
+        ("Toward center", v.weak_text_color())
+    };
+    painter.text(rect.center_bottom() - vec2(0.0, 20.0), Align2::CENTER_BOTTOM, label, font, color);
+    painter.text(
+        rect.center_bottom() - vec2(0.0, 7.0),
+        Align2::CENTER_BOTTOM,
+        "Illustration only",
+        FontId::proportional(10.0),
+        v.weak_text_color(),
+    );
+}
+
+fn screw_diagram(
+    painter: &Painter,
+    v: &egui::Visuals,
+    r: Rect,
+    mirror: Mirror,
+    adjustment: Option<(Turn, &[usize])>,
+    frame: CorrectionFrame,
+) {
     let metal = v.widgets.inactive.bg_fill;
     let edge = v.window_stroke;
     painter.rect(r, 12.0, metal, edge, StrokeKind::Inside);
@@ -648,12 +775,8 @@ fn screw_diagram(ui: &mut egui::Ui, mirror: Mirror, adjustment: Option<(Turn, &[
     let aperture = pos2(r.center().x, r.top() + if mirror == Mirror::Side { 55.0 } else { 66.0 });
     painter.circle(aperture, 25.0, v.extreme_bg_color, Stroke::new(2.0, v.weak_text_color()));
     painter.circle_stroke(aperture, 19.0, edge);
-    crosshairs(&painter, aperture, 17.0, edge);
+    crosshairs(painter, aperture, 17.0, edge);
 
-    let time = adjustment.map(|_| {
-        ui.ctx().request_repaint();
-        ui.ctx().input(|i| i.time)
-    });
     for (i, (&label, (x, y))) in mirror.screws().iter().zip(mirror.screw_positions()).enumerate() {
         let center = pos2(r.left() + x * r.width(), r.top() + y);
         let turn = adjustment.and_then(|(turn, screws)| screws.contains(&i).then_some(turn));
@@ -668,8 +791,8 @@ fn screw_diagram(ui: &mut egui::Ui, mirror: Mirror, adjustment: Option<(Turn, &[
             })
             .collect();
         painter.add(Shape::convex_polygon(socket, v.extreme_bg_color, Stroke::new(1.1, color)));
-        if let (Some(turn), Some(time)) = (turn, time) {
-            screw_rotation_arrow(&painter, center, turn, color, time + i as f64 * 0.18);
+        if let Some(turn) = turn {
+            screw_rotation_arrow(painter, center, turn, color, frame.progress, i);
             painter.text(center, Align2::CENTER_CENTER, turn.symbol(), FontId::proportional(10.0), color);
         }
         let label_below = match mirror {
@@ -699,9 +822,9 @@ fn screw_diagram(ui: &mut egui::Ui, mirror: Mirror, adjustment: Option<(Turn, &[
     painter.text(front, front_anchor, "Front", FontId::proportional(11.0), v.weak_text_color());
 }
 
-fn screw_rotation_arrow(painter: &Painter, center: Pos2, turn: Turn, color: Color32, time: f64) {
+fn screw_rotation_arrow(painter: &Painter, center: Pos2, turn: Turn, color: Color32, progress: f32, index: usize) {
     let direction = turn.direction();
-    let tip_angle = (time * 0.63).rem_euclid(1.0) as f32 * std::f32::consts::TAU * direction;
+    let tip_angle = -1.2 + (progress * std::f32::consts::FRAC_PI_2 + index as f32 * 0.32) * direction;
     let arc = (0..=16)
         .map(|i| {
             let angle = tip_angle - direction * (16 - i) as f32 / 16.0 * 2.0;
@@ -722,6 +845,27 @@ fn screw_rotation_arrow(painter: &Painter, center: Pos2, turn: Turn, color: Colo
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn correction_dot_reaches_center_then_holds_before_the_next_cycle() {
+        let offset = vec2(-16.0, 12.0);
+        let start = CorrectionFrame::at(0.0);
+        assert_eq!(start.dot(offset), offset);
+        assert!(!start.aligned());
+
+        let halfway = CorrectionFrame::at(CorrectionFrame::MOTION_SECS * 0.5);
+        assert_eq!(halfway.dot(offset), offset * 0.5);
+        assert!(!halfway.aligned());
+        for elapsed in [CorrectionFrame::MOTION_SECS, 2.0] {
+            let frame = CorrectionFrame::at(elapsed);
+            assert_eq!(frame.dot(offset), Vec2::ZERO);
+            assert!(frame.aligned());
+        }
+
+        assert_eq!(CorrectionFrame::at(CorrectionFrame::CYCLE_SECS).dot(offset), offset);
+        assert_eq!(CorrectionFrame::ALIGNED.dot(Vec2::ZERO), Vec2::ZERO);
+        assert!(CorrectionFrame::ALIGNED.aligned());
+    }
 
     #[test]
     fn beam_path_focus_follows_the_alignment_step() {
@@ -841,6 +985,7 @@ mod tests {
             step: Step::SideFar,
             side_offset: Some(0),
             central_offset: Some(1),
+            ..AlignState::default()
         };
         state.retest_side();
         assert_eq!(state.step, Step::SideNear);
@@ -854,6 +999,7 @@ mod tests {
             step: Step::CentralAdjust,
             side_offset: Some(0),
             central_offset: Some(1),
+            ..AlignState::default()
         };
         state.record_central_verification(false);
         let offset = selected_offset(state.central_offset, &CENTRAL_OFFSETS).unwrap();
