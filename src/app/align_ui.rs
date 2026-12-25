@@ -50,10 +50,10 @@ impl Step {
 
     fn window_height(self) -> f32 {
         match self {
-            Self::Preparation => 330.0,
-            Self::SideNear | Self::CentralPulse => 380.0,
-            Self::SideFar => 800.0,
-            Self::CentralAdjust => 710.0,
+            Self::Preparation => 380.0,
+            Self::SideNear | Self::CentralPulse => 430.0,
+            Self::SideFar => 850.0,
+            Self::CentralAdjust => 760.0,
         }
     }
 }
@@ -74,8 +74,17 @@ enum BeamSegment {
 }
 
 impl BeamSegment {
-    const ALL: [Self; 4] = [Self::Tube, Self::Return, Self::Gantry, Self::Nozzle];
+    const PATH: [Self; 5] = [Self::Tube, Self::Return, Self::Gantry, Self::Nozzle, Self::Nozzle];
 }
+
+const BEAM_PATH: [[f32; 3]; 6] = [
+    [7.65, 0.0, 1.85],
+    [0.0, 0.0, 1.85],
+    [0.0, 3.0, 1.85],
+    [4.85, 3.0, 1.85],
+    [4.85, 3.0, 0.85],
+    [4.85, 3.0, 0.0],
+];
 
 impl BeamFocus {
     fn highlights(self, mirror: Mirror) -> bool {
@@ -111,6 +120,13 @@ impl Mirror {
         match self {
             Self::Side => &SIDE_SCREWS,
             Self::Central => &CENTRAL_SCREWS,
+        }
+    }
+
+    fn screw_positions(self) -> [(f32, f32); 3] {
+        match self {
+            Self::Side => [(0.26, 38.0), (0.74, 38.0), (0.50, 96.0)],
+            Self::Central => [(0.26, 37.0), (0.26, 95.0), (0.74, 66.0)],
         }
     }
 }
@@ -155,6 +171,13 @@ impl Turn {
         match self {
             Self::Tighten => "+",
             Self::Loosen => "−",
+        }
+    }
+
+    fn direction(self) -> f32 {
+        match self {
+            Self::Tighten => 1.0,
+            Self::Loosen => -1.0,
         }
     }
 }
@@ -361,92 +384,148 @@ fn laser_color(dark_mode: bool) -> Color32 {
 }
 
 fn beam_path_ui(ui: &mut egui::Ui, focus: BeamFocus) {
-    let (response, painter) = ui.allocate_painter(vec2(ui.available_width(), 116.0), Sense::hover());
+    let (response, painter) = ui.allocate_painter(vec2(ui.available_width(), 166.0), Sense::hover());
     let r = response.rect;
+    if !ui.is_rect_visible(r) {
+        return;
+    }
     let v = ui.visuals();
     let laser = laser_color(v.dark_mode);
-    let outline = v.widgets.noninteractive.bg_stroke;
-    painter.rect(r, 8.0, v.extreme_bg_color, outline, StrokeKind::Inside);
+    let edge = v.widgets.noninteractive.bg_stroke;
+    let hardware = v.widgets.inactive.bg_fill;
+    painter.rect(r, 8.0, v.extreme_bg_color, edge, StrokeKind::Inside);
 
-    let x = |fraction| r.left() + r.width() * fraction;
-    let y = |offset| r.top() + offset;
-    let tube = Rect::from_center_size(pos2(x(0.17), y(34.0)), vec2((r.width() * 0.22).min(112.0), 13.0));
-    let nodes = [
-        tube.right_center(),
-        pos2(x(0.40), y(34.0)),
-        pos2(x(0.40), y(70.0)),
-        pos2(x(0.72), y(70.0)),
-        pos2(x(0.72), y(99.0)),
-    ];
+    let project = |world| beam_projection(r, world);
+    let bed = [[-0.55, -0.45, 0.0], [7.9, -0.45, 0.0], [7.9, 3.9, 0.0], [-0.55, 3.9, 0.0]].map(project);
+    painter.add(Shape::convex_polygon(bed.map(|p| p + vec2(0.0, 5.0)).to_vec(), hardware, edge));
+    painter.add(Shape::convex_polygon(bed.to_vec(), v.window_fill, edge));
+    for x in 0..8 {
+        let x = x as f32;
+        painter.line_segment([project([x, -0.45, 0.0]), project([x, 3.9, 0.0])], edge);
+    }
+    for y in 0..4 {
+        let y = y as f32;
+        painter.line_segment([project([-0.55, y, 0.0]), project([7.9, y, 0.0])], edge);
+    }
 
-    for (points, segment) in nodes.windows(2).zip(BeamSegment::ALL) {
+    let [mx, my, mz] = BEAM_PATH[5];
+    let material = [
+        [mx - 0.8, my - 0.42, mz],
+        [mx + 0.8, my - 0.42, mz],
+        [mx + 0.8, my + 0.42, mz],
+        [mx - 0.8, my + 0.42, mz],
+    ]
+    .map(project);
+    painter.add(Shape::convex_polygon(
+        material.to_vec(),
+        hardware,
+        Stroke::new(1.0, v.weak_text_color()),
+    ));
+
+    let nodes = BEAM_PATH.map(project);
+    let tube = [project([5.35, 0.0, 1.85]), project([7.82, 0.0, 1.85])];
+    let gantry_end = project([7.9, 3.0, 1.85]);
+    painter.line_segment([nodes[2], gantry_end], Stroke::new(8.0, hardware));
+    painter.line_segment([nodes[2], gantry_end], Stroke::new(1.0, edge.color));
+    painter.line_segment(tube, Stroke::new(15.0, v.weak_text_color()));
+    painter.line_segment(tube, Stroke::new(12.0, hardware));
+    for end in tube {
+        painter.circle(end, 6.5, hardware, Stroke::new(1.0, v.weak_text_color()));
+    }
+    painter.rect(
+        Rect::from_center_size(nodes[3] + vec2(0.0, 5.0), vec2(19.0, 24.0)),
+        3.0,
+        hardware,
+        edge,
+        StrokeKind::Inside,
+    );
+    painter.circle_filled(nodes[5], 5.5, laser.gamma_multiply(0.26));
+
+    for (points, segment) in nodes.windows(2).zip(BeamSegment::PATH) {
         let active = focus.highlights_segment(segment);
         let color = if active { laser } else { laser.gamma_multiply(0.68) };
         if active {
             painter.line_segment([points[0], points[1]], Stroke::new(8.0, laser.gamma_multiply(0.20)));
         }
-        let stroke = Stroke::new(if active { 2.5 } else { 1.5 }, color);
-        painter.line_segment([points[0], points[1]], stroke);
-        let tip = points[0].lerp(points[1], 0.70);
-        let direction = (points[1] - points[0]).normalized();
-        let tail = tip - direction * 6.0;
-        let wing = direction.rot90() * 3.0;
-        painter.line(vec![tail - wing, tip, tail + wing], stroke);
+        painter.line_segment([points[0], points[1]], Stroke::new(if active { 2.5 } else { 1.5 }, color));
     }
 
-    painter.rect(
-        tube,
-        6.0,
-        v.widgets.inactive.bg_fill,
-        v.widgets.inactive.fg_stroke,
-        StrokeKind::Inside,
-    );
-    painter.line_segment([tube.left_center() + vec2(5.0, 0.0), tube.right_center()], Stroke::new(1.5, laser));
     let font = FontId::proportional(12.0);
     painter.text(
-        pos2(tube.center().x, y(16.0)),
-        Align2::CENTER_CENTER,
+        tube[0].lerp(tube[1], 0.5) - vec2(0.0, 12.0),
+        Align2::CENTER_BOTTOM,
         "Laser tube",
         font.clone(),
         v.text_color(),
     );
-    for (i, (node, label, mirror)) in [
-        (nodes[1], "Mirror 1", None),
-        (nodes[2], "Mirror 2 · Side", Some(Mirror::Side)),
-        (nodes[3], "Mirror 3 · Central", Some(Mirror::Central)),
-    ]
-    .into_iter()
-    .enumerate()
-    {
+    for (node, label, mirror, label_offset, anchor, tilt) in [
+        (nodes[1], "Mirror 1", None, vec2(0.0, -11.0), Align2::CENTER_BOTTOM, -4.0),
+        (
+            nodes[2],
+            "Mirror 2 · Side",
+            Some(Mirror::Side),
+            vec2(0.0, 11.0),
+            Align2::CENTER_TOP,
+            4.0,
+        ),
+        (
+            nodes[3],
+            "Mirror 3 · Central",
+            Some(Mirror::Central),
+            vec2(6.0, -13.0),
+            Align2::LEFT_BOTTOM,
+            -4.0,
+        ),
+    ] {
         let active = mirror.is_some_and(|mirror| focus.highlights(mirror));
         let color = if active { laser } else { v.weak_text_color() };
         if active {
             painter.circle_filled(node, 12.0, laser.gamma_multiply(0.24));
         }
-        painter.circle_filled(node, 7.0, v.extreme_bg_color);
-        let tilt = if i == 1 { 4.0 } else { -4.0 };
+        painter.circle(node, 7.0, v.extreme_bg_color, Stroke::new(1.0, color));
         painter.line_segment([node + vec2(-5.0, -tilt), node + vec2(5.0, tilt)], Stroke::new(3.0, color));
-        let (dx, anchor) = if i == 1 {
-            (-14.0, Align2::RIGHT_CENTER)
-        } else {
-            (14.0, Align2::LEFT_CENTER)
-        };
         painter.text(
-            node + vec2(dx, 0.0),
+            node + label_offset,
             anchor,
             label,
             font.clone(),
             if active { laser } else { v.text_color() },
         );
     }
-    painter.rect_filled(Rect::from_center_size(nodes[4], vec2(17.0, 5.0)), 2.0, v.weak_text_color());
-    painter.text(
-        nodes[4] - vec2(15.0, 0.0),
-        Align2::RIGHT_CENTER,
-        "Lens / nozzle",
-        font,
-        v.text_color(),
-    );
+    painter.rect_filled(Rect::from_center_size(nodes[4], vec2(16.0, 5.0)), 2.0, v.weak_text_color());
+    for (node, label, offset) in [(nodes[4], "Lens", vec2(13.0, -1.0)), (nodes[5], "Material", vec2(14.0, 7.0))] {
+        painter.text(node + offset, Align2::LEFT_CENTER, label, font.clone(), v.text_color());
+    }
+
+    let time = ui.ctx().input(|i| i.time);
+    let phase = (time * 0.42).rem_euclid(1.0) as f32;
+    for i in 0..6 {
+        let dot = path_point(&nodes, phase + i as f32 / 6.0);
+        painter.circle_filled(dot, 8.0, laser.gamma_multiply(0.15));
+        painter.circle_filled(dot, 5.0, laser.gamma_multiply(0.38));
+        painter.circle_filled(dot, 2.4, laser);
+        painter.circle_filled(dot, 1.15, Color32::from_rgb(255, 237, 213));
+    }
+    ui.ctx().request_repaint();
+}
+
+fn beam_projection(r: Rect, [x, y, z]: [f32; 3]) -> Pos2 {
+    pos2(
+        r.left() + r.width() * (0.30 + x * 0.070 - y * 0.048),
+        r.top() + 78.0 + x * 4.4 + y * 10.0 - z * 24.0,
+    )
+}
+
+fn path_point(nodes: &[Pos2; 6], phase: f32) -> Pos2 {
+    let lengths: [f32; 5] = std::array::from_fn(|i| nodes[i].distance(nodes[i + 1]));
+    let mut distance = phase.rem_euclid(1.0) * lengths.iter().sum::<f32>();
+    for (i, length) in lengths.into_iter().enumerate() {
+        if distance < length {
+            return nodes[i].lerp(nodes[i + 1], distance / length);
+        }
+        distance -= length;
+    }
+    nodes[5]
 }
 
 fn adjustment_ui(ui: &mut egui::Ui, mirror: Mirror, selection: &mut Option<usize>) {
@@ -475,7 +554,7 @@ fn adjustment_ui(ui: &mut egui::Ui, mirror: Mirror, selection: &mut Option<usize
         ui.weak("Select the tile that matches your tape.");
     }
     ui.weak("Screw layout (schematic)");
-    screw_diagram(ui, mirror.screws(), selected.and_then(|offset| offset.adjustment));
+    screw_diagram(ui, mirror, selected.and_then(|offset| offset.adjustment));
     ui.horizontal_wrapped(|ui| {
         let dark = ui.visuals().dark_mode;
         ui.colored_label(Turn::Tighten.color(dark), "+ Tighten (clockwise)");
@@ -553,9 +632,12 @@ fn tape_target(painter: &Painter, visuals: &egui::Visuals, center: Pos2, offset:
     }
 }
 
-fn screw_diagram(ui: &mut egui::Ui, screws: &[&str; 3], adjustment: Option<(Turn, &[usize])>) {
+fn screw_diagram(ui: &mut egui::Ui, mirror: Mirror, adjustment: Option<(Turn, &[usize])>) {
     let (response, painter) = ui.allocate_painter(vec2(ui.available_width(), 132.0), Sense::hover());
     let bounds = response.rect;
+    if !ui.is_rect_visible(bounds) {
+        return;
+    }
     let r = Rect::from_center_size(bounds.center(), vec2(bounds.width().min(420.0), bounds.height()));
     let v = ui.visuals();
     let metal = v.widgets.inactive.bg_fill;
@@ -563,12 +645,16 @@ fn screw_diagram(ui: &mut egui::Ui, screws: &[&str; 3], adjustment: Option<(Turn
     painter.rect(r, 12.0, metal, edge, StrokeKind::Inside);
     painter.rect_stroke(r.shrink(4.0), 9.0, edge, StrokeKind::Inside);
 
-    let aperture = pos2(r.center().x, r.top() + 55.0);
+    let aperture = pos2(r.center().x, r.top() + if mirror == Mirror::Side { 55.0 } else { 66.0 });
     painter.circle(aperture, 25.0, v.extreme_bg_color, Stroke::new(2.0, v.weak_text_color()));
     painter.circle_stroke(aperture, 19.0, edge);
     crosshairs(&painter, aperture, 17.0, edge);
 
-    for (i, (&label, (x, y))) in screws.iter().zip([(0.26, 38.0), (0.74, 38.0), (0.50, 96.0)]).enumerate() {
+    let time = adjustment.map(|_| {
+        ui.ctx().request_repaint();
+        ui.ctx().input(|i| i.time)
+    });
+    for (i, (&label, (x, y))) in mirror.screws().iter().zip(mirror.screw_positions()).enumerate() {
         let center = pos2(r.left() + x * r.width(), r.top() + y);
         let turn = adjustment.and_then(|(turn, screws)| screws.contains(&i).then_some(turn));
         let color = turn.map_or(v.weak_text_color(), |turn| turn.color(v.dark_mode));
@@ -582,32 +668,55 @@ fn screw_diagram(ui: &mut egui::Ui, screws: &[&str; 3], adjustment: Option<(Turn
             })
             .collect();
         painter.add(Shape::convex_polygon(socket, v.extreme_bg_color, Stroke::new(1.1, color)));
-        if let Some(turn) = turn {
-            let badge = center + vec2(17.0, 5.0);
-            painter.circle_filled(badge, 7.0, v.extreme_bg_color);
-            painter.text(badge, Align2::CENTER_CENTER, turn.symbol(), FontId::proportional(13.0), color);
+        if let (Some(turn), Some(time)) = (turn, time) {
+            screw_rotation_arrow(&painter, center, turn, color, time + i as f64 * 0.18);
+            painter.text(center, Align2::CENTER_CENTER, turn.symbol(), FontId::proportional(10.0), color);
         }
-        let (dy, anchor) = if i == 2 {
-            (16.0, Align2::CENTER_TOP)
-        } else {
-            (-16.0, Align2::CENTER_BOTTOM)
+        let label_below = match mirror {
+            Mirror::Side => i == 2,
+            Mirror::Central => i != 0,
         };
-        painter.text(center + vec2(0.0, dy), anchor, label, FontId::proportional(13.0), v.text_color());
+        let (dy, anchor) = if label_below {
+            (21.0, Align2::CENTER_TOP)
+        } else {
+            (-21.0, Align2::CENTER_BOTTOM)
+        };
+        painter.text(center + vec2(0.0, dy), anchor, label, FontId::proportional(12.0), v.text_color());
     }
-    painter.text(
-        r.left_center() + vec2(15.0, 6.0),
-        Align2::LEFT_CENTER,
-        "Rear",
-        FontId::proportional(11.0),
-        v.weak_text_color(),
-    );
-    painter.text(
-        r.right_center() + vec2(-15.0, 6.0),
-        Align2::RIGHT_CENTER,
-        "Front",
-        FontId::proportional(11.0),
-        v.weak_text_color(),
-    );
+    let (rear, front, front_anchor) = match mirror {
+        Mirror::Side => (
+            r.left_center() + vec2(15.0, 6.0),
+            r.right_center() + vec2(-15.0, 6.0),
+            Align2::RIGHT_CENTER,
+        ),
+        Mirror::Central => (
+            r.left_top() + vec2(15.0, 37.0),
+            r.left_top() + vec2(15.0, 95.0),
+            Align2::LEFT_CENTER,
+        ),
+    };
+    painter.text(rear, Align2::LEFT_CENTER, "Rear", FontId::proportional(11.0), v.weak_text_color());
+    painter.text(front, front_anchor, "Front", FontId::proportional(11.0), v.weak_text_color());
+}
+
+fn screw_rotation_arrow(painter: &Painter, center: Pos2, turn: Turn, color: Color32, time: f64) {
+    let direction = turn.direction();
+    let tip_angle = (time * 0.63).rem_euclid(1.0) as f32 * std::f32::consts::TAU * direction;
+    let arc = (0..=16)
+        .map(|i| {
+            let angle = tip_angle - direction * (16 - i) as f32 / 16.0 * 2.0;
+            center + vec2(angle.cos(), angle.sin()) * 18.5
+        })
+        .collect();
+    painter.line(arc, Stroke::new(1.7, color));
+    let radial = vec2(tip_angle.cos(), tip_angle.sin());
+    let tip = center + radial * 18.5;
+    let base = tip - radial.rot90() * direction * 5.5;
+    painter.add(Shape::convex_polygon(
+        vec![tip, base + radial * 3.0, base - radial * 3.0],
+        color,
+        Stroke::NONE,
+    ));
 }
 
 #[cfg(test)]
@@ -627,10 +736,61 @@ mod tests {
             let focus = step.beam_focus();
             assert_eq!(focus.highlights(Mirror::Side), side);
             assert_eq!(focus.highlights(Mirror::Central), central);
-            for segment in BeamSegment::ALL {
+            for segment in BeamSegment::PATH {
                 assert_eq!(focus.highlights_segment(segment), active_segment == Some(segment));
             }
         }
+    }
+
+    #[test]
+    fn beam_geometry_runs_from_rear_right_through_the_lens_to_the_material() {
+        let [tube, first, side, central, lens, material] = BEAM_PATH;
+        assert!(tube[0] > first[0]);
+        assert_eq!(tube[1..], first[1..]);
+        assert!(side[1] > first[1]);
+        assert_eq!((side[0], side[2]), (first[0], first[2]));
+        assert!(central[0] > side[0]);
+        assert_eq!(central[1..], side[1..]);
+        assert_eq!(central[..2], lens[..2]);
+        assert_eq!(lens[..2], material[..2]);
+        assert!(central[2] > lens[2] && lens[2] > material[2]);
+        assert_eq!(material[2], 0.0);
+
+        let viewport = Rect::from_min_size(Pos2::ZERO, vec2(566.0, 166.0));
+        let projected = BEAM_PATH.map(|point| beam_projection(viewport, point));
+        assert!(projected.iter().all(|p| viewport.contains(*p)));
+        assert!(projected[0].x > projected[1].x && projected[2].y > projected[1].y);
+        assert!(projected[3].x < projected[0].x && projected[3].x > projected[2].x);
+        assert_eq!(projected[3].x, projected[5].x);
+        assert!(projected[3].y < projected[4].y && projected[4].y < projected[5].y);
+    }
+
+    #[test]
+    fn glowing_dots_follow_polyline_distance_and_loop_at_the_material() {
+        let nodes = [
+            pos2(1.0, 1.0),
+            pos2(5.0, 1.0),
+            pos2(5.0, 2.0),
+            pos2(9.0, 2.0),
+            pos2(9.0, 3.0),
+            pos2(9.0, 7.0),
+        ];
+        assert_eq!(path_point(&nodes, 0.0), nodes[0]);
+        assert_eq!(path_point(&nodes, 0.5), pos2(7.0, 2.0));
+        assert_eq!(path_point(&nodes, 0.75), pos2(9.0, 3.5));
+        assert_eq!(path_point(&nodes, 1.0), nodes[0]);
+        assert_eq!(path_point(&[nodes[0]; 6], 0.5), nodes[0]);
+    }
+
+    #[test]
+    fn central_mount_stacks_upper_screws_left_and_places_bottom_screw_right() {
+        let [(rear_x, rear_y), (front_x, front_y), (bottom_x, bottom_y)] = Mirror::Central.screw_positions();
+        assert_eq!(Mirror::Central.screws(), &["Upper-rear", "Upper-front", "Bottom"]);
+        assert!(rear_x < 0.5 && front_x < 0.5 && bottom_x > 0.5);
+        assert!(rear_y < bottom_y && bottom_y < front_y);
+        assert_ne!(Mirror::Side.screw_positions(), Mirror::Central.screw_positions());
+        assert!(Turn::Tighten.direction().is_sign_positive());
+        assert!(Turn::Loosen.direction().is_sign_negative());
     }
 
     #[test]
