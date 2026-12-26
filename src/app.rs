@@ -153,7 +153,7 @@ struct PreviewTexture {
 struct PreflightKey {
     doc_rev: u64,
     bed_and_travel: [u64; 3],
-    shift: P,
+    placement: Option<JobPlacement>,
 }
 
 #[derive(Clone, Copy)]
@@ -3370,24 +3370,25 @@ impl App {
             }
         }
 
-        // where the job will land when starting from the current position
-        let placement = if self.settings.start_from == StartFrom::CurrentPosition
-            && let Some(st) = self.machine.status()
-            && let ob = self.geom.output_bbox(&self.project)
-            && !ob.is_empty()
+        let placement = if (self.show_preflight || self.settings.start_from == StartFrom::CurrentPosition)
+            && let design = self.geom.output_bbox(&self.project)
+            && !design.is_empty()
         {
-            Some((ob, gcode::placement_offset(&ob, self.settings.start_anchor, st.wpos(), &self.settings)))
+            self.job_placement(design)
         } else {
             None
         };
-        if let Some((ob, off)) = placement {
+
+        // where the job will land when starting from the current position
+        if self.settings.start_from == StartFrom::CurrentPosition && let Some(placement) = placement {
             // the hull is cached per project state; skip it while dragging to stay responsive
             let shape = if matches!(self.drag, Drag::None) { self.settings.frame_shape } else { FrameShape::Box };
             self.geom.ensure_outline(&self.project, shape);
-            let landing = self.settings.machine_origin.bbox_to_machine(&ob, self.settings.bed()).translated(off);
-            let inside = self.bed_bbox().contains_box(&landing);
+            let design = placement.placed_design();
+            let bounds = BoundsPreflight { design, motion: None, work_offset: placement.work_offset };
+            let inside = bounds.fits(&self.bed_bbox(), &design);
             let c = if inside { Color32::from_rgb(230, 140, 0) } else { Color32::from_rgb(220, 30, 30) };
-            let pts: Vec<Pos2> = self.geom.outline(shape).iter().map(|p| self.to_screen(self.job_point_on_bed(*p, off))).collect();
+            let pts: Vec<Pos2> = self.geom.outline(shape).iter().map(|p| self.to_screen(self.job_point_on_bed(*p, placement.offset))).collect();
             painter.extend(Shape::dashed_line(&pts, Stroke::new(1.5, c), 6.0, 4.0));
         }
 
@@ -3401,11 +3402,7 @@ impl App {
         }
 
         if self.show_preflight {
-            let shift = placement.map_or(P::default(), |(_, off)| {
-                let (x, y) = self.settings.machine_origin.jog_vector(off.x, off.y);
-                P::new(x, y)
-            });
-            self.draw_preflight(ui, &painter, rect, shift);
+            self.draw_preflight(ui, &painter, rect, placement);
         }
 
         if matches!(self.tool, Tool::Rect | Tool::Ellipse) && resp.hovered() {
@@ -3413,15 +3410,18 @@ impl App {
         }
     }
 
-    fn draw_preflight(&mut self, ui: &mut egui::Ui, painter: &egui::Painter, rect: Rect, shift: P) {
+    fn draw_preflight(&mut self, ui: &mut egui::Ui, painter: &egui::Painter, rect: Rect, placement: Option<JobPlacement>) {
         let settings = &self.settings;
-        // The bed-space shift captures the start mode, anchor, machine origin, and work position.
         let key = PreflightKey {
             doc_rev: self.doc_rev,
             bed_and_travel: [settings.bed_width, settings.bed_height, settings.travel_speed].map(f64::to_bits),
-            shift,
+            placement,
         };
         if self.preflight.as_ref().is_none_or(|(cached, _)| *cached != key) {
+            let shift = placement.map_or(P::default(), |p| {
+                let (x, y) = p.origin.jog_vector(p.offset.x + p.work_offset.x, p.offset.y + p.work_offset.y);
+                P::new(x, y)
+            });
             self.preflight = Some((key, PreflightReport::analyze(&self.project, settings, shift)));
         }
         let (_, report) = self.preflight.as_ref().expect("preflight was refreshed");
@@ -5679,6 +5679,27 @@ mod tests {
             events,
             ..Default::default()
         }, |ui| app.canvas(ui))
+    }
+
+    #[test]
+    fn canvas_preflight_checks_physical_bed_after_zeroing() {
+        let mut app = headless_app();
+        app.settings.bed_width = 20.0;
+        app.settings.start_from = StartFrom::CurrentPosition;
+        app.machine.apply_event(DevEvent::Connecting(device::SIMULATOR.into()));
+        app.machine.apply_event(DevEvent::Connected("Grbl 1.1f".into()));
+        app.create_shape(P::new(2.0, 2.0), P::new(5.0, 7.0), false);
+        setup_canvas(&mut app);
+
+        for (mpos_x, work_offset_x, flagged) in [(15.0, 0.0, false), (18.0, 3.0, true), (18.0, 18.0, true)] {
+            app.machine.apply_event(DevEvent::Status(device::Status {
+                state: "Idle".into(), mpos: [mpos_x, 0.0, 0.0], wco: [work_offset_x, 0.0, 0.0],
+                ..device::Status::default()
+            }));
+            canvas_frame(&mut app, vec![]);
+            let (_, report) = app.preflight.as_ref().unwrap();
+            assert_eq!(report.out_of_bounds.len(), usize::from(flagged));
+        }
     }
 
     #[test]
