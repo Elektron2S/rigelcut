@@ -5964,6 +5964,19 @@ mod tests {
     }
 
     #[test]
+    fn flat_selections_can_be_moved_by_their_midpoint() {
+        for (sx, sy) in [(1.0, 0.0), (0.0, 1.0)] {
+            let mut app = two_shapes();
+            app.project.objects[1].transform =
+                Affine::scale_about(sx, sy, P::new(2.0, 2.0)).then_after(&app.project.objects[1].transform);
+            let middle = app.sel_bbox().center();
+            assert_eq!(app.handle_at(app.to_screen(middle)), None);
+            canvas_drag(&mut app, middle, P::new(middle.x + 20.0, middle.y), Modifiers::ALT);
+            assert!(matches!(app.drag, Drag::Move { .. }));
+        }
+    }
+
+    #[test]
     fn canvas_shape_drag_changes_revision_only_if_it_creates_a_shape() {
         let mut app = headless_app();
         app.tool = Tool::Rect;

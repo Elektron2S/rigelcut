@@ -32,10 +32,11 @@ impl App {
             (Handle::Scale { corner, anchor: bb.at(1.0 - fx, 1.0 - fy) }, self.to_screen(corner))
         };
         let mut out = vec![scale(0.0, 0.0), scale(1.0, 0.0), scale(1.0, 1.0), scale(0.0, 1.0)];
-        if bb.width() as f32 * self.zoom >= EDGE_HANDLE_MIN_PX {
+        // A flat selection has nothing to stretch across its missing side.
+        if bb.width() as f32 * self.zoom >= EDGE_HANDLE_MIN_PX && bb.height() > 1e-9 {
             out.extend([scale(0.5, 0.0), scale(0.5, 1.0)]);
         }
-        if bb.height() as f32 * self.zoom >= EDGE_HANDLE_MIN_PX {
+        if bb.height() as f32 * self.zoom >= EDGE_HANDLE_MIN_PX && bb.width() > 1e-9 {
             out.extend([scale(0.0, 0.5), scale(1.0, 0.5)]);
         }
         out.push((Handle::Rotate, self.to_screen(bb.at(0.5, 1.0)) - Vec2::new(0.0, ROTATE_STEM_PX)));
