@@ -56,6 +56,8 @@
     "menu.help.language_downloading": "{language} indiriliyor…",
     "menu.help.language_applied": "Dil {language} olarak değiştirildi.",
     "menu.help.language_download_failed": "{language} dil paketi indirilemedi: {error}",
+    "menu.help.copy_support_bundle": "Destek paketini kopyala",
+    "menu.help.support_bundle_copied": "Destek paketi panoya kopyalandı.",
     "menu.help.about": "RigelCut hakkında…",
     "toolbar.select": "↖ Seç",
     "toolbar.select_tip": "Seç / taşı (Esc)",

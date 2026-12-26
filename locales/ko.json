@@ -56,6 +56,8 @@
     "menu.help.language_downloading": "{language} 다운로드 중…",
     "menu.help.language_applied": "언어가 {language}로 전환되었습니다.",
     "menu.help.language_download_failed": "{language} 언어 팩을 다운로드할 수 없습니다: {error}",
+    "menu.help.copy_support_bundle": "지원 정보 복사",
+    "menu.help.support_bundle_copied": "지원 정보를 클립보드에 복사했습니다.",
     "menu.help.about": "RigelCut 소개…",
     "toolbar.select": "↖ 선택",
     "toolbar.select_tip": "선택/이동(Esc)",

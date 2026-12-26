@@ -56,6 +56,8 @@
     "menu.help.language_downloading": "{language} डाउनलोड हो रहा है…",
     "menu.help.language_applied": "भाषा बदलकर {language} कर दी गई है।",
     "menu.help.language_download_failed": "{language} भाषा पैक डाउनलोड नहीं किया जा सका: {error}",
+    "menu.help.copy_support_bundle": "सहायता पैकेज कॉपी करें",
+    "menu.help.support_bundle_copied": "सहायता पैकेज क्लिपबोर्ड पर कॉपी हो गया।",
     "menu.help.about": "RigelCut के बारे में…",
     "toolbar.select": "↖ चुनें",
     "toolbar.select_tip": "चुनें / खिसकाएँ (Esc)",

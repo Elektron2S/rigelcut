@@ -39,6 +39,7 @@ mod layers_ui;
 mod preview_raster;
 mod probe_ui;
 mod resume_ui;
+mod support_bundle;
 
 const MAX_RATE: f64 = gcode::EST_MAX_RATE;
 const ACCEL: f64 = gcode::EST_ACCEL;
@@ -307,6 +308,7 @@ pub struct App {
     pending_unsaved: Option<PendingUnsaved>,
     allow_close: bool,
     message: Option<(String, bool, Instant)>,
+    last_error: Option<String>,
     /// Earliest time the next alignment pulse is accepted (the last pulse is still firing / settling).
     pulse_ready_at: Option<Instant>,
     pending_start: Option<PendingStart>,
@@ -475,6 +477,7 @@ impl App {
             pending_unsaved: None,
             allow_close: false,
             message: None,
+            last_error: None,
             pulse_ready_at: None,
             pending_start: None,
             preview_task: None,
@@ -539,7 +542,14 @@ impl App {
         self.message = Some((s.into(), false, Instant::now()));
     }
     fn error(&mut self, s: impl Into<String>) {
-        self.message = Some((s.into(), true, Instant::now()));
+        let s = s.into();
+        self.last_error = Some(s.clone());
+        self.message = Some((s, true, Instant::now()));
+    }
+
+    fn copy_support_bundle(&mut self, ctx: &egui::Context) {
+        ctx.copy_text(support_bundle::format(&self.settings, &self.machine, self.last_error.as_deref()));
+        self.info(i18n::t("menu.help.support_bundle_copied"));
     }
 
     pub(crate) fn save_settings(&mut self) {
@@ -1768,6 +1778,9 @@ impl App {
     }
 
     fn push_log(&mut self, k: LogKind, s: String) {
+        if k == LogKind::Error {
+            self.last_error = Some(s.clone());
+        }
         self.log.push_back((k, s));
         while self.log.len() > 2000 {
             self.log.pop_front();
@@ -2242,6 +2255,10 @@ impl App {
                     self.info(i18n::tf("menu.help.language_applied", &[("language", lang.native_name())]));
                 }
                 ui.separator();
+                if ui.button(i18n::t("menu.help.copy_support_bundle")).clicked() {
+                    self.copy_support_bundle(ui.ctx());
+                    ui.close();
+                }
                 if ui.button(i18n::t("menu.help.about")).clicked() {
                     self.about.open(ui.ctx());
                     ui.close();
@@ -4521,6 +4538,28 @@ mod tests {
             dev,
             events,
         )
+    }
+
+    #[test]
+    fn copying_support_bundle_retains_the_latest_error() {
+        let mut app = headless_app();
+        app.error("Earlier app error");
+        app.apply_machine_effect(MachineEffect::Log(LogKind::Error, "ALARM:1".into()));
+        app.push_log(LogKind::Info, "Connection restored".into());
+        app.log.clear();
+        app.info("Ready");
+
+        let ctx = app.egui_ctx.clone();
+        for expected in ["ALARM:1", "Newer app error"] {
+            if expected != "ALARM:1" {
+                app.error(expected);
+            }
+            let mut output = ctx.run_ui(Default::default(), |ui| app.copy_support_bundle(ui.ctx()));
+            output.textures_delta.clear();
+            assert!(matches!(output.platform_output.commands.as_slice(),
+                [egui::OutputCommand::CopyText(text)] if text.ends_with(&format!("Last error: {expected}\n"))));
+            assert!(matches!(&app.message, Some((_, false, _))));
+        }
     }
 
     #[test]

@@ -56,6 +56,8 @@
     "menu.help.language_downloading": "กำลังดาวน์โหลด {language}…",
     "menu.help.language_applied": "ภาษาเปลี่ยนเป็น {language} แล้ว",
     "menu.help.language_download_failed": "ไม่สามารถดาวน์โหลดชุดภาษา {language}: {error}",
+    "menu.help.copy_support_bundle": "คัดลอกข้อมูลสำหรับฝ่ายสนับสนุน",
+    "menu.help.support_bundle_copied": "คัดลอกข้อมูลสำหรับฝ่ายสนับสนุนไปยังคลิปบอร์ดแล้ว",
     "menu.help.about": "เกี่ยวกับ RigelCut…",
     "toolbar.select": "↖ เลือก",
     "toolbar.select_tip": "เลือก / ย้าย (Esc)",

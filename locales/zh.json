@@ -56,6 +56,8 @@
     "menu.help.language_downloading": "正在下载 {language}…",
     "menu.help.language_applied": "语言已切换为 {language}。",
     "menu.help.language_download_failed": "无法下载 {language} 语言包：{error}",
+    "menu.help.copy_support_bundle": "复制支持信息",
+    "menu.help.support_bundle_copied": "支持信息已复制到剪贴板。",
     "menu.help.about": "关于 RigelCut…",
     "toolbar.select": "↖ 选择",
     "toolbar.select_tip": "选择 / 移动 (Esc)",

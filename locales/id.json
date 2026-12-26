@@ -56,6 +56,8 @@
     "menu.help.language_downloading": "Mengunduh {language}…",
     "menu.help.language_applied": "Bahasa diubah ke {language}.",
     "menu.help.language_download_failed": "Gagal mengunduh paket bahasa {language}: {error}",
+    "menu.help.copy_support_bundle": "Salin Paket Dukungan",
+    "menu.help.support_bundle_copied": "Paket dukungan disalin ke papan klip.",
     "menu.help.about": "Tentang RigelCut…",
     "toolbar.select": "↖ Pilih",
     "toolbar.select_tip": "Pilih / pindahkan (Esc)",
