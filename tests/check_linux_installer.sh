@@ -39,6 +39,10 @@ check_installed() {
   test -x "$HOME/.local/bin/rigelcut"
   test -f "$HOME/.local/share/applications/rigelcut.desktop"
   grep -Fxq "Exec=\"$HOME/.local/bin/rigelcut\" %U" "$HOME/.local/share/applications/rigelcut.desktop"
+  grep -Eq '^MimeType=.*[;=]x-scheme-handler/rigelcut;' "$HOME/.local/share/applications/rigelcut.desktop"
+  if command -v xdg-mime >/dev/null; then
+    grep -Fxq 'x-scheme-handler/rigelcut=rigelcut.desktop' "$XDG_CONFIG_HOME/mimeapps.list"
+  fi
   cmp assets/rigelcut.svg "$icons/scalable/apps/rigelcut.svg"
   if [ "$check_icon_cache" = 1 ]; then
     grep -aq 'rigelcut' "$icons/icon-theme.cache"
@@ -99,3 +103,7 @@ printf 'Linux installer: warns only when neither file picker is available\n'
 printf 'Linux installer: only explicit purge removes RigelCut settings\n'
 printf 'Linux installer: rebuilds a stale per-user icon cache on install and uninstall\n'
 printf 'Linux installer: includes both README screenshots\n'
+printf 'Linux installer: declares the rigelcut:// URL handler\n'
+if command -v xdg-mime >/dev/null; then
+  printf 'Linux installer: registers rigelcut.desktop as the default rigelcut:// handler\n'
+fi

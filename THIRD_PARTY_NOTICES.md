@@ -78,6 +78,10 @@ under either RigelCut licensing option.
 - unicode-general-category 1.1.0
 - winit 0.30.13
 
+### Apache-2.0 AND ISC
+
+- ring 0.17.14
+
 ### Apache-2.0 AND MIT
 
 - dpi 0.1.2
@@ -141,6 +145,11 @@ under either RigelCut licensing option.
 - uuid 1.29.3
 - vello_common 0.4.0
 - vello_cpu 0.4.0
+- zeroize 1.9.2
+
+### Apache-2.0 OR ISC OR MIT
+
+- rustls 0.23.49
 
 ### Apache-2.0 WITH LLVM-exception OR Apache-2.0 OR MIT
 
@@ -179,6 +188,7 @@ under either RigelCut licensing option.
 - exr 1.74.3
 - lebe 0.5.3
 - ravif 0.13.0
+- subtle 2.6.1
 - tiny-skia 0.11.4
 - tiny-skia-path 0.11.4
 - tiny-skia-path 0.12.0
@@ -202,9 +212,15 @@ under either RigelCut licensing option.
 
 - imgref 1.12.3
 
+### CDLA-Permissive-2.0
+
+- webpki-roots 1.0.12
+
 ### ISC
 
 - libloading 0.8.9
+- rustls-webpki 0.103.17
+- untrusted 0.9.0
 
 ### MIT
 
@@ -413,6 +429,7 @@ under either RigelCut licensing option.
 - futures-sink 0.3.34
 - futures-task 0.3.34
 - futures-util 0.3.34
+- getrandom 0.2.17
 - getrandom 0.3.4
 - getrandom 0.4.4
 - gif 0.14.2
@@ -423,6 +440,8 @@ under either RigelCut licensing option.
 - hashbrown 0.17.2
 - hermit-abi 0.5.3
 - hex 0.4.3
+- http 1.6.0
+- httparse 1.10.1
 - i_overlay 9.3.0
 - idna 1.1.0
 - image 0.25.10
@@ -487,6 +506,7 @@ under either RigelCut licensing option.
 - renderdoc-sys 1.1.0
 - roxmltree 0.21.3
 - rustc_version 0.4.1
+- rustls-pki-types 1.16.0
 - rustversion 1.0.23
 - scopeguard 1.2.0
 - semver 1.0.28
@@ -523,7 +543,10 @@ under either RigelCut licensing option.
 - unicode-script 0.5.9
 - unicode-segmentation 1.14.0
 - unicode-width 0.2.3
+- ureq 3.6.0
+- ureq-proto 0.7.2
 - url 2.5.9
+- utf8-zero 0.8.1
 - wasm-bindgen 0.2.130
 - wasm-bindgen-futures 0.4.80
 - wasm-bindgen-macro 0.2.130

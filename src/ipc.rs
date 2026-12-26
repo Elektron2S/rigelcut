@@ -18,6 +18,8 @@ pub enum Msg {
     Raise,
     /// Open / import a file.
     Open(PathBuf),
+    /// Download and open / import a project from an HTTPS URL.
+    OpenUrl(String),
     /// Live-link `watch` (reload whenever it changes); load the current content from `from`.
     Link { watch: PathBuf, from: PathBuf },
 }
@@ -54,6 +56,7 @@ fn percent_decode(s: &str, plus_is_space: bool) -> String {
 ///   Snap/Flatpak Inkscape sends through the desktop portal, since it can't
 ///   start programs outside its sandbox)
 /// - `rigelcut://open?path=PATH`
+/// - `rigelcut://open?url=URL`
 pub fn parse_url(arg: &str) -> Option<Msg> {
     if let Some(rest) = arg.strip_prefix("file://") {
         // file://host/path: only local files; drop an optional "localhost"
@@ -80,7 +83,8 @@ pub fn parse_url(arg: &str) -> Option<Msg> {
             };
             Some(Msg::Link { watch, from })
         }
-        "open" => get("path").and_then(local_url_path).map(Msg::Open),
+        "open" => get("url").map(Msg::OpenUrl)
+            .or_else(|| get("path").and_then(local_url_path).map(Msg::Open)),
         _ => Some(Msg::Raise),
     }
 }
@@ -328,11 +332,24 @@ mod tests {
         assert!(!forward_to(&path, &[Msg::Open("/x.svg".into())]));
         let rx = listen_at(path.clone(), || {}).unwrap();
         let msgs = vec![Msg::Link { watch: "/a.svg".into(), from: "/b.svg".into() }, Msg::Open("/c.png".into())];
+        let remote = Msg::OpenUrl("https://example.com/design.svg".into());
         assert!(forward_to(&path, &msgs));
         assert_eq!(rx.recv_timeout(Duration::from_secs(1)).unwrap(), msgs[0]);
         assert_eq!(rx.recv_timeout(Duration::from_secs(1)).unwrap(), msgs[1]);
+        assert!(forward_to(&path, std::slice::from_ref(&remote)));
+        assert_eq!(rx.recv_timeout(Duration::from_secs(1)).unwrap(), remote);
         #[cfg(unix)]
         let _ = std::fs::remove_file(&path);
+    }
+
+    #[test]
+    fn remote_open_decodes_the_download_url_once() {
+        assert_eq!(
+            parse_url("rigelcut://open?url=https%3A%2F%2Fexample.com%2Fa%2520b.svg%3Fx%3Da%2Bb%26y%3D%2526&path=/ignored"),
+            Some(Msg::OpenUrl("https://example.com/a%20b.svg?x=a+b&y=%26".into())),
+        );
+        assert_eq!(parse_url("rigelcut://open?url=invalid"), Some(Msg::OpenUrl("invalid".into())));
+        assert_eq!(parse_url("rigelcut://open?url=&path=/ignored"), Some(Msg::OpenUrl(String::new())));
     }
 
     #[test]

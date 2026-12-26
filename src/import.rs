@@ -165,12 +165,59 @@ pub fn import_svg_with_source_ids(
     resources_dir: Option<&Path>,
     tolerance: f64,
 ) -> Result<(SvgSourceIds, SvgReport)> {
+    import_svg_file(project, path, resources_dir, tolerance, true)
+}
+
+#[cfg(feature = "desktop")]
+pub fn import_downloaded_svg(
+    project: &mut Project,
+    path: &Path,
+    tolerance: f64,
+) -> Result<(Vec<u64>, SvgReport)> {
+    let (ids, report) = import_svg_file(project, path, None, tolerance, false)?;
+    Ok((ids.into_iter().map(|(id, _)| id).collect(), report))
+}
+
+#[cfg(all(test, feature = "desktop"))]
+#[test]
+fn downloaded_svg_does_not_read_external_images() {
+    let dir = tempfile::tempdir().unwrap();
+    let asset = dir.path().join("local.png");
+    std::fs::write(&asset, include_bytes!("../tests/fixtures/gradient_image.png")).unwrap();
+    let svg = dir.path().join("job.svg");
+    std::fs::write(&svg, r#"<svg xmlns="http://www.w3.org/2000/svg" width="30" height="30">
+        <rect width="5" height="5"/>
+        <image href="local.png" width="10" height="10"/>
+    </svg>"#).unwrap();
+    let mut local = Project::default();
+    import_svg(&mut local, &svg, 0.1).unwrap();
+    assert_eq!(local.objects.len(), 2);
+    let mut downloaded = Project::default();
+    let (ids, report) = import_downloaded_svg(&mut downloaded, &svg, 0.1).unwrap();
+    assert_eq!(ids.len(), 1);
+    assert!(report.unresolved_images.contains("local.png"));
+}
+
+fn import_svg_file(
+    project: &mut Project,
+    path: &Path,
+    resources_dir: Option<&Path>,
+    tolerance: f64,
+    allow_external_images: bool,
+) -> Result<(SvgSourceIds, SvgReport)> {
     let data = std::fs::read(path).with_context(|| format!("reading {}", path.display()))?;
     let opt = usvg::Options { resources_dir: resources_dir.map(Path::to_path_buf), ..Default::default() };
     let fonts = crate::fonts::svg_resolver();
     let report = Mutex::new(SvgReport::default());
     let tree = {
-        let resolvers = usvg::Resolvers { font: &fonts, image_href: svg_image_resolver(&report) };
+        let mut image_href = svg_image_resolver(&report);
+        if !allow_external_images {
+            image_href.resolve_string = Box::new(|href, _, _| {
+                report.lock().unwrap().unresolved_images.insert(href.to_owned());
+                None
+            });
+        }
+        let resolvers = usvg::Resolvers { font: &fonts, image_href };
         usvg::Tree::from_data(&data, &opt, &resolvers).context("parsing SVG")?
     };
     Ok(import_svg_tree(project, &tree, tolerance, report.into_inner().unwrap()))
