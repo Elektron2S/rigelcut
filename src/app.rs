@@ -671,7 +671,7 @@ impl App {
 
     fn window_title(&self) -> String {
         let name = self.project_path.as_deref().and_then(Path::file_name)
-            .map_or(std::borrow::Cow::Borrowed("untitled"), |name| name.to_string_lossy());
+            .map_or_else(|| i18n::t("file.untitled").into(), |name| name.to_string_lossy());
         let marker = if self.is_dirty() { "*" } else { "" };
         format!("RigelCut — {marker}{name}")
     }

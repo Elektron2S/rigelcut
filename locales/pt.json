@@ -852,6 +852,7 @@
     "core.job.name_job": "trabalho",
     "core.job.name_frame": "contorno",
     "core.job.name_resumed": "trabalho (retomado)",
-    "core.job.disconnected": "Desconectado"
+    "core.job.disconnected": "Desconectado",
+    "file.untitled": "sem título"
   }
 }

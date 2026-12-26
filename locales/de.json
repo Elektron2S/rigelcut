@@ -852,6 +852,7 @@
     "core.job.name_job": "Auftrag",
     "core.job.name_frame": "Rahmen",
     "core.job.name_resumed": "Auftrag (fortgesetzt)",
-    "core.job.disconnected": "Getrennt"
+    "core.job.disconnected": "Getrennt",
+    "file.untitled": "unbenannt"
   }
 }

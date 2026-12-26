@@ -852,6 +852,7 @@
     "core.job.name_job": "작업",
     "core.job.name_frame": "프레임",
     "core.job.name_resumed": "작업(재개)",
-    "core.job.disconnected": "연결이 끊김"
+    "core.job.disconnected": "연결이 끊김",
+    "file.untitled": "제목 없음"
   }
 }

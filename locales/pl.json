@@ -852,6 +852,7 @@
     "core.job.name_job": "zadanie",
     "core.job.name_frame": "ramka",
     "core.job.name_resumed": "zadanie (wznowione)",
-    "core.job.disconnected": "Rozłączono"
+    "core.job.disconnected": "Rozłączono",
+    "file.untitled": "bez tytułu"
   }
 }

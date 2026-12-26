@@ -852,6 +852,7 @@
     "core.job.name_job": "ジョブ",
     "core.job.name_frame": "枠",
     "core.job.name_resumed": "ジョブ（再開）",
-    "core.job.disconnected": "未接続"
+    "core.job.disconnected": "未接続",
+    "file.untitled": "無題"
   }
 }

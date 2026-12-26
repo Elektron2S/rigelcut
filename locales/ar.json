@@ -852,6 +852,7 @@
     "core.job.name_job": "المهمة",
     "core.job.name_frame": "الإطار",
     "core.job.name_resumed": "المهمة (المستأنفة)",
-    "core.job.disconnected": "غير متصل"
+    "core.job.disconnected": "غير متصل",
+    "file.untitled": "بدون عنوان"
   }
 }

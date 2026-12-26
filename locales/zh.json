@@ -852,6 +852,7 @@
     "core.job.name_job": "作业",
     "core.job.name_frame": "边框",
     "core.job.name_resumed": "作业（续作）",
-    "core.job.disconnected": "未连接"
+    "core.job.disconnected": "未连接",
+    "file.untitled": "未命名"
   }
 }

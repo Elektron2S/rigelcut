@@ -852,6 +852,7 @@
     "core.job.name_job": "जॉब",
     "core.job.name_frame": "फ़्रेम",
     "core.job.name_resumed": "जॉब (पुनः आरंभ)",
-    "core.job.disconnected": "कनेक्शन नहीं है"
+    "core.job.disconnected": "कनेक्शन नहीं है",
+    "file.untitled": "शीर्षकहीन"
   }
 }
