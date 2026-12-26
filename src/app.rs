@@ -26,7 +26,7 @@ use crate::ipc;
 use crate::pulse;
 use crate::materials::{MaterialStore, Preset};
 use crate::materials_ui::{Notice, PresetsUi};
-use crate::model::{Checklist, ChecklistEntry, Dither, FrameShape, Layer, LayerMode, LeadKind, LinkedFileStamp, MachineOrigin, ObjKind, Object, PathData, Project, RasterImage, Seam, Settings, StartAnchor, StartFrom, PALETTE};
+use crate::model::{Checklist, ChecklistEntry, Dither, FrameShape, Layer, LayerMode, LeadKind, LinkedFileStamp, MachineOrigin, ObjKind, Object, PathData, PreviewMaterial, Project, RasterImage, Seam, Settings, StartAnchor, StartFrom, PALETTE};
 use crate::uiutil::{self, BLUE, COOL, ICE, MIDNIGHT, PAPER, SLATE};
 
 mod about_ui;
@@ -36,6 +36,7 @@ mod fill_ui;
 mod history_file;
 mod lang_ui;
 mod layers_ui;
+mod material_preview;
 mod preview_raster;
 mod probe_ui;
 mod resume_ui;
@@ -300,6 +301,7 @@ pub struct App {
     saved_doc_rev: u64,
     preview_rev: u64,
     preview: Option<Preview>,
+    preview_surface: material_preview::SurfaceCache,
     show_preview: bool,
     preview_t: f32,
     cur_layer: Option<u32>,
@@ -468,6 +470,7 @@ impl App {
             saved_doc_rev: 1,
             preview_rev: 0,
             preview: None,
+            preview_surface: Default::default(),
             show_preview: false,
             preview_t: 1.0,
             cur_layer: None,
@@ -1797,6 +1800,7 @@ impl App {
             ));
         }
         let t = self.preview_t;
+        let material = self.settings.preview_material;
         let (bw, bh, smax) = (self.settings.bed_width, self.settings.bed_height, self.settings.s_max.max(1));
         let Some(pv) = self.preview.as_mut() else { return };
         let visible = bed.intersect(viewport);
@@ -1805,15 +1809,36 @@ impl App {
         }
         let to_uv = egui::emath::RectTransform::from_to(bed, preview_raster::FULL_UV);
         let visible_uv = to_uv.transform_rect(visible);
-        let raster = preview_raster::Raster::new(bw, bh, visible_uv);
-        if pv.texture.as_ref().is_none_or(|tex| !tex.key.covers(&raster, self.zoom, t, smax)) {
+        let zoom = self.zoom * ctx.pixels_per_point();
+        let raster = preview_raster::Raster::new(bw, bh, visible_uv, material, zoom);
+        if pv.texture.as_ref().is_none_or(|tex| !tex.key.covers(&raster, zoom, t, smax)) {
             let t_end = pv.stats.seconds * t as f64;
-            let key = preview_raster::CacheKey::padded(bw, bh, visible_uv, self.zoom, t, smax);
+            let key = preview_raster::CacheKey::padded(bw, bh, visible_uv, zoom, t, smax, material);
             let img = key.raster.image(&key.raster.burn(&pv.segs, t_end, smax));
             pv.texture = Some(PreviewTexture {
-                handle: ctx.load_texture("preview", img, egui::TextureOptions::NEAREST),
+                handle: ctx.load_texture(
+                    "preview",
+                    img,
+                    if material == PreviewMaterial::Flat { egui::TextureOptions::NEAREST } else { egui::TextureOptions::LINEAR },
+                ),
                 key,
             });
+        }
+    }
+
+    fn preview_material_choices(&mut self, ui: &mut egui::Ui) {
+        for material in material_preview::MATERIALS {
+            let response = ui.selectable_value(
+                &mut self.settings.preview_material,
+                material,
+                i18n::t(material_preview::label_key(material)),
+            );
+            if response.changed() {
+                self.save_settings();
+            }
+            if response.clicked() {
+                ui.close();
+            }
         }
     }
 
@@ -1895,13 +1920,30 @@ impl App {
 
     // ------------------------------------------------------------ hit testing
 
+    fn material_preview_active(&self) -> bool {
+        self.show_preview && self.settings.preview_material != PreviewMaterial::Flat
+    }
+
+    fn shows_object_outline(&self, id: u64, bb: &BBox) -> bool {
+        if !self.material_preview_active() || self.sel.contains(&id) {
+            return true;
+        }
+        let (bw, bh) = self.bed();
+        let bed = BBox { min: P::new(0.0, 0.0), max: P::new(bw, bh) };
+        !bb.is_empty() && !bed.contains_box(bb)
+    }
+
     fn hit(&self, p: P) -> Option<u64> {
         let tol = 6.0 / self.zoom as f64;
         for o in self.project.objects.iter().rev() {
-            if !self.project.layer(o.layer).is_some_and(|l| l.visible) {
+            let Some(layer) = self.project.layer(o.layer) else { continue };
+            if !layer.visible {
                 continue;
             }
             let bb = o.bbox();
+            if !layer.output && !self.shows_object_outline(o.id, &bb) {
+                continue;
+            }
             if !(BBox { min: P::new(bb.min.x - tol, bb.min.y - tol), max: P::new(bb.max.x + tol, bb.max.y + tol) }).contains(p) {
                 continue;
             }
@@ -1912,7 +1954,7 @@ impl App {
                     }
                 }
                 ObjKind::Vector(_) => {
-                    let filled = self.project.layer(o.layer).is_some_and(|l| l.mode == LayerMode::Fill);
+                    let filled = layer.mode == LayerMode::Fill;
                     for path in o.world_paths() {
                         if path.pts.windows(2).any(|w| dist_point_segment(p, w[0], w[1]) < tol) {
                             return Some(o.id);
@@ -2234,6 +2276,7 @@ impl App {
                     self.fitted = false;
                 }
                 ui.checkbox(&mut self.show_preview, i18n::t("menu.view.preview_toolpaths"));
+                ui.menu_button(i18n::t("preview.material"), |ui| self.preview_material_choices(ui));
             });
             ui.menu_button(i18n::t("menu.help"), |ui| {
                 if let Some(lang) = self.lang_ui.menu(ui) {
@@ -2251,7 +2294,7 @@ impl App {
     }
 
     fn toolbar(&mut self, ui: &mut egui::Ui) {
-        ui.horizontal(|ui| {
+        ui.horizontal_wrapped(|ui| {
             ui.selectable_value(&mut self.tool, Tool::Select, i18n::t("toolbar.select")).on_hover_text(i18n::t("toolbar.select_tip"));
             ui.selectable_value(&mut self.tool, Tool::Rect, i18n::t("toolbar.rect")).on_hover_text(i18n::t("toolbar.rect_tip"));
             ui.selectable_value(&mut self.tool, Tool::Ellipse, i18n::t("toolbar.ellipse")).on_hover_text(i18n::t("toolbar.ellipse_tip"));
@@ -2291,6 +2334,12 @@ impl App {
             self.arrange_toolbar(ui);
             ui.separator();
             ui.toggle_value(&mut self.show_preview, i18n::t("toolbar.preview"));
+            if self.show_preview {
+                ui.label(i18n::t("preview.material"));
+                egui::ComboBox::from_id_salt("preview_material")
+                    .selected_text(i18n::t(material_preview::label_key(self.settings.preview_material)))
+                    .show_ui(ui, |ui| self.preview_material_choices(ui));
+            }
             if ui.button(i18n::t("toolbar.fit")).on_hover_text(i18n::t("menu.view.zoom_bed")).clicked() {
                 self.fitted = false;
             }
@@ -3176,9 +3225,34 @@ impl App {
         let accent = if dark { ICE } else { BLUE };
         painter.rect_filled(rect, 0.0, if dark { MIDNIGHT } else { COOL });
         let bed = Rect::from_two_pos(self.to_screen(P::new(0.0, 0.0)), self.to_screen(P::new(bw, bh)));
-        painter.rect_filled(bed, 0.0, if dark { SLATE } else { PAPER });
-        let minor = if dark { Color32::from_rgb(32, 46, 69) } else { Color32::from_rgb(225, 233, 242) };
-        let major = if dark { Color32::from_rgb(53, 71, 97) } else { Color32::from_rgb(194, 207, 222) };
+        let material = self.settings.preview_material;
+        let surface = if self.show_preview && bed.intersects(rect) {
+            self.preview_surface.texture(&ctx, material, (bw, bh))
+        } else {
+            None
+        };
+        let physical = self.material_preview_active();
+        let backing = if dark { SLATE } else { PAPER };
+        let (minor, major) = if let Some(surface) = surface {
+            let shadow = bed.translate(Vec2::new(1.5, 3.5));
+            painter.rect_filled(shadow.expand(3.0), 3.0, Color32::from_black_alpha(30));
+            painter.rect_filled(shadow.expand(1.0), 2.0, Color32::from_black_alpha(55));
+            painter.rect_filled(bed, 0.0, backing);
+            painter.image(surface, bed, preview_raster::FULL_UV, Color32::WHITE);
+            let white_grid = matches!(
+                material,
+                PreviewMaterial::Walnut | PreviewMaterial::BlackAcrylic | PreviewMaterial::Slate
+            ) || (material == PreviewMaterial::ClearAcrylic && dark);
+            let grid_color = if white_grid { Color32::from_white_alpha } else { Color32::from_black_alpha };
+            (grid_color(7), grid_color(17))
+        } else {
+            painter.rect_filled(bed, 0.0, backing);
+            if dark {
+                (Color32::from_rgb(32, 46, 69), Color32::from_rgb(53, 71, 97))
+            } else {
+                (Color32::from_rgb(225, 233, 242), Color32::from_rgb(194, 207, 222))
+            }
+        };
         let grid = if self.zoom * 10.0 >= 6.0 { 10.0 } else { 50.0 };
         // Grid and rulers count from the machine origin corner (machine coordinates, mapped
         // to bed space for drawing), so they read like the controller's X/Y.
@@ -3211,7 +3285,17 @@ impl App {
             painter.text(on_bed(P::new(0.0, g)) + Vec2::new(y_dx, 0.0), y_align, format!("{g:.0}"), FontId::proportional(10.0), label_c);
             g += 50.0;
         }
-        painter.rect_stroke(bed, 0.0, Stroke::new(1.0, major), StrokeKind::Middle);
+        if surface.is_some() {
+            let reflective = matches!(material, PreviewMaterial::ClearAcrylic | PreviewMaterial::BlackAcrylic);
+            let edge = Stroke::new(1.0, Color32::from_white_alpha(if reflective { 175 } else { 96 }));
+            painter.line_segment([bed.left_bottom(), bed.left_top()], edge);
+            painter.line_segment([bed.left_top(), bed.right_top()], edge);
+            let bevel = Stroke::new(1.0, Color32::from_black_alpha(115));
+            painter.line_segment([bed.left_bottom(), bed.right_bottom()], bevel);
+            painter.line_segment([bed.right_bottom(), bed.right_top()], bevel);
+        } else {
+            painter.rect_stroke(bed, 0.0, Stroke::new(1.0, major), StrokeKind::Middle);
+        }
         // machine origin marker: (0, 0) with the X / Y axes pointing into the bed
         {
             let o = on_bed(P::new(0.0, 0.0));
@@ -3230,7 +3314,8 @@ impl App {
         let objects: Vec<(u64, u32, bool)> = self.project.objects.iter().map(|o| (o.id, o.layer, matches!(o.kind, ObjKind::Image(_)))).collect();
         for (idx, (id, lid, is_img)) in objects.iter().enumerate() {
             let Some(layer) = self.project.layer(*lid) else { continue };
-            if !layer.visible || !self.geom.object_bbox(idx).is_some_and(|bb| crate::viewcache::bbox_visible(&view, bb)) {
+            let Some(bb) = self.geom.object_bbox(idx) else { continue };
+            if !layer.visible || !crate::viewcache::bbox_visible(&view, bb) || !self.shows_object_outline(*id, bb) {
                 continue;
             }
             let color = c32(layer.color);
@@ -3239,6 +3324,11 @@ impl App {
             if *is_img {
                 let o = &self.project.objects[idx];
                 let corners = o.image_corners().map(|c| self.to_screen(c));
+                if physical {
+                    let stroke = if selected { sel_stroke } else { Stroke::new(1.0, color) };
+                    painter.add(Shape::closed_line(corners.to_vec(), stroke));
+                    continue;
+                }
                 let ObjKind::Image(img) = &o.kind else { continue };
                 let img = img.clone();
                 let tex = self.texture_for(&ctx, &img);
@@ -3270,10 +3360,14 @@ impl App {
                 }
                 for p in paths {
                     let pts = screen_pts(p);
-                    if selected {
-                        painter.add(Shape::line(pts.clone(), sel_stroke));
+                    if physical && selected {
+                        painter.add(Shape::line(pts, sel_stroke));
+                    } else {
+                        if selected {
+                            painter.add(Shape::line(pts.clone(), sel_stroke));
+                        }
+                        painter.add(Shape::line(pts, Stroke::new(1.2, color)));
                     }
-                    painter.add(Shape::line(pts, Stroke::new(1.2, color)));
                 }
             }
         }
@@ -3288,16 +3382,18 @@ impl App {
                     let from_uv = egui::emath::RectTransform::from_to(preview_raster::FULL_UV, bed);
                     painter.image(t.handle.id(), from_uv.transform_rect(t.key.raster.window.uv()), preview_raster::FULL_UV, Color32::WHITE);
                 }
-                let t_end = p.stats.seconds * self.preview_t as f64;
-                let prefix = &p.segs[..p.segs.partition_point(|s| s.t_end <= t_end + 1e-9)];
-                // Long travel moves only: per-row raster/fill hops would bury the burn preview.
-                let min_len = 4.0 / self.zoom as f64 + 3.0;
-                let rapid_stroke = Stroke::new(0.8, Color32::from_rgba_unmultiplied(230, 60, 60, 90));
-                for s in prefix.iter().filter(|s| s.s.is_none() && s.a.dist(s.b) > min_len).take(5000) {
-                    painter.line_segment([self.to_screen(s.a), self.to_screen(s.b)], rapid_stroke);
-                }
-                if let Some(head) = prefix.last() {
-                    painter.circle_stroke(self.to_screen(head.b), 5.0, Stroke::new(2.0, Color32::from_rgb(230, 60, 60)));
+                if !physical {
+                    let t_end = p.stats.seconds * self.preview_t as f64;
+                    let prefix = &p.segs[..p.segs.partition_point(|s| s.t_end <= t_end + 1e-9)];
+                    // Long travel moves only: per-row raster/fill hops would bury the burn preview.
+                    let min_len = 4.0 / self.zoom as f64 + 3.0;
+                    let rapid_stroke = Stroke::new(0.8, Color32::from_rgba_unmultiplied(230, 60, 60, 90));
+                    for s in prefix.iter().filter(|s| s.s.is_none() && s.a.dist(s.b) > min_len).take(5000) {
+                        painter.line_segment([self.to_screen(s.a), self.to_screen(s.b)], rapid_stroke);
+                    }
+                    if let Some(head) = prefix.last() {
+                        painter.circle_stroke(self.to_screen(head.b), 5.0, Stroke::new(2.0, Color32::from_rgb(230, 60, 60)));
+                    }
                 }
             }
         }
@@ -5572,6 +5668,54 @@ mod tests {
         app.zoom = 20.0;
         app.origin = Pos2::new(100.0, 400.0);
         canvas_frame(app, vec![]);
+    }
+
+    #[test]
+    fn material_preview_hit_skips_hidden_reference_over_output() {
+        let mut app = headless_app();
+        app.create_shape(P::new(20.0, 20.0), P::new(50.0, 50.0), false);
+        let output = app.project.objects[0].id;
+        let reference_layer = app.project.layers[0].id + 1;
+        let mut layer = Layer::with_mode(reference_layer, [0, 0, 0], LayerMode::Line);
+        layer.output = false;
+        app.project.layers.push(layer);
+        app.create_shape(P::new(30.0, 30.0), P::new(60.0, 60.0), false);
+        app.project.objects[1].layer = reference_layer;
+        let reference = app.project.objects[1].id;
+        let overlap = P::new(40.0, 40.0);
+        app.sel.clear();
+        assert_eq!(app.hit(overlap), Some(reference));
+        app.show_preview = true;
+        assert_eq!(app.hit(overlap), Some(output));
+        assert_eq!(app.hit(P::new(59.0, 59.0)), None);
+        app.sel.insert(reference);
+        assert_eq!(app.hit(overlap), Some(reference));
+        app.sel.clear();
+        app.settings.preview_material = PreviewMaterial::Flat;
+        assert_eq!(app.hit(overlap), Some(reference));
+    }
+
+    #[test]
+    fn material_preview_draws_and_hits_output_past_bed_edge() {
+        let mut app = headless_app();
+        app.settings.bed_width = 20.0;
+        app.settings.bed_height = 20.0;
+        app.create_shape(P::new(10.0, 10.0), P::new(20.0, 12.0), false);
+        let inside_corner = P::new(10.0, 10.0);
+        let outside_corner = P::new(22.0, 17.0);
+        app.create_shape(P::new(18.0, 13.0), outside_corner, false);
+        let outside = app.project.objects[1].id;
+        app.sel.clear();
+        app.show_preview = true;
+        setup_canvas(&mut app);
+        let frame = render_canvas(&mut app, vec![]);
+        let drew_corner = |corner| frame.shapes.iter().any(|clipped| {
+            matches!(&clipped.shape, Shape::Path(path) if path.points.len() == 5 && path.points.contains(&app.to_screen(corner)))
+        });
+        assert!(drew_corner(outside_corner));
+        assert!(!drew_corner(inside_corner));
+        assert_eq!(app.hit(P::new(21.0, 15.0)), Some(outside));
+        frame.drop_without_applying_deltas();
     }
 
     fn canvas_button(app: &mut App, pos: Pos2, pressed: bool) {

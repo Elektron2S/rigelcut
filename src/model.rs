@@ -850,6 +850,19 @@ impl Project {
     }
 }
 
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum PreviewMaterial {
+    #[default]
+    Birch,
+    Walnut,
+    ClearAcrylic,
+    BlackAcrylic,
+    Slate,
+    AnodizedAluminum,
+    Flat,
+}
+
 #[derive(Clone, Debug, Serialize, Deserialize)]
 #[serde(default)]
 pub struct Settings {
@@ -910,6 +923,7 @@ pub struct Settings {
     pub snap_grid: bool,
     /// Snap grid size in mm.
     pub snap_size: f64,
+    pub preview_material: PreviewMaterial,
     /// UI language code (e.g. `"en"`, `"pt"`, `"fr"`, `"it"`, `"ar"`, `"ja"`, `"zh"`).
     pub language: String,
 }
@@ -953,6 +967,7 @@ impl Default for Settings {
             rapid_gap_min: 0.0,
             snap_grid: false,
             snap_size: 1.0,
+            preview_material: PreviewMaterial::default(),
             language: crate::i18n::Language::En.code().into(),
         }
     }
@@ -1523,6 +1538,16 @@ mod tests {
         assert_eq!(s.start_from, StartFrom::Absolute);
         assert!(s.known_machines.is_empty());
         assert!(s.probe_new_machines, "files from before the machine probe still offer it");
+        assert_eq!(s.preview_material, PreviewMaterial::Birch);
+    }
+
+    #[test]
+    fn preview_material_round_trips_in_settings() {
+        let settings: Settings = serde_json::from_str(r#"{"preview_material":"clear_acrylic"}"#).unwrap();
+        let json = serde_json::to_value(&settings).unwrap();
+        assert_eq!(settings.preview_material, PreviewMaterial::ClearAcrylic);
+        assert_eq!(json["preview_material"], "clear_acrylic");
+        assert!(serde_json::from_str::<Settings>(r#"{"preview_material":"unknown"}"#).is_err());
     }
 
     #[test]
