@@ -366,9 +366,10 @@ impl App {
     fn start_resume(&mut self, rp: ResumeProgram) {
         let Some(Offer::Stream { program, checkpoint }) = self.resume.offer.take() else { return };
         let lines: Vec<String> = rp.gcode.lines().map(str::to_string).collect();
-        let stats = gcode::interpret(&rp.gcode, &self.settings, MAX_RATE, ACCEL).1;
+        let (segs, stats) = gcode::interpret(&rp.gcode, &self.settings, MAX_RATE, ACCEL);
         let from = rp.from;
         self.machine.begin_job(JobRun::new("Job", stats.lines, stats.seconds, Some(self.job_log_start(stats.seconds))));
+        self.begin_live_preview(segs, stats, false);
         self.resume.pending_reconnect_resume = false;
         self.resume.start_stream(checkpoint.gcode, program, Some(rp), self.machine.conn_port(), self.machine.status());
         self.log_checkpoint_warning();
@@ -413,6 +414,7 @@ mod tests {
             placement: app.job_placement(BBox::empty()).unwrap(),
             gcode: GCODE.into(),
             stats: gcode::Stats { lines: 8, ..Default::default() },
+            segs: Vec::new(),
             warnings: Vec::new(),
             checklist: Vec::new(),
             ticks: Vec::new(),

@@ -2155,6 +2155,8 @@ pub struct Seg {
     pub s: Option<u32>,
     /// G0 move (otherwise G1 with the laser on or off).
     pub rapid: bool,
+    /// One-based command number, excluding comments and blank lines like the streamer.
+    pub command: usize,
     /// Cumulative time at the end of this segment (seconds).
     pub t_end: f64,
 }
@@ -2420,7 +2422,7 @@ fn interpret_machine_lines(
             if keep_segs {
                 done += pos.dist(q);
                 let t_end = if chords > 0.0 { t0 + (t - t0) * (done / chords).min(1.0) } else { t };
-                segs.push(Seg { a: pos, b: q, s: burning.then_some(s), rapid: motion == Motion::Rapid, t_end });
+                segs.push(Seg { a: pos, b: q, s: burning.then_some(s), rapid: motion == Motion::Rapid, command: stats.lines, t_end });
             }
             pos = q;
         }
@@ -3641,6 +3643,16 @@ mod tests {
         assert_eq!(fmt_duration(59.4), "0m 59s");
         assert_eq!(fmt_duration(61.0), "1m 01s");
         assert_eq!(fmt_duration(3725.0), "1h 02m 05s");
+    }
+
+    #[test]
+    fn preview_segments_track_streamed_commands_including_arc_chords() {
+        let gcode = "; header\nG21\n\nG90\nG0 X10 Y0\nG3 X0 Y10 I-10 J0\n; footer\nM5\n";
+        let (segs, stats) = interpret(gcode, &Settings::default(), EST_MAX_RATE, EST_ACCEL);
+        assert_eq!(stats.lines, 5);
+        assert_eq!(segs[0].command, 3);
+        assert!(segs.len() > 2);
+        assert!(segs[1..].iter().all(|seg| seg.command == 4));
     }
 
     #[test]

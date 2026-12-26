@@ -40,6 +40,7 @@ mod history_file;
 mod lang_ui;
 mod layers_ui;
 mod partgen_ui;
+mod playback_ui;
 mod preview_raster;
 mod probe_ui;
 mod resume_ui;
@@ -146,6 +147,11 @@ struct Preview {
     segs: Vec<Seg>,
     stats: Stats,
     texture: Option<PreviewTexture>,
+}
+
+struct LivePreview {
+    path: Preview,
+    sd: bool,
 }
 
 struct PreviewTexture {
@@ -261,6 +267,7 @@ struct PendingStart {
     placement: JobPlacement,
     gcode: String,
     stats: Stats,
+    segs: Vec<Seg>,
     warnings: Vec<String>,
     /// Pre-start checklist items and their tick state (reset for every job).
     checklist: Vec<ChecklistEntry>,
@@ -334,11 +341,15 @@ pub struct App {
     saved_doc_rev: u64,
     preview_rev: u64,
     preview: Option<Preview>,
+    live_preview: Option<LivePreview>,
     show_preview: bool,
     show_preflight: bool,
     preflight_expanded: bool,
     preflight: Option<(PreflightKey, PreflightReport)>,
     preview_t: f32,
+    preview_playing: bool,
+    preview_started_frame: Option<u64>,
+    preview_speed: u32,
     cur_layer: Option<u32>,
     project_path: Option<PathBuf>,
     pending_unsaved: Option<PendingUnsaved>,
@@ -512,11 +523,15 @@ impl App {
             saved_doc_rev: 1,
             preview_rev: 0,
             preview: None,
+            live_preview: None,
             show_preview: false,
             show_preflight: true,
             preflight_expanded: false,
             preflight: None,
             preview_t: 1.0,
+            preview_playing: false,
+            preview_started_frame: None,
+            preview_speed: 1,
             cur_layer: None,
             project_path: None,
             pending_unsaved: None,
@@ -669,6 +684,7 @@ impl App {
         self.invalidate_preview();
     }
     fn invalidate_preview(&mut self) {
+        self.preview_playing = false;
         self.rev += 1;
     }
     fn do_undo(&mut self) {
@@ -1216,7 +1232,8 @@ impl App {
             return false;
         }
         let ctx = self.egui_ctx.clone();
-        let task = GenTask::spawn(self.rev, project, self.settings.clone(), opts, LIMITS, false, move || ctx.request_repaint());
+        let keep_segs = matches!(purpose, JobPurpose::Motion { action: MotionAction::Start, .. });
+        let task = GenTask::spawn(self.rev, project, self.settings.clone(), opts, LIMITS, keep_segs, move || ctx.request_repaint());
         self.job_gen = Some(JobGen { task, purpose });
         true
     }
@@ -1224,6 +1241,7 @@ impl App {
     /// Collect finished background runs. Called once per frame.
     fn poll_preview(&mut self) {
         if !self.show_preview {
+            self.preview_playing = false;
             self.preview_task = None; // dropping cancels it
         }
         if let Some(t) = &self.preview_task {
@@ -1238,7 +1256,7 @@ impl App {
                 Poll::Stale | Poll::Cancelled => self.preview_task = None,
                 Poll::Failed(error) => {
                     self.preview_task = None;
-                    self.show_preview = false;
+                    self.close_playback();
                     self.error(i18n::tf("msg.preview_failed", &[("error", &error.to_string())]));
                 }
             }
@@ -1348,7 +1366,7 @@ impl App {
             }
             2 => {
                 self.preview_task = None;
-                self.show_preview = false;
+                self.close_playback();
             }
             _ => {}
         }
@@ -1611,7 +1629,7 @@ impl App {
     }
 
     fn confirm_start(&mut self, out: GenOutput, placement: JobPlacement, warning: Option<&str>) {
-        let GenOutput { gcode: g, stats, notices, .. } = out;
+        let GenOutput { gcode: g, stats, notices, segs } = out;
         let mut warnings = Vec::new();
         if let Some(warning) = warning {
             warnings.push(warning.into());
@@ -1619,7 +1637,7 @@ impl App {
         warnings.extend(notices.iter().map(|notice| i18n::core(&notice.to_string())));
         let checklist = self.machine.start_checklist(&self.settings.checklist, self.project.air_assist_layer().as_deref());
         let ticks = vec![false; checklist.len()];
-        self.pending_start = Some(PendingStart { rev: self.rev, placement, gcode: g, stats, warnings, checklist, ticks });
+        self.pending_start = Some(PendingStart { rev: self.rev, placement, gcode: g, stats, segs, warnings, checklist, ticks });
     }
 
     fn over_wifi(&self) -> bool {
@@ -1640,15 +1658,17 @@ impl App {
             return;
         }
         let sd = self.over_wifi() && self.settings.sd_upload;
+        let (seconds, commands) = (p.stats.seconds, p.stats.lines);
+        self.begin_live_preview(p.segs, p.stats, sd);
         self.resume.started(&p.gcode, sd, self.machine.conn_port(), self.machine.status());
         self.log_checkpoint_warning();
         if sd {
-            self.machine.begin_sd_job(JobRun::new("SD job", 1000, p.stats.seconds, Some(self.job_log_start(p.stats.seconds))));
+            self.machine.begin_sd_job(JobRun::new("SD job", 1000, seconds, Some(self.job_log_start(seconds))));
             let _ = self.dev.send(DevCmd::UploadAndRun { name: "rigelcut.gcode".into(), gcode: p.gcode, http_port: self.settings.http_port });
             return;
         }
         let lines: Vec<String> = p.gcode.lines().map(str::to_string).collect();
-        self.machine.begin_job(JobRun::new("Job", p.stats.lines, p.stats.seconds, Some(self.job_log_start(p.stats.seconds))));
+        self.machine.begin_job(JobRun::new("Job", commands, seconds, Some(self.job_log_start(seconds))));
         let _ = self.dev.send(DevCmd::StartJob { name: "job".into(), lines });
     }
 
@@ -1791,6 +1811,7 @@ impl App {
                 }
             }
             MachineEffect::Disconnected { error, aborted_job } => {
+                self.live_preview = None;
                 self.cancel_frame_preflight();
                 self.pending_start = None;
                 if let Some(job) = &aborted_job {
@@ -1819,6 +1840,7 @@ impl App {
                 self.push_log(k, line)
             }
             MachineEffect::JobFinished(done) => {
+                self.live_preview = None;
                 self.resume.finished(&done.name, done.ok, done.acked, &done.raw_msg);
                 self.log_job(done.job, done.log_result);
                 let message = if done.ok {
@@ -1832,6 +1854,7 @@ impl App {
                 if done.ok { self.info(message) } else { self.error(message) }
             }
             MachineEffect::WorkerStopped { message, aborted_job } => {
+                self.live_preview = None;
                 self.cancel_frame_preflight();
                 if let Some(job) = &aborted_job {
                     self.resume.finished(&job.name, false, job.done, "connection worker crashed");
@@ -1861,7 +1884,7 @@ impl App {
         if !self.show_preview {
             return;
         }
-        if matches!(self.drag, Drag::None)
+        if self.live_preview.is_none() && matches!(self.drag, Drag::None)
             && (self.preview_rev != self.rev || self.preview.is_none())
             && self.preview_task.as_ref().is_none_or(|t| t.rev != self.rev)
         {
@@ -1877,9 +1900,10 @@ impl App {
                 move || c.request_repaint(),
             ));
         }
-        let t = self.preview_t;
+        let t_end = self.preview_seconds();
         let (bw, bh, smax) = (self.settings.bed_width, self.settings.bed_height, self.settings.s_max.max(1));
-        let Some(pv) = self.preview.as_mut() else { return };
+        let pv = if let Some(live) = &mut self.live_preview { Some(&mut live.path) } else { self.preview.as_mut() };
+        let Some(pv) = pv else { return };
         let visible = bed.intersect(viewport);
         if !visible.is_positive() {
             return;
@@ -1887,9 +1911,9 @@ impl App {
         let to_uv = egui::emath::RectTransform::from_to(bed, preview_raster::FULL_UV);
         let visible_uv = to_uv.transform_rect(visible);
         let raster = preview_raster::Raster::new(bw, bh, visible_uv);
-        if pv.texture.as_ref().is_none_or(|tex| !tex.key.covers(&raster, self.zoom, t, smax)) {
-            let t_end = pv.stats.seconds * t as f64;
-            let key = preview_raster::CacheKey::padded(bw, bh, visible_uv, self.zoom, t, smax);
+        let completed = pv.segs.partition_point(|s| s.t_end <= t_end);
+        if pv.texture.as_ref().is_none_or(|tex| !tex.key.covers(&raster, self.zoom, completed, smax)) {
+            let key = preview_raster::CacheKey::padded(bw, bh, visible_uv, self.zoom, completed, smax);
             let img = key.raster.image(&key.raster.burn(&pv.segs, t_end, smax));
             pv.texture = Some(PreviewTexture {
                 handle: ctx.load_texture("preview", img, egui::TextureOptions::NEAREST),
@@ -2944,7 +2968,7 @@ impl App {
             }
         });
         if self.show_preview
-            && let Some(p) = &self.preview
+            && let Some(p) = self.displayed_preview()
         {
             let mut stats = i18n::tf(
                 "laser.preview_stats",
@@ -2959,7 +2983,6 @@ impl App {
                 stats.push_str(&i18n::t("laser.preview_updating"));
             }
             ui.label(stats);
-            ui.add(egui::Slider::new(&mut self.preview_t, 0.0..=1.0).text(i18n::t("laser.preview_progress")).show_value(false));
         }
     }
 
@@ -3186,6 +3209,7 @@ impl App {
 
     fn canvas(&mut self, ui: &mut egui::Ui) {
         let rect = ui.available_rect_before_wrap();
+        self.playback_timeline(ui.ctx(), rect);
         let resp = ui.allocate_rect(rect, Sense::click_and_drag());
         let painter = ui.painter_at(rect);
         let ctx = ui.ctx().clone();
@@ -3474,21 +3498,23 @@ impl App {
         // preview overlay
         if self.show_preview {
             self.ensure_preview(&ctx, bed, painter.clip_rect().expand(1.0 / ctx.pixels_per_point()));
-            if let Some(p) = &self.preview {
+            if let Some(p) = self.displayed_preview() {
                 if let Some(t) = &p.texture {
                     let from_uv = egui::emath::RectTransform::from_to(preview_raster::FULL_UV, bed);
                     painter.image(t.handle.id(), from_uv.transform_rect(t.key.raster.window.uv()), preview_raster::FULL_UV, Color32::WHITE);
                 }
-                let t_end = p.stats.seconds * self.preview_t as f64;
-                let prefix = &p.segs[..p.segs.partition_point(|s| s.t_end <= t_end + 1e-9)];
+                let t_end = self.preview_seconds();
+                let prefix = &p.segs[..p.segs.partition_point(|s| s.t_end <= t_end)];
                 // Long travel moves only: per-row raster/fill hops would bury the burn preview.
                 let min_len = 4.0 / self.zoom as f64 + 3.0;
                 let rapid_stroke = Stroke::new(0.8, Color32::from_rgba_unmultiplied(230, 60, 60, 90));
                 for s in prefix.iter().filter(|s| s.s.is_none() && s.a.dist(s.b) > min_len).take(5000) {
                     painter.line_segment([self.to_screen(s.a), self.to_screen(s.b)], rapid_stroke);
                 }
-                if let Some(head) = prefix.last() {
-                    painter.circle_stroke(self.to_screen(head.b), 5.0, Stroke::new(2.0, Color32::from_rgb(230, 60, 60)));
+                if self.live_preview.is_none() && let Some(head) = playback_ui::sample_playback_head(&p.segs, t_end) {
+                    let active = &p.segs[head.seg_idx];
+                    playback_ui::draw_playback_head(&painter, self.to_screen(active.a), self.to_screen(head.pos),
+                        &head, self.settings.s_max, dark);
                 }
             }
         }
@@ -3783,6 +3809,7 @@ impl App {
     }
 
     fn shortcuts(&mut self, ctx: &egui::Context) {
+        self.playback_shortcut(ctx);
         if self.pending_unsaved.is_some() || ctx.egui_wants_keyboard_input() {
             return;
         }
@@ -6318,6 +6345,240 @@ mod tests {
 
     fn canvas_button(app: &mut App, pos: Pos2, pressed: bool) {
         canvas_button_with_modifiers(app, pos, pressed, Modifiers::NONE);
+    }
+
+    fn playback_app() -> App {
+        let mut app = headless_app();
+        app.settings.bed_width = 120.0;
+        app.settings.bed_height = 120.0;
+        app.show_preview = true;
+        app.preview_rev = app.rev;
+        app.preview = Some(Preview {
+            segs: vec![Seg { a: P::new(0.0, 0.0), b: P::new(30.0, 30.0), s: Some(500), rapid: false, command: 1, t_end: 100.0 }],
+            stats: Stats { seconds: 100.0, ..Default::default() },
+            texture: None,
+        });
+        app
+    }
+
+    fn canvas_text_position(output: &egui::FullOutput, label: &str) -> Pos2 {
+        fn position(shape: &Shape, label: &str) -> Option<Pos2> {
+            match shape {
+                Shape::Text(text) if text.galley.text() == label => Some(text.visual_bounding_rect().center()),
+                Shape::Vec(shapes) => shapes.iter().find_map(|shape| position(shape, label)),
+                _ => None,
+            }
+        }
+        output.shapes.iter().find_map(|shape| position(&shape.shape, label))
+            .unwrap_or_else(|| panic!("missing canvas label {label:?}"))
+    }
+
+    #[test]
+    fn canvas_timeline_buttons_speed_and_scrub_control_playback() {
+        let mut app = playback_app();
+        canvas_frame(&mut app, vec![]);
+        let click = |app: &mut App, label: &str| {
+            let output = render_canvas(app, vec![]);
+            let pos = canvas_text_position(&output, label);
+            output.drop_without_applying_deltas();
+            canvas_button(app, pos, true);
+            canvas_button(app, pos, false);
+        };
+        click(&mut app, &i18n::t("laser.playback_play"));
+        assert!(app.preview_playing);
+        assert_eq!(app.preview_t, 0.0, "playing from the end restarts");
+        click(&mut app, &i18n::t("laser.playback_pause"));
+        assert!(!app.preview_playing);
+        assert!(app.preview_t > 0.0);
+        click(&mut app, "1x");
+        click(&mut app, "25x");
+        assert_eq!(app.preview_speed, 25);
+
+        click(&mut app, &i18n::t("laser.playback_play"));
+        let output = render_canvas(&mut app, vec![]);
+        let elapsed = format!("{} / {}", gcode::fmt_duration(f64::from(app.preview_t) * 100.0), gcode::fmt_duration(100.0));
+        let readout = canvas_text_position(&output, &elapsed);
+        output.drop_without_applying_deltas();
+        let start = Pos2::new(readout.x - 150.0, readout.y);
+        canvas_button(&mut app, start, true);
+        assert!(!app.preview_playing);
+        let progress = app.preview_t;
+        let end = start + Vec2::new(45.0, 0.0);
+        canvas_frame(&mut app, vec![egui::Event::PointerMoved(end)]);
+        assert!(app.preview_t > progress, "the scrubber updates during the drag");
+        canvas_button(&mut app, end, false);
+        assert!(matches!(app.drag, Drag::None));
+        click(&mut app, &i18n::t("laser.playback_rewind"));
+        assert_eq!(app.preview_t, 0.0);
+        click(&mut app, &i18n::t("laser.playback_play"));
+        click(&mut app, &i18n::t("laser.playback_close"));
+        assert!(!app.preview_playing && !app.show_preview);
+    }
+
+    #[test]
+    fn canvas_playback_shortcut_respects_focus_and_empty_or_stale_preview() {
+        let mut app = playback_app();
+        let ctx = app.egui_ctx.clone();
+        let frame = |app: &mut App, events, focus_edit| {
+            ctx.run_ui(egui::RawInput { events, ..Default::default() }, |ui| {
+                app.playback_shortcut(ui.ctx());
+                if focus_edit {
+                    ui.text_edit_singleline(&mut app.console_in).request_focus();
+                }
+            }).drop_without_applying_deltas();
+        };
+        let space = |pressed| vec![egui::Event::Key {
+            key: Key::Space, physical_key: None, pressed, repeat: false, modifiers: Modifiers::NONE,
+        }];
+        frame(&mut app, space(true), false);
+        assert!(app.preview_playing && app.preview_t == 0.0);
+        frame(&mut app, space(false), true);
+        frame(&mut app, space(true), true);
+        assert!(app.preview_playing, "Space in a focused text edit does not pause");
+        app.invalidate_preview();
+        assert!(!app.preview_playing);
+        frame(&mut app, space(false), false);
+        frame(&mut app, space(true), false);
+        assert!(!app.preview_playing, "a stale preview cannot play");
+        app.preview_rev = app.rev;
+        app.preview.as_mut().unwrap().segs.clear();
+        frame(&mut app, space(false), false);
+        frame(&mut app, space(true), false);
+        assert!(!app.preview_playing, "an empty preview cannot play");
+    }
+
+    #[test]
+    fn canvas_playback_shortcut_leaves_space_for_focused_buttons() {
+        let mut app = playback_app();
+        let ctx = app.egui_ctx.clone();
+        ctx.run_ui(egui::RawInput::default(), |ui| {
+            ui.button(i18n::t("laser.playback_close")).request_focus();
+        }).drop_without_applying_deltas();
+        ctx.run_ui(egui::RawInput {
+            events: vec![egui::Event::Key {
+                key: Key::Space, physical_key: None, pressed: true, repeat: false, modifiers: Modifiers::NONE,
+            }],
+            ..Default::default()
+        }, |ui| {
+            app.playback_shortcut(ui.ctx());
+            if ui.button(i18n::t("laser.playback_close")).clicked() {
+                app.close_playback();
+            }
+        }).drop_without_applying_deltas();
+        assert!(!app.show_preview && !app.preview_playing);
+    }
+
+    #[test]
+    fn canvas_playback_shortcut_does_not_advance_on_start_or_resume_frame() {
+        let mut app = playback_app();
+        app.preview_speed = 50;
+        let ctx = app.egui_ctx.clone();
+        let frame = |app: &mut App, time, space: Option<bool>| {
+            let events = space.into_iter().map(|pressed| egui::Event::Key {
+                key: Key::Space, physical_key: None, pressed, repeat: false, modifiers: Modifiers::NONE,
+            }).collect();
+            ctx.run_ui(egui::RawInput {
+                screen_rect: Some(Rect::from_min_size(Pos2::ZERO, Vec2::new(640.0, 480.0))),
+                time: Some(time),
+                events,
+                ..Default::default()
+            }, |ui| {
+                app.playback_shortcut(ui.ctx());
+                app.canvas(ui);
+            }).drop_without_applying_deltas();
+        };
+        frame(&mut app, 1.0, None);
+        frame(&mut app, 2.0, Some(true));
+        assert!(app.preview_playing);
+        assert_eq!(app.preview_t, 0.0, "starting at 50x must not use the idle time");
+        frame(&mut app, 2.02, Some(false));
+        assert!((app.preview_t - 0.01).abs() < 1e-6);
+        frame(&mut app, 2.04, Some(true));
+        assert!(!app.preview_playing);
+        let paused_at = app.preview_t;
+        frame(&mut app, 2.06, Some(false));
+        frame(&mut app, 3.0, Some(true));
+        assert!(app.preview_playing);
+        assert_eq!(app.preview_t, paused_at, "resuming must not use the idle time");
+        frame(&mut app, 3.02, Some(false));
+        assert!((app.preview_t - paused_at - 0.01).abs() < 1e-6);
+    }
+
+    #[test]
+    fn canvas_timeline_follows_job_progress_and_unlocks_when_stopped() {
+        let mut app = playback_app();
+        let ctx = app.egui_ctx.clone();
+        let (segs, stats) = gcode::interpret(
+            "G21\nG90\nG0 X10\nM4 S500\n; comment\nG1 X100 F60\nM5\n",
+            &app.settings, MAX_RATE, ACCEL,
+        );
+        let total = stats.lines;
+        let first_move_end = segs[0].t_end;
+        let duration = stats.seconds;
+        app.preview_t = 0.25;
+        app.preview_playing = true;
+        app.show_preview = false;
+        app.machine.begin_job(JobRun::new("Job", total, duration, None));
+        app.begin_live_preview(segs, stats, false);
+        assert!(!app.show_preview, "opening the preview remains opt-in");
+        assert!(!app.preview_playing);
+        assert_eq!(app.preview_seconds(), 0.0);
+        app.show_preview = true;
+
+        let event = |app: &mut App, ev| {
+            let effect = app.machine.apply_event(ev);
+            app.apply_machine_effect(effect);
+        };
+        event(&mut app, DevEvent::Progress { done: 4, total });
+        event(&mut app, DevEvent::Status(device::Status { state: "Hold:0".into(), ..Default::default() }));
+        assert_eq!(app.preview_seconds(), first_move_end, "a non-motion command does not move the timeline");
+        assert_eq!(app.displayed_preview().unwrap().segs.len(), 2, "use the submitted job, not the editable design");
+        canvas_frame(&mut app, vec![]);
+        let output = render_canvas(&mut app, vec![]);
+        let play = canvas_text_position(&output, &i18n::t("laser.playback_play"));
+        let readout = format!("{} / {}", gcode::fmt_duration(first_move_end), gcode::fmt_duration(duration));
+        let scrub = canvas_text_position(&output, &readout) - Vec2::new(150.0, 0.0);
+        canvas_text_position(&output, &i18n::t("laser.playback_live"));
+        output.drop_without_applying_deltas();
+        for pos in [play, scrub] {
+            canvas_button(&mut app, pos, true);
+            canvas_button(&mut app, pos, false);
+        }
+        let space = |pressed| egui::Event::Key {
+            key: Key::Space, physical_key: None, pressed, repeat: false, modifiers: Modifiers::NONE,
+        };
+        let shortcut = |app: &mut App, pressed| {
+            ctx.run_ui(egui::RawInput { events: vec![space(pressed)], ..Default::default() }, |ui| {
+                app.playback_shortcut(ui.ctx());
+            }).drop_without_applying_deltas();
+        };
+        shortcut(&mut app, true);
+        assert!(!app.preview_playing);
+        assert_eq!(app.preview_t, 0.25);
+        assert_eq!(app.preview_seconds(), first_move_end);
+        event(&mut app, DevEvent::Progress { done: 5, total });
+        assert_eq!(app.preview_seconds(), duration);
+
+        event(&mut app, DevEvent::JobFinished { ok: false, msg: "Job stopped".into() });
+        assert_eq!(app.preview_seconds(), 25.0, "restore the manual preview position");
+        shortcut(&mut app, false);
+        shortcut(&mut app, true);
+        assert!(app.preview_playing);
+    }
+
+    #[test]
+    fn canvas_timeline_uses_controller_progress_for_sd_jobs() {
+        let mut app = playback_app();
+        let (segs, stats) = gcode::interpret("G1 X20 F60", &app.settings, MAX_RATE, ACCEL);
+        let duration = stats.seconds;
+        app.machine.begin_sd_job(JobRun::new("SD job", 1000, duration, None));
+        app.begin_live_preview(segs, stats, true);
+        assert_eq!(app.preview_seconds(), 0.0);
+        app.machine.apply_event(DevEvent::Progress { done: 250, total: 1000 });
+        assert_eq!(app.preview_seconds(), duration * 0.25);
+        let effect = app.machine.apply_event(DevEvent::Disconnected(None));
+        app.apply_machine_effect(effect);
+        assert!(app.live_preview.is_none());
     }
 
     fn canvas_button_with_modifiers(app: &mut App, pos: Pos2, pressed: bool, modifiers: Modifiers) {

@@ -588,8 +588,8 @@ mod tests {
     #[test]
     fn renders_line_and_text() {
         let segs = vec![
-            Seg { a: P::new(0.0, 0.0), b: P::new(10.0, 10.0), s: None, rapid: true, t_end: 1.0 },
-            Seg { a: P::new(10.0, 10.0), b: P::new(30.0, 10.0), s: Some(1000), rapid: false, t_end: 2.0 },
+            Seg { a: P::new(0.0, 0.0), b: P::new(10.0, 10.0), s: None, rapid: true, command: 1, t_end: 1.0 },
+            Seg { a: P::new(10.0, 10.0), b: P::new(30.0, 10.0), s: Some(1000), rapid: false, command: 2, t_end: 2.0 },
         ];
         let stats = Stats { lines: 2, cut_mm: 20.0, rapid_mm: 14.1, seconds: 2.0, bbox: Some(BBox { min: P::new(10.0, 10.0), max: P::new(30.0, 10.0) }), ..Stats::default() };
         let layers = vec![LayerSpan { first_seg: 0, name: "C00".into(), color: [255, 0, 0] }];
