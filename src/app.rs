@@ -70,7 +70,7 @@ enum Tab {
 enum Drag {
     None,
     Move { start: P, start_bb: BBox, orig: Vec<(u64, Affine)>, targets: Vec<BBox> },
-    Scale { anchor: P, corner: P, orig: Vec<(u64, Affine)>, targets: Vec<BBox>, snapped: [Option<f64>; 2] },
+    Scale { anchor: P, corner: P, size: (f64, f64), orig: Vec<(u64, Affine)>, targets: Vec<BBox>, snapped: [Option<f64>; 2] },
     Rotate { center: P, from: f64, turned: f64, orig: Vec<(u64, Affine)> },
     Rubber { start: Pos2 },
     Create { start: P },
@@ -5923,7 +5923,7 @@ mod tests {
         for lock in [false, true] {
             let mut app = two_shapes();
             app.lock_ratio = lock;
-            canvas_drag(&mut app, P::new(5.0, 4.5), P::new(9.8, 4.5), Modifiers::NONE);
+            canvas_drag(&mut app, P::new(5.0, 4.5), P::new(9.85, 4.5), Modifiers::NONE);
             assert!((app.sel_bbox().max.x - 10.0).abs() < 1e-9, "{:?}", app.sel_bbox());
             assert!(app.drag_guides().iter().any(|g| g.vertical && (g.at - 10.0).abs() < 1e-9));
         }
@@ -5974,6 +5974,20 @@ mod tests {
             canvas_drag(&mut app, middle, P::new(middle.x + 20.0, middle.y), Modifiers::ALT);
             assert!(matches!(app.drag, Drag::Move { .. }));
         }
+    }
+
+    #[test]
+    fn canvas_locked_scale_ignores_a_guide_that_would_drag_the_long_side_back() {
+        let mut app = two_shapes();
+        app.lock_ratio = true;
+        // 3 × 0.5 mm with its top on the other rectangle's bottom edge
+        app.project.objects[1].transform = Affine::translate(0.0, 7.5)
+            .then_after(&Affine::scale_about(1.0, 0.1, P::new(2.0, 2.0)))
+            .then_after(&app.project.objects[1].transform);
+        // 3 px up asks for 1.3×; snapping back would undo all of it
+        canvas_drag(&mut app, P::new(5.0, 10.0), P::new(5.5, 10.15), Modifiers::NONE);
+        assert_box(app.sel_bbox(), 2.0, 9.5, 5.9, 10.15);
+        assert!(app.drag_guides().is_empty());
     }
 
     #[test]

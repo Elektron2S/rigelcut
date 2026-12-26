@@ -64,7 +64,10 @@ impl App {
     pub(super) fn handle_drag(&self, handle: Handle, w: P) -> Drag {
         let orig = self.sel_transforms();
         match handle {
-            Handle::Scale { corner, anchor } => Drag::Scale { anchor, corner, orig, targets: self.snap_targets(), snapped: [None; 2] },
+            Handle::Scale { corner, anchor } => {
+                let bb = self.sel_bbox();
+                Drag::Scale { anchor, corner, size: (bb.width(), bb.height()), orig, targets: self.snap_targets(), snapped: [None; 2] }
+            }
             Handle::Rotate => {
                 let center = self.sel_bbox().center();
                 Drag::Rotate { center, from: angle_deg(center, w), turned: 0.0, orig }
@@ -90,7 +93,7 @@ impl App {
                 }
                 (Affine::translate(d.0, d.1), orig.clone())
             }
-            Drag::Scale { anchor, corner, orig, targets, snapped } => {
+            Drag::Scale { anchor, corner, size, orig, targets, snapped } => {
                 let mut p = grid.map_or(w, |g| arrange::snap_point(w, g));
                 let span = (corner.x - anchor.x, corner.y - anchor.y);
                 let active = [span.0.abs() > 1e-9, span.1.abs() > 1e-9];
@@ -100,15 +103,14 @@ impl App {
                 let (mut dx, mut dy) = (shift_to(w.x, 0), shift_to(w.y, 1));
                 let locked = self.lock_ratio != modifiers.shift;
                 if locked {
-                    // Only the axis driving the resize may snap.
-                    let reach = |v: f64, a: f64, s: f64, on: bool| if on { ((v - a) / s).abs() } else { 0.0 };
-                    let x = reach(p.x, anchor.x, span.0, active[0]);
-                    let y = reach(p.y, anchor.y, span.1, active[1]);
-                    if x > y {
-                        dy = None;
-                    } else if y > x {
-                        dx = None;
-                    }
+                    // The common factor moves every side, and a snap may move none of
+                    // them further than the threshold from where the pointer put it.
+                    let factor = |v: f64, a: f64, s: f64, on: bool| if on { ((v - a) / s).abs() } else { 0.0 };
+                    let asked = factor(w.x, anchor.x, span.0, active[0]).max(factor(w.y, anchor.y, span.1, active[1]));
+                    let long = size.0.max(size.1);
+                    let fits = |f: f64| (f - asked).abs() * long <= threshold;
+                    dx = dx.filter(|d| fits(factor(w.x + d, anchor.x, span.0, true)));
+                    dy = dy.filter(|d| fits(factor(w.y + d, anchor.y, span.1, true)));
                 }
                 if let Some(d) = dx {
                     p.x = w.x + d;
