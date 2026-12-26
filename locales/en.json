@@ -626,7 +626,7 @@
     "canvas.generating": "Generating G-code…",
     "canvas.wait_idle": "Connect and wait for the controller to report Idle",
     "canvas.frame_selected": "Frame selected",
-    "canvas.rotate_tip": "Drag to rotate. Hold Shift for 15° steps.",
+    "canvas.rotate_tip": "Drag to rotate. Hold Ctrl or Shift for 15° steps, Ctrl+Alt for 45° steps.",
     "canvas.scale_tip": "Drag to resize. Hold Shift to toggle the ratio lock.",
     "msg.test_failed": "Material test: {error}",
     "msg.test_free_spot": " on a free spot at {x}, {y} mm",

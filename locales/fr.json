@@ -626,7 +626,7 @@
     "canvas.generating": "Génération du G-code…",
     "canvas.wait_idle": "Connectez-vous et attendez que le contrôleur indique Idle",
     "canvas.frame_selected": "Cadrer la sélection",
-    "canvas.rotate_tip": "Faites glisser pour pivoter. Maintenez Maj pour des pas de 15°.",
+    "canvas.rotate_tip": "Faites glisser pour pivoter. Maintenez Ctrl ou Maj pour des pas de 15°, Ctrl+Alt pour des pas de 45°.",
     "canvas.scale_tip": "Faites glisser pour redimensionner. Maintenez Maj pour inverser le verrouillage des proportions.",
     "msg.test_failed": "Test de matériau : {error}",
     "msg.test_free_spot": " sur un emplacement libre en {x}, {y} mm",

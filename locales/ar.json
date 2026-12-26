@@ -626,7 +626,7 @@
     "canvas.generating": "جارٍ توليد G-code…",
     "canvas.wait_idle": "اتصل وانتظر حتى يبلّغ المتحكم بحالة Idle",
     "canvas.frame_selected": "تأطير المحدد",
-    "canvas.rotate_tip": "اسحب للتدوير. اضغط مع الاستمرار على Shift للتدوير بخطوات 15°.",
+    "canvas.rotate_tip": "اسحب للتدوير. اضغط مع الاستمرار على Ctrl أو Shift للتدوير بخطوات 15°، أو على Ctrl+Alt لخطوات 45°.",
     "canvas.scale_tip": "اسحب لتغيير الحجم. اضغط مع الاستمرار على Shift لعكس قفل النسبة.",
     "msg.test_failed": "اختبار الخامة: {error}",
     "msg.test_free_spot": " في مكان خالٍ عند {x}, {y} مم",

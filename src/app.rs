@@ -6070,6 +6070,21 @@ mod tests {
     }
 
     #[test]
+    fn canvas_rotation_locks_to_15_degrees_with_ctrl_and_45_with_ctrl_alt() {
+        let ctrl_alt = Modifiers::CTRL | Modifiers::ALT;
+        for (pointer, free, fine, coarse) in [(20.0, 20.0, 15.0, 0.0), (70.0, 70.0, 75.0, 90.0), (-130.0, -130.0, -135.0, -135.0), (170.0, 170.0, 165.0, 180.0)] {
+            for (modifiers, expected) in [(Modifiers::NONE, free), (Modifiers::CTRL, fine), (ctrl_alt, coarse)] {
+                let mut app = two_shapes();
+                // the handle starts straight above the centre
+                let (sin, cos) = f64::to_radians(90.0 + pointer).sin_cos();
+                canvas_drag(&mut app, P::new(3.5, 8.2), P::new(3.5 + 4.0 * cos, 4.5 + 4.0 * sin), modifiers);
+                let Drag::Rotate { turned, .. } = app.drag else { panic!("expected a rotation") };
+                assert!((turned - expected).abs() < 1e-3, "{pointer}° {modifiers:?}: {turned}");
+            }
+        }
+    }
+
+    #[test]
     fn canvas_edge_handle_scales_one_axis_unless_the_ratio_is_locked() {
         for (lock, modifiers, expected) in [
             (false, Modifiers::NONE, [2.0, 2.0, 8.0, 7.0]),

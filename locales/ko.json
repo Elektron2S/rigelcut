@@ -626,7 +626,7 @@
     "canvas.generating": "G-code 생성 중…",
     "canvas.wait_idle": "연결하고 컨트롤러가 Idle을 보고할 때까지 기다리세요",
     "canvas.frame_selected": "선택 항목 프레임",
-    "canvas.rotate_tip": "드래그하여 회전합니다. Shift를 누르면 15° 단위로 회전합니다.",
+    "canvas.rotate_tip": "드래그하여 회전합니다. Ctrl 또는 Shift를 누르면 15° 단위, Ctrl+Alt를 누르면 45° 단위로 회전합니다.",
     "canvas.scale_tip": "드래그하여 크기를 조절합니다. Shift를 누르면 비율 고정이 전환됩니다.",
     "msg.test_failed": "재료 테스트: {error}",
     "msg.test_free_spot": " (빈 공간 {x}, {y} mm)",

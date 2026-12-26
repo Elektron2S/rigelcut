@@ -626,7 +626,7 @@
     "canvas.generating": "Đang tạo G-code…",
     "canvas.wait_idle": "Kết nối và chờ bộ điều khiển báo Idle",
     "canvas.frame_selected": "Chạy khung vùng chọn",
-    "canvas.rotate_tip": "Kéo để xoay. Giữ Shift để xoay theo bước 15°.",
+    "canvas.rotate_tip": "Kéo để xoay. Giữ Ctrl hoặc Shift để xoay theo bước 15°, Ctrl+Alt để xoay theo bước 45°.",
     "canvas.scale_tip": "Kéo để đổi kích thước. Giữ Shift để bật/tắt khóa tỉ lệ.",
     "msg.test_failed": "Thử vật liệu: {error}",
     "msg.test_free_spot": " vào chỗ trống tại {x}, {y} mm",

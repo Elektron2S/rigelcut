@@ -626,7 +626,7 @@
     "canvas.generating": "G-code genereren…",
     "canvas.wait_idle": "Verbind en wacht tot de controller Idle meldt",
     "canvas.frame_selected": "Selectie omkaderen",
-    "canvas.rotate_tip": "Sleep om te draaien. Houd Shift ingedrukt voor stappen van 15°.",
+    "canvas.rotate_tip": "Sleep om te draaien. Houd Ctrl of Shift ingedrukt voor stappen van 15°, Ctrl+Alt voor stappen van 45°.",
     "canvas.scale_tip": "Sleep om het formaat te wijzigen. Houd Shift ingedrukt om de verhoudingsvergrendeling om te schakelen.",
     "msg.test_failed": "Materiaaltest: {error}",
     "msg.test_free_spot": " op een vrije plek bij {x}, {y} mm",

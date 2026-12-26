@@ -626,7 +626,7 @@
     "canvas.generating": "G-Code wird erzeugt…",
     "canvas.wait_idle": "Verbinden und warten, bis der Controller Idle meldet",
     "canvas.frame_selected": "Auswahl umrahmen",
-    "canvas.rotate_tip": "Zum Drehen ziehen. Umschalt gedrückt halten für 15°-Schritte.",
+    "canvas.rotate_tip": "Zum Drehen ziehen. Strg oder Umschalt gedrückt halten für 15°-Schritte, Strg+Alt für 45°-Schritte.",
     "canvas.scale_tip": "Zum Skalieren ziehen. Umschalt gedrückt halten, um die Seitenverhältnissperre umzuschalten.",
     "msg.test_failed": "Materialtest: {error}",
     "msg.test_free_spot": " auf einer freien Stelle bei {x}, {y} mm",

@@ -626,7 +626,7 @@
     "canvas.generating": "G-code üretiliyor…",
     "canvas.wait_idle": "Bağlanın ve denetleyicinin Idle bildirmesini bekleyin",
     "canvas.frame_selected": "Seçimi çerçevele",
-    "canvas.rotate_tip": "Döndürmek için sürükleyin. 15° adımlar için Shift tuşunu basılı tutun.",
+    "canvas.rotate_tip": "Döndürmek için sürükleyin. 15° adımlar için Ctrl veya Shift, 45° adımlar için Ctrl+Alt tuşlarını basılı tutun.",
     "canvas.scale_tip": "Boyutlandırmak için sürükleyin. Oran kilidini değiştirmek için Shift tuşunu basılı tutun.",
     "msg.test_failed": "Malzeme testi: {error}",
     "msg.test_free_spot": " (boş alanda, {x}, {y} mm)",

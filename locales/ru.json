@@ -626,7 +626,7 @@
     "canvas.generating": "Генерация G-code…",
     "canvas.wait_idle": "Подключитесь и дождитесь состояния Idle",
     "canvas.frame_selected": "Рамка по выделению",
-    "canvas.rotate_tip": "Перетащите для поворота. Удерживайте Shift для шага 15°.",
+    "canvas.rotate_tip": "Перетащите для поворота. Удерживайте Ctrl или Shift для шага 15°, Ctrl+Alt для шага 45°.",
     "canvas.scale_tip": "Перетащите для изменения размера. Удерживайте Shift, чтобы переключить сохранение пропорций.",
     "msg.test_failed": "Тест материала: {error}",
     "msg.test_free_spot": " на свободном месте в {x}, {y} мм",

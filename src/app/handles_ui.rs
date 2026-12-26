@@ -11,6 +11,7 @@ const ROTATE_STEM_PX: f32 = 24.0;
 /// Shortest side that still gets a handle in its middle.
 const EDGE_HANDLE_MIN_PX: f32 = 40.0;
 const ROTATE_STEP_DEG: f64 = 15.0;
+const ROTATE_COARSE_STEP_DEG: f64 = 45.0;
 
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub(super) enum Handle {
@@ -139,8 +140,13 @@ impl App {
             Drag::Rotate { center, from, turned, orig } => {
                 // shortest way round, in (-180, 180]
                 let mut deg = 180.0 - (180.0 - (angle_deg(*center, w) - *from)).rem_euclid(360.0);
-                if modifiers.shift {
-                    deg = (deg / ROTATE_STEP_DEG).round() * ROTATE_STEP_DEG;
+                let step = if modifiers.ctrl && modifiers.alt {
+                    Some(ROTATE_COARSE_STEP_DEG)
+                } else {
+                    (modifiers.ctrl || modifiers.shift).then_some(ROTATE_STEP_DEG)
+                };
+                if let Some(step) = step {
+                    deg = (deg / step).round() * step;
                 }
                 *turned = deg;
                 (Affine::rotate_about(deg, *center), orig.clone())

@@ -626,7 +626,7 @@
     "canvas.generating": "G-code を生成中…",
     "canvas.wait_idle": "接続してコントローラーが Idle になるまで待ってください",
     "canvas.frame_selected": "選択範囲の枠",
-    "canvas.rotate_tip": "ドラッグで回転します。Shiftを押すと15°刻みになります。",
+    "canvas.rotate_tip": "ドラッグで回転します。CtrlまたはShiftを押すと15°刻み、Ctrl+Altを押すと45°刻みになります。",
     "canvas.scale_tip": "ドラッグでサイズを変更します。Shiftを押すと縦横比の固定が切り替わります。",
     "msg.test_failed": "材料テスト：{error}",
     "msg.test_free_spot": "（空き位置 {x}, {y} mm）",

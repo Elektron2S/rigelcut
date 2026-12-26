@@ -626,7 +626,7 @@
     "canvas.generating": "Generowanie G-code…",
     "canvas.wait_idle": "Połącz i poczekaj, aż kontroler zgłosi Idle",
     "canvas.frame_selected": "Obrysuj zaznaczenie",
-    "canvas.rotate_tip": "Przeciągnij, aby obrócić. Przytrzymaj Shift, aby obracać co 15°.",
+    "canvas.rotate_tip": "Przeciągnij, aby obrócić. Przytrzymaj Ctrl lub Shift, aby obracać co 15°, albo Ctrl+Alt, aby obracać co 45°.",
     "canvas.scale_tip": "Przeciągnij, aby zmienić rozmiar. Przytrzymaj Shift, aby przełączyć blokadę proporcji.",
     "msg.test_failed": "Test materiału: {error}",
     "msg.test_free_spot": " w wolnym miejscu przy {x}, {y} mm",

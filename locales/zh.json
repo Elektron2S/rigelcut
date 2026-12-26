@@ -626,7 +626,7 @@
     "canvas.generating": "正在生成 G-code…",
     "canvas.wait_idle": "请连接并等待控制器报告 Idle",
     "canvas.frame_selected": "选区走边框",
-    "canvas.rotate_tip": "拖动以旋转。按住 Shift 以 15° 为步长。",
+    "canvas.rotate_tip": "拖动以旋转。按住 Ctrl 或 Shift 以 15° 为步长，按住 Ctrl+Alt 以 45° 为步长。",
     "canvas.scale_tip": "拖动以缩放。按住 Shift 切换比例锁定。",
     "msg.test_failed": "材料测试：{error}",
     "msg.test_free_spot": "（位于空白处 {x}, {y} mm）",

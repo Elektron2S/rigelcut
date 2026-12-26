@@ -626,7 +626,7 @@
     "canvas.generating": "G-code बन रहा है…",
     "canvas.wait_idle": "कनेक्ट करें और कंट्रोलर के Idle बताने की प्रतीक्षा करें",
     "canvas.frame_selected": "चयन को फ़्रेम करें",
-    "canvas.rotate_tip": "घुमाने के लिए खींचें। 15° के चरणों के लिए Shift दबाए रखें।",
+    "canvas.rotate_tip": "घुमाने के लिए खींचें। 15° के चरणों के लिए Ctrl या Shift, और 45° के चरणों के लिए Ctrl+Alt दबाए रखें।",
     "canvas.scale_tip": "आकार बदलने के लिए खींचें। अनुपात लॉक बदलने के लिए Shift दबाए रखें।",
     "msg.test_failed": "सामग्री परीक्षण: {error}",
     "msg.test_free_spot": " खाली जगह {x}, {y} मिमी पर",

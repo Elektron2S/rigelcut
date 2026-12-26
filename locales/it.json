@@ -626,7 +626,7 @@
     "canvas.generating": "Generazione G-code…",
     "canvas.wait_idle": "Connettiti e attendi che il controller segnali Idle",
     "canvas.frame_selected": "Cornice selezione",
-    "canvas.rotate_tip": "Trascina per ruotare. Tieni premuto Maiusc per passi di 15°.",
+    "canvas.rotate_tip": "Trascina per ruotare. Tieni premuto Ctrl o Maiusc per passi di 15°, Ctrl+Alt per passi di 45°.",
     "canvas.scale_tip": "Trascina per ridimensionare. Tieni premuto Maiusc per invertire il blocco delle proporzioni.",
     "msg.test_failed": "Test materiale: {error}",
     "msg.test_free_spot": " in un punto libero a {x}, {y} mm",

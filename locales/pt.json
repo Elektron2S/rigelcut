@@ -626,7 +626,7 @@
     "canvas.generating": "Gerando G-code…",
     "canvas.wait_idle": "Conecte e aguarde o controlador informar Idle",
     "canvas.frame_selected": "Enquadrar seleção",
-    "canvas.rotate_tip": "Arraste para girar. Segure Shift para passos de 15°.",
+    "canvas.rotate_tip": "Arraste para girar. Segure Ctrl ou Shift para passos de 15°, Ctrl+Alt para passos de 45°.",
     "canvas.scale_tip": "Arraste para redimensionar. Segure Shift para alternar o bloqueio de proporção.",
     "msg.test_failed": "Teste de material: {error}",
     "msg.test_free_spot": " em um espaço livre em {x}, {y} mm",

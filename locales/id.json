@@ -626,7 +626,7 @@
     "canvas.generating": "Membuat G-code…",
     "canvas.wait_idle": "Sambungkan dan tunggu pengontrol melaporkan Idle",
     "canvas.frame_selected": "Bingkai pilihan",
-    "canvas.rotate_tip": "Seret untuk memutar. Tahan Shift untuk langkah 15°.",
+    "canvas.rotate_tip": "Seret untuk memutar. Tahan Ctrl atau Shift untuk langkah 15°, Ctrl+Alt untuk langkah 45°.",
     "canvas.scale_tip": "Seret untuk mengubah ukuran. Tahan Shift untuk mengalihkan kunci rasio.",
     "msg.test_failed": "Uji material: {error}",
     "msg.test_free_spot": " di ruang kosong pada {x}, {y} mm",
