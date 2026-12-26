@@ -1660,7 +1660,6 @@ impl App {
             self.settings.show_machine_panel = true;
             self.chrome.layer_popover = false;
             self.fitted = false;
-            self.save_settings();
         }
         self.tab = Tab::Laser;
     }
