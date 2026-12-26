@@ -163,24 +163,7 @@ impl App {
 
         if !self.settings.minimal_chrome {
             self.chrome.layer_popover = false;
-            if !self.settings.show_sidebar {
-                egui::Area::new(egui::Id::unique("chrome_restore_sidebar"))
-                    .order(Order::Foreground)
-                    .fixed_pos(Pos2::new(canvas_rect.right() - 12.0, canvas_rect.top() + 12.0))
-                    .pivot(Align2::RIGHT_TOP)
-                    .constrain_to(bounds)
-                    .show(ctx, |ui| {
-                        floating_frame(ui).show(ui, |ui| {
-                            if ui
-                                .button(format!("◂ {}", i18n::t("chrome.panels")))
-                                .on_hover_text(i18n::t("chrome.show_panels_tip"))
-                                .clicked()
-                            {
-                                self.toggle_sidebar();
-                            }
-                        });
-                    });
-            }
+            self.sidebar_divider_handle(ctx, canvas_rect);
             return;
         }
 
@@ -195,6 +178,73 @@ impl App {
 
         self.minimal_toast(ctx, canvas_rect, bounds);
         self.minimal_tool_dock(ctx, canvas_rect, bounds);
+    }
+
+    /// Collapse/expand handle centered vertically on the canvas/sidebar division bar.
+    fn sidebar_divider_handle(&mut self, ctx: &egui::Context, canvas_rect: Rect) {
+        const HANDLE_W: f32 = 18.0;
+        const HANDLE_H: f32 = 52.0;
+
+        let open = self.settings.show_sidebar;
+        let glyph = if open { "▸" } else { "◂" };
+        let tip = if open {
+            i18n::t("chrome.hide_sidebar_tip")
+        } else {
+            i18n::t("chrome.show_panels_tip")
+        };
+
+        egui::Area::new(egui::Id::unique("chrome_sidebar_divider_handle"))
+            .order(Order::Foreground)
+            .fixed_pos(Pos2::new(canvas_rect.right() - HANDLE_W, canvas_rect.center().y - HANDLE_H * 0.5))
+            .show(ctx, |ui| {
+                let (rect, resp) = ui.allocate_exact_size(Vec2::new(HANDLE_W, HANDLE_H), Sense::click());
+                let dark = ui.visuals().dark_mode;
+                let hovered = resp.hovered();
+                let (fill, stroke, text_color) = if dark {
+                    (
+                        if hovered {
+                            Color32::from_rgba_unmultiplied(30, 46, 78, 248)
+                        } else {
+                            Color32::from_rgba_unmultiplied(15, 23, 42, 236)
+                        },
+                        Stroke::new(
+                            1.0,
+                            Color32::from_rgba_unmultiplied(124, 196, 255, if hovered { 145 } else { 72 }),
+                        ),
+                        if hovered {
+                            Color32::from_rgb(236, 245, 255)
+                        } else {
+                            ui.visuals().text_color()
+                        },
+                    )
+                } else {
+                    (
+                        if hovered {
+                            Color32::from_rgba_unmultiplied(232, 240, 252, 250)
+                        } else {
+                            Color32::from_rgba_unmultiplied(248, 249, 253, 240)
+                        },
+                        Stroke::new(
+                            1.0,
+                            Color32::from_rgba_unmultiplied(31, 95, 167, if hovered { 130 } else { 64 }),
+                        ),
+                        ui.visuals().text_color(),
+                    )
+                };
+                let radius = CornerRadius { nw: 8, sw: 8, ne: 0, se: 0 };
+                ui.painter().rect(rect, radius, fill, stroke, StrokeKind::Inside);
+                ui.painter().text(
+                    rect.center(),
+                    Align2::CENTER_CENTER,
+                    glyph,
+                    egui::FontId::proportional(13.0),
+                    text_color,
+                );
+                let resp = resp.on_hover_cursor(egui::CursorIcon::PointingHand).on_hover_text(tip);
+                if resp.clicked() {
+                    self.toggle_sidebar();
+                }
+            });
     }
 
     fn contextual_selection_bar(&mut self, ctx: &egui::Context, canvas_rect: Rect, bounds: Rect) -> Rect {

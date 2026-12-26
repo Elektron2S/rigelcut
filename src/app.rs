@@ -2393,14 +2393,7 @@ impl App {
     /// The "Cuts / Layers" section: the scrollable layer list, then the selected layer's settings.
     /// panel_height is the side panel's height, used to bound the list (see layers_ui.rs).
     fn layers_panel(&mut self, ui: &mut egui::Ui, panel_height: f32) {
-        ui.horizontal(|ui| {
-            ui.heading(i18n::t("layers.heading"));
-            ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                if ui.small_button("▸").on_hover_text(i18n::t("chrome.hide_sidebar_tip")).clicked() {
-                    self.toggle_sidebar();
-                }
-            });
-        });
+        ui.heading(i18n::t("layers.heading"));
         if self.project.layers.is_empty() {
             ui.weak(i18n::t("layers.empty_hint"));
         }
@@ -7078,6 +7071,7 @@ mod tests {
     fn minimal_chrome_and_collapsible_panels_expand_canvas() {
         let mut app = headless_app();
         app.settings_load_failed = true; // avoid writing settings.json during test
+        workspace_frame(&mut app, vec![]);
         let (normal_rect, normal_texts) = workspace_frame(&mut app, vec![]);
         assert!(normal_texts.iter().any(|(t, _)| t.contains("Cuts / Layers")));
         assert!(normal_texts.iter().any(|(t, _)| t == "Laser"));
@@ -7088,9 +7082,25 @@ mod tests {
         assert!(collapsed_machine_texts.iter().any(|(t, _)| t.contains("Cuts / Layers")));
         assert!(!collapsed_machine_texts.iter().any(|(t, _)| t == "Console"));
 
-        // Collapsing the sidebar widens the canvas and surfaces the floating Panels button.
-        app.toggle_sidebar();
-        workspace_frame(&mut app, vec![]);
+        // Sidebar divider handle sits vertically centered on the panel division bar and collapses/expands the sidebar.
+        let collapse_handle = normal_texts
+            .iter()
+            .find(|(t, _)| t == "▸")
+            .map(|(_, r)| *r)
+            .expect("sidebar collapse handle should be visible on divider");
+        assert!(
+            (collapse_handle.center().y - normal_rect.center().y).abs() < 6.0,
+            "collapse handle should be vertically centered on panel divider: {} vs {}",
+            collapse_handle.center().y,
+            normal_rect.center().y
+        );
+        assert!(
+            (collapse_handle.right() - normal_rect.right()).abs() < 12.0,
+            "collapse handle should sit on the right edge of the canvas divider"
+        );
+
+        click_workspace(&mut app, collapse_handle.center());
+        assert!(!app.settings.show_sidebar);
         let (no_sidebar_rect, no_sidebar_texts) = workspace_frame(&mut app, vec![]);
         assert!(
             no_sidebar_rect.width() > normal_rect.width() + 300.0,
@@ -7098,10 +7108,21 @@ mod tests {
             no_sidebar_rect.width(),
             normal_rect.width()
         );
-        assert!(no_sidebar_texts.iter().any(|(t, _)| t.contains("Panels")));
+        let expand_handle = no_sidebar_texts
+            .iter()
+            .find(|(t, _)| t == "◂")
+            .map(|(_, r)| *r)
+            .expect("sidebar expand handle should be visible when collapsed");
+        assert!(
+            (expand_handle.center().y - no_sidebar_rect.center().y).abs() < 6.0,
+            "expand handle should stay vertically centered on the divider edge"
+        );
+
+        // Clicking the expand handle restores the sidebar.
+        click_workspace(&mut app, expand_handle.center());
+        assert!(app.settings.show_sidebar);
 
         // Ctrl+\ toggles minimal chrome (Canvas focus), expanding canvas vertically too.
-        app.toggle_sidebar(); // restore normal mode first
         workspace_frame(&mut app, vec![]);
         let ctrl_backslash = egui::Event::Key {
             key: Key::Backslash,
