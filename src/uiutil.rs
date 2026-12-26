@@ -57,7 +57,94 @@ pub fn brand_icon() -> egui::IconData {
 pub fn apply_brand_theme(ctx: &egui::Context) {
     ctx.set_visuals_of(egui::Theme::Dark, brand_visuals(true));
     ctx.set_visuals_of(egui::Theme::Light, brand_visuals(false));
+    ctx.all_styles_mut(brand_metrics);
     install_system_fallback_fonts(ctx);
+}
+
+/// Length of hover, popup, window and tab transitions, in seconds.
+pub const TRANSITION: f32 = 0.12;
+
+/// Type scale, spacing and motion shared by both themes.
+fn brand_metrics(style: &mut egui::Style) {
+    use egui::{FontFamily::{Monospace, Proportional}, FontId, TextStyle};
+    style.text_styles = [
+        (TextStyle::Heading, FontId::new(16.0, Proportional)),
+        (TextStyle::Body, FontId::new(13.0, Proportional)),
+        (TextStyle::Button, FontId::new(13.0, Proportional)),
+        (TextStyle::Small, FontId::new(11.0, Proportional)),
+        (TextStyle::Monospace, FontId::new(12.5, Monospace)),
+    ]
+    .into();
+    style.animation_time = TRANSITION;
+    let s = &mut style.spacing;
+    s.item_spacing = egui::vec2(8.0, 5.0);
+    s.button_padding = egui::vec2(8.0, 3.0);
+    s.interact_size.y = 22.0;
+    s.window_margin = egui::Margin::same(12);
+    s.menu_margin = egui::Margin::same(8);
+    s.icon_width = 15.0;
+}
+
+/// Meaning of a coloured message; each theme has its own readable shade.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub enum Tone {
+    Success,
+    Warning,
+    Error,
+    Info,
+}
+
+pub fn tone(visuals: &egui::Visuals, tone: Tone) -> Color32 {
+    let (dark, light) = match tone {
+        Tone::Success => (Color32::from_rgb(101, 223, 171), Color32::from_rgb(15, 115, 79)),
+        Tone::Warning => (Color32::from_rgb(255, 186, 94), Color32::from_rgb(153, 84, 14)),
+        Tone::Error => (Color32::from_rgb(255, 125, 115), Color32::from_rgb(184, 35, 30)),
+        Tone::Info => (ICE, BLUE),
+    };
+    if visuals.dark_mode { dark } else { light }
+}
+
+/// Fills for buttons with white text.
+pub const GO_FILL: Color32 = Color32::from_rgb(28, 120, 62);
+pub const STOP_FILL: Color32 = Color32::from_rgb(185, 28, 28);
+
+/// The one button a dialog expects to be pressed.
+pub fn primary_button(label: impl Into<String>, fill: Color32) -> egui::Button<'static> {
+    egui::Button::new(egui::RichText::new(label.into()).color(Color32::WHITE).strong()).fill(fill)
+}
+
+/// Fade `ui` in whenever `key` differs from the value last shown under `id`.
+/// The first value is shown at once.
+pub fn fade_on_change<K>(ui: &mut egui::Ui, id: &str, key: K)
+where
+    K: Copy + PartialEq + Send + Sync + 'static,
+{
+    let id = egui::Id::unique(id);
+    let now = ui.input(|i| i.time);
+    let since = match ui.data(|d| d.get_temp::<(K, f64)>(id)) {
+        Some((shown, since)) if shown == key => since,
+        previous => {
+            let since = if previous.is_some() { now } else { f64::NEG_INFINITY };
+            ui.data_mut(|d| d.insert_temp(id, (key, since)));
+            since
+        }
+    };
+    let progress = ((now - since) as f32 / TRANSITION).clamp(0.0, 1.0);
+    if progress < 1.0 {
+        // never fully invisible: the first frame after a click already shows the new content
+        ui.multiply_opacity(egui::lerp(0.25..=1.0, progress));
+        ui.ctx().request_repaint();
+    }
+}
+
+/// egui's fonts, with Hack also backing proportional text so arrows and other
+/// symbols never show as empty boxes.
+fn base_fonts() -> egui::FontDefinitions {
+    let mut fonts = egui::FontDefinitions::default();
+    if let Some(list) = fonts.families.get_mut(&egui::FontFamily::Proportional) {
+        list.push("Hack".to_owned());
+    }
+    fonts
 }
 
 /// Register system fallbacks for scripts and letters absent from the default fonts.
@@ -170,9 +257,8 @@ pub fn install_system_fallback_fonts(ctx: &egui::Context) {
     let mut db = Database::new();
     db.load_system_fonts();
 
-    let mut fonts = egui::FontDefinitions::default();
+    let mut fonts = base_fonts();
     let mut loaded_faces = HashSet::new();
-    let mut added = false;
     let mut found_bits = FONT_PROBED;
 
     for (bit, key, names) in CANDIDATES {
@@ -212,15 +298,12 @@ pub fn install_system_fallback_fonts(ctx: &egui::Context) {
                     list.push((*key).to_string());
                 }
             }
-            added = true;
             break;
         }
     }
 
     SCRIPT_FONTS.store(found_bits, Ordering::Relaxed);
-    if added {
-        ctx.set_fonts(fonts);
-    }
+    ctx.set_fonts(fonts);
 }
 
 fn brand_visuals(dark: bool) -> egui::Visuals {
@@ -243,6 +326,8 @@ fn brand_visuals(dark: bool) -> egui::Visuals {
     v.widgets.noninteractive.fg_stroke.color = text;
     v.selection.bg_fill = if dark { Color32::from_rgb(24, 73, 127) } else { Color32::from_rgb(217, 235, 255) };
     v.selection.stroke = Stroke::new(1.0, accent);
+    v.window_corner_radius = 10.into();
+    v.menu_corner_radius = 8.into();
     let pressed = if dark { BLUE } else { Color32::from_rgb(191, 220, 255) };
     for (widget, fill, outline, foreground) in [
         (&mut v.widgets.inactive, button, border, text),
@@ -253,7 +338,8 @@ fn brand_visuals(dark: bool) -> egui::Visuals {
         widget.bg_fill = fill;
         widget.weak_bg_fill = fill;
         widget.bg_stroke = Stroke::new(1.0, outline);
-        widget.fg_stroke.color = foreground;
+        widget.fg_stroke = Stroke::new(1.5, foreground);
+        widget.corner_radius = 6.into();
     }
     v
 }
@@ -286,6 +372,83 @@ mod tests {
         assert_eq!(pixel(0, 0)[3], 0);
         assert_eq!(pixel(12, 64), MIDNIGHT.to_array());
         assert_eq!(pixel(64, 64), ICE.to_array());
+    }
+
+    fn contrast(a: Color32, b: Color32) -> f32 {
+        let luminance = |c: Color32| {
+            let channel = |v: u8| {
+                let v = f32::from(v) / 255.0;
+                if v <= 0.04045 { v / 12.92 } else { ((v + 0.055) / 1.055).powf(2.4) }
+            };
+            0.2126 * channel(c.r()) + 0.7152 * channel(c.g()) + 0.0722 * channel(c.b())
+        };
+        let (a, b) = (luminance(a), luminance(b));
+        (a.max(b) + 0.05) / (a.min(b) + 0.05)
+    }
+
+    #[test]
+    fn text_colours_meet_wcag_aa_in_both_themes() {
+        for dark in [true, false] {
+            let v = brand_visuals(dark);
+            let tones = [Tone::Success, Tone::Warning, Tone::Error, Tone::Info].map(|t| tone(&v, t));
+            for color in [v.text_color(), v.weak_text_color()].into_iter().chain(tones) {
+                for background in [v.panel_fill, v.extreme_bg_color] {
+                    assert!(contrast(color, background) >= 4.5, "dark={dark}: {color:?} on {background:?}");
+                }
+            }
+        }
+        for fill in [BLUE, GO_FILL, STOP_FILL] {
+            assert!(contrast(Color32::WHITE, fill) >= 4.5, "white on {fill:?}");
+        }
+    }
+
+    #[test]
+    fn both_themes_share_type_spacing_and_motion() {
+        let ctx = egui::Context::default();
+        apply_brand_theme(&ctx);
+        let (dark, light) = (ctx.style_of(egui::Theme::Dark), ctx.style_of(egui::Theme::Light));
+        assert_eq!(dark.text_styles, light.text_styles);
+        assert_eq!(dark.spacing, light.spacing);
+        assert_eq!((dark.animation_time, light.animation_time), (TRANSITION, TRANSITION));
+    }
+
+    #[test]
+    fn content_fades_only_after_a_change_and_then_settles() {
+        let ctx = egui::Context::default();
+        let run = |time: f64, key: u8| {
+            let input = egui::RawInput { time: Some(time), ..Default::default() };
+            let mut opacity = 0.0;
+            let mut out = ctx.run_ui(input, |ui| {
+                fade_on_change(ui, "test", key);
+                opacity = ui.opacity();
+            });
+            out.textures_delta.clear();
+            opacity
+        };
+        assert_eq!(run(1.0, 1), 1.0);
+        assert!(run(2.0, 2) < 0.5);
+        assert_eq!(run(2.5, 2), 1.0);
+    }
+
+    #[test]
+    fn interface_symbols_have_glyphs() {
+        let ctx = egui::Context::default();
+        ctx.set_fonts(base_fonts());
+        let mut out = ctx.run_ui(Default::default(), |_| {});
+        out.textures_delta.clear();
+        let english: serde_json::Value = serde_json::from_str(include_str!("../locales/en.json")).unwrap();
+        let symbols: String = english["strings"]
+            .as_object()
+            .unwrap()
+            .values()
+            .filter_map(|v| v.as_str())
+            .flat_map(str::chars)
+            .filter(|c| !c.is_ascii() && !c.is_alphanumeric())
+            .collect();
+        let font = egui::FontId::proportional(13.0);
+        let missing: std::collections::BTreeSet<char> =
+            symbols.chars().filter(|&c| !ctx.fonts_mut(|f| f.has_glyph(&font, c))).collect();
+        assert!(missing.is_empty(), "no glyph for {missing:?}");
     }
 
     #[test]
