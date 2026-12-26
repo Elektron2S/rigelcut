@@ -79,6 +79,7 @@
     "partgen.panel_right": "Правая сторона",
     "partgen.panel_top": "Крышка",
     "partgen.gauge_header": "ШИРИНА РЕЗА (мм)",
+    "preflight.off": "Предварительная проверка: выкл.",
     "preflight.overlay": "Предварительная проверка",
     "preflight.estimate": "Время работы лазера: {time}",
     "preflight.ready": "Готово",

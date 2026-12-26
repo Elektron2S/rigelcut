@@ -79,6 +79,7 @@
     "partgen.panel_right": "Right",
     "partgen.panel_top": "Top",
     "partgen.gauge_header": "KERF (mm)",
+    "preflight.off": "Preflight: Off",
     "preflight.overlay": "Preflight",
     "preflight.estimate": "Est. burn: {time}",
     "preflight.ready": "Ready",

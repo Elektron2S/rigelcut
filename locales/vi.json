@@ -79,6 +79,7 @@
     "partgen.panel_right": "Phải",
     "partgen.panel_top": "Nắp",
     "partgen.gauge_header": "BỀ RỘNG ĐƯỜNG CẮT (mm)",
+    "preflight.off": "Kiểm tra trước: tắt",
     "preflight.overlay": "Kiểm tra trước",
     "preflight.estimate": "Thời gian khắc/cắt ước tính: {time}",
     "preflight.ready": "Sẵn sàng",

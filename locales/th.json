@@ -79,6 +79,7 @@
     "partgen.panel_right": "ขวา",
     "partgen.panel_top": "ฝา",
     "partgen.gauge_header": "ความกว้างรอยตัด (มม.)",
+    "preflight.off": "ตรวจสอบก่อนเริ่ม: ปิด",
     "preflight.overlay": "ตรวจสอบก่อนเริ่ม",
     "preflight.estimate": "เวลาใช้เลเซอร์โดยประมาณ: {time}",
     "preflight.ready": "พร้อม",

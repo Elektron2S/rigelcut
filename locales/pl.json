@@ -79,6 +79,7 @@
     "partgen.panel_right": "Prawa strona",
     "partgen.panel_top": "Pokrywa",
     "partgen.gauge_header": "SZEROKOŚĆ CIĘCIA (mm)",
+    "preflight.off": "Kontrola wstępna: wył.",
     "preflight.overlay": "Kontrola wstępna",
     "preflight.estimate": "Szac. czas pracy: {time}",
     "preflight.ready": "Gotowe",

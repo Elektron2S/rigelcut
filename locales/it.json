@@ -79,6 +79,7 @@
     "partgen.panel_right": "Destra",
     "partgen.panel_top": "Coperchio",
     "partgen.gauge_header": "LARGHEZZA DI TAGLIO (mm)",
+    "preflight.off": "Controllo preliminare: disattivato",
     "preflight.overlay": "Controllo preliminare",
     "preflight.estimate": "Tempo laser stimato: {time}",
     "preflight.ready": "Pronto",

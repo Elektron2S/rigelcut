@@ -79,6 +79,7 @@
     "partgen.panel_right": "Rechts",
     "partgen.panel_top": "Deckel",
     "partgen.gauge_header": "SCHNITTFUGENBREITE (mm)",
+    "preflight.off": "Vorabprüfung: Aus",
     "preflight.overlay": "Vorabprüfung",
     "preflight.estimate": "Geschätzte Laserzeit: {time}",
     "preflight.ready": "Bereit",

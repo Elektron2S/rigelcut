@@ -79,6 +79,7 @@
     "partgen.panel_right": "اليمين",
     "partgen.panel_top": "الغطاء",
     "partgen.gauge_header": "عرض القطع (مم)",
+    "preflight.off": "فحص ما قبل التشغيل: متوقف",
     "preflight.overlay": "فحص ما قبل التشغيل",
     "preflight.estimate": "وقت الليزر التقريبي: {time}",
     "preflight.ready": "جاهز",

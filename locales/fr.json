@@ -79,6 +79,7 @@
     "partgen.panel_right": "Droite",
     "partgen.panel_top": "Couvercle",
     "partgen.gauge_header": "LARGEUR DE COUPE (mm)",
+    "preflight.off": "Vérification préalable : désactivée",
     "preflight.overlay": "Vérification préalable",
     "preflight.estimate": "Temps laser estimé : {time}",
     "preflight.ready": "Prêt",

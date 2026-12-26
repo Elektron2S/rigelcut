@@ -79,6 +79,7 @@
     "partgen.panel_right": "Kanan",
     "partgen.panel_top": "Tutup",
     "partgen.gauge_header": "LEBAR POTONG (mm)",
+    "preflight.off": "Pemeriksaan awal: nonaktif",
     "preflight.overlay": "Pemeriksaan awal",
     "preflight.estimate": "Perkiraan waktu laser: {time}",
     "preflight.ready": "Siap",
