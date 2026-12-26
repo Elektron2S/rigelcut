@@ -99,7 +99,7 @@ struct History {
     sort_col: usize,
     sort_desc: bool,
     filtered_idx: Vec<usize>,
-    index_key: Option<(String, usize, bool)>,
+    index_key: Option<(String, usize, bool, i18n::Language)>,
     confirm_clear: bool,
     open_error_tx: Sender<String>,
     open_error_rx: Receiver<String>,
@@ -107,8 +107,9 @@ struct History {
 
 impl History {
     fn refresh_index(&mut self) {
-        if self.index_key.as_ref().is_some_and(|(filter, col, desc)| {
-            (filter, *col, *desc) == (&self.filter, self.sort_col, self.sort_desc)
+        let language = i18n::current_language();
+        if self.index_key.as_ref().is_some_and(|(filter, col, desc, lang)| {
+            (filter, *col, *desc, *lang) == (&self.filter, self.sort_col, self.sort_desc, language)
         }) {
             return;
         }
@@ -116,19 +117,23 @@ impl History {
             .filter(|&i| joblog::matches_filter(&self.rows[i], &self.filter))
             .collect();
         idx.sort_by(|&a, &b| {
-            let (x, y) = (&self.rows[a], &self.rows[b]);
-            let order = match self.sort_col {
-                1 => x.file.to_lowercase().cmp(&y.file.to_lowercase()),
-                2 => x.connection.cmp(&y.connection),
-                3 => x.estimate_s.total_cmp(&y.estimate_s),
-                4 => x.duration_s.total_cmp(&y.duration_s),
-                5 => x.result.cmp(&y.result),
-                _ => x.start.cmp(&y.start),
-            };
+            let order = compare_records(&self.rows[a], &self.rows[b], self.sort_col, i18n::core);
             if self.sort_desc { order.reverse() } else { order }
         });
         self.filtered_idx = idx;
-        self.index_key = Some((self.filter.clone(), self.sort_col, self.sort_desc));
+        self.index_key = Some((self.filter.clone(), self.sort_col, self.sort_desc, language));
+    }
+}
+
+fn compare_records(x: &joblog::JobRecord, y: &joblog::JobRecord, col: usize, translate: impl Fn(&str) -> String) -> std::cmp::Ordering {
+    let shown = |value: &str| translate(value).to_lowercase();
+    match col {
+        1 => shown(&x.file).cmp(&shown(&y.file)),
+        2 => shown(&x.connection).cmp(&shown(&y.connection)),
+        3 => x.estimate_s.total_cmp(&y.estimate_s),
+        4 => x.duration_s.total_cmp(&y.duration_s),
+        5 => shown(&x.result).cmp(&shown(&y.result)),
+        _ => x.start.cmp(&y.start),
     }
 }
 
@@ -150,10 +155,10 @@ enum MotionAction {
 }
 
 impl MotionAction {
-    fn name(self) -> &'static str {
+    fn not_idle_key(self) -> &'static str {
         match self {
-            Self::Start => "Job",
-            Self::Frame => "Frame",
+            Self::Start => "msg.job_not_idle",
+            Self::Frame => "msg.frame_not_idle",
         }
     }
 }
@@ -203,9 +208,9 @@ impl BoundsPreflight {
         self.fits(bed, &BBox { min: rounded(self.design.min), max: rounded(self.design.max) })
     }
 
-    fn motion_warning(&self, bed: &BBox) -> Option<&'static str> {
+    fn motion_warning(&self, bed: &BBox) -> Option<String> {
         self.motion.filter(|bbox| !self.fits(bed, bbox))
-            .map(|_| "Job extends outside the bed area – soft limits will trigger an alarm.")
+            .map(|_| i18n::t("msg.job_outside"))
     }
 }
 
@@ -222,10 +227,10 @@ enum JobPurpose {
 impl JobPurpose {
     fn label(&self) -> &'static str {
         match self {
-            JobPurpose::Motion { action: MotionAction::Start, .. } => "Preparing job",
-            JobPurpose::Motion { action: MotionAction::Frame, .. } => "Preparing frame",
-            JobPurpose::Export(_) => "Exporting G-code",
-            JobPurpose::TestEstimate => "Estimating material test",
+            JobPurpose::Motion { action: MotionAction::Start, .. } => "task.job",
+            JobPurpose::Motion { action: MotionAction::Frame, .. } => "task.frame",
+            JobPurpose::Export(_) => "task.export",
+            JobPurpose::TestEstimate => "task.estimate",
         }
     }
 }
@@ -398,7 +403,7 @@ impl App {
             Ok(s) => (s, None),
             Err(e) => (
                 Settings::default(),
-                Some(format!("Could not load settings ({e:#}); using defaults without overwriting the file")),
+                Some(i18n::tf("core.settings.load_failed", &[("error", &format!("{e:#}"))])),
             ),
         };
         let settings_load_failed = settings_error.is_some();
@@ -542,7 +547,7 @@ impl App {
             return;
         }
         if let Err(e) = self.settings.save() {
-            let msg = format!("Could not save settings: {e:#}");
+            let msg = i18n::tf("msg.save_settings_failed", &[("error", &format!("{e:#}"))]);
             eprintln!("{msg}");
             self.error(msg);
         }
@@ -552,10 +557,10 @@ impl App {
         match self.settings.save() {
             Ok(()) => {
                 self.settings_load_failed = false;
-                self.info("Saved settings");
+                self.info(i18n::t("msg.saved_settings"));
             }
             Err(e) => {
-                let msg = format!("Could not save settings: {e:#}");
+                let msg = i18n::tf("msg.save_settings_failed", &[("error", &format!("{e:#}"))]);
                 eprintln!("{msg}");
                 self.error(msg);
             }
@@ -666,7 +671,7 @@ impl App {
 
     fn window_title(&self) -> String {
         let name = self.project_path.as_deref().and_then(Path::file_name)
-            .map_or(std::borrow::Cow::Borrowed("untitled"), |name| name.to_string_lossy());
+            .map_or_else(|| i18n::t("file.untitled").into(), |name| name.to_string_lossy());
         let marker = if self.is_dirty() { "*" } else { "" };
         format!("RigelCut — {marker}{name}")
     }
@@ -755,7 +760,7 @@ impl App {
                 self.changed();
                 self.mark_clean();
             }
-            Err(e) => self.error(format!("Open failed: {e:#}")),
+            Err(e) => self.error(i18n::tf("msg.open_failed", &[("error", &format!("{e:#}"))])),
         }
     }
 
@@ -775,7 +780,11 @@ impl App {
         let r = match ext {
             "dxf" => dxf::import_dxf(&mut self.project, path, self.settings.curve_tolerance).map(|(ids, report)| {
                 let s = report.summary();
-                note = format!(" on {} layer(s), drawn in {}{}", report.layers, report.units, if s.is_empty() { s } else { format!("; {s}") });
+                note = i18n::tf("msg.dxf_note", &[("layers", &report.layers.to_string()), ("units", &report.units.to_string())]);
+                if !s.is_empty() {
+                    note.push_str("; ");
+                    note.push_str(&i18n::core(&s));
+                }
                 ids
             }),
             _ => import::import_bitmap(&mut self.project, path, (self.settings.bed_width, self.settings.bed_height)),
@@ -784,12 +793,12 @@ impl App {
             Ok(ids) => {
                 self.record_edit(before);
                 self.sel = ids.iter().copied().collect();
-                self.info(format!("Imported {} object(s) from {}{note}", ids.len(), path.display()));
+                self.info(i18n::tf("msg.imported", &[("count", &ids.len().to_string()), ("path", &path.display().to_string()), ("note", &note)]));
                 true
             }
             Err(e) => {
                 self.project = before;
-                self.error(format!("Import failed: {e:#}"));
+                self.error(i18n::tf("msg.import_failed", &[("error", &format!("{e:#}"))]));
                 false
             }
         }
@@ -896,8 +905,10 @@ impl App {
                     self.sel.extend(ids_set);
                 }
                 let name = self.project.linked_file.as_ref().and_then(|p| p.file_name()).map(|f| f.to_string_lossy().into_owned()).unwrap_or_default();
-                let mut message = format!("{} {name} ({count} objects)", if had_linked { "Reloaded" } else { "Linked" });
+                let key = if had_linked { "msg.reloaded" } else { "msg.linked" };
+                let mut message = i18n::tf(key, &[("name", &name), ("count", &count.to_string())]);
                 if let Some(note) = report.notice() {
+                    let note = i18n::core(&note);
                     if report.masked_artwork_skipped {
                         message = note;
                     } else {
@@ -909,7 +920,7 @@ impl App {
                 true
             }
             Err(e) => {
-                self.error(format!("Loading {} failed: {e:#}", content.display()));
+                self.error(i18n::tf("msg.load_failed", &[("path", &content.display().to_string()), ("error", &format!("{e:#}"))]));
                 false
             }
         }
@@ -926,7 +937,7 @@ impl App {
         self.project.linked_file_stamp = None;
         self.link_seen = None;
         self.link_pending = None;
-        self.info("Unlinked: objects are now independent of the SVG file");
+        self.info(i18n::t("msg.unlinked"));
     }
 
     /// Poll the linked file; reload once a change has been stable for 300 ms.
@@ -975,7 +986,7 @@ impl App {
             Some(p) => (p, None),
             None => {
                 if self.project.objects.is_empty() {
-                    self.error("Nothing to edit – draw or import something first (or start Inkscape yourself and use Extensions → Laser → Send to RigelCut)");
+                    self.error(i18n::t("msg.nothing_to_edit"));
                     return;
                 }
                 // Write the design out as SVG, then link it so saves come back here.
@@ -992,7 +1003,7 @@ impl App {
                 }
                 let svg = crate::svg_export::to_svg(&self.project, (self.settings.bed_width, self.settings.bed_height));
                 if let Err(e) = std::fs::create_dir_all(&dir).and_then(|_| std::fs::write(&path, svg)) {
-                    self.error(format!("Could not write {}: {e}", path.display()));
+                    self.error(i18n::tf("msg.write_path_failed", &[("path", &path.display().to_string()), ("error", &e.to_string())]));
                     return;
                 }
                 (path.clone(), Some(path))
@@ -1009,7 +1020,7 @@ impl App {
             if new_link.is_some() {
                 let _ = std::fs::remove_file(&path);
             }
-            self.error(format!("Could not start Inkscape ({}): {e}", self.settings.inkscape_cmd));
+            self.error(i18n::tf("msg.inkscape_failed", &[("command", &self.settings.inkscape_cmd), ("error", &e.to_string())]));
             return;
         }
         if new_link.is_some() {
@@ -1024,7 +1035,7 @@ impl App {
                 return;
             }
         }
-        self.info(format!("Opened {} in Inkscape – save there (Ctrl+S) and it reloads here", path.display()));
+        self.info(i18n::tf("msg.inkscape_opened", &[("path", &path.display().to_string())]));
     }
 
     /// Remember `path` in the recent list and its folder as the last open (or save) folder.
@@ -1053,7 +1064,7 @@ impl App {
         // rfd returns None both for cancellation and when neither backend works.
         #[cfg(target_os = "linux")]
         if path.is_none() && !crate::file_picker::available() {
-            self.error(crate::file_picker::UNAVAILABLE);
+            self.error(i18n::core(crate::file_picker::UNAVAILABLE));
         }
         path
     }
@@ -1074,7 +1085,7 @@ impl App {
             self.open_any(path);
         } else {
             crate::recent::remove(&mut self.settings.recent_files, &path);
-            self.error(format!("File not found, removed from recent files: {}", path.display()));
+            self.error(i18n::tf("msg.recent_missing", &[("path", &path.display().to_string())]));
             self.save_settings();
         }
     }
@@ -1083,22 +1094,22 @@ impl App {
         let mut extensions = vec!["svg", "svgz", "dxf", "png", "jpg", "jpeg", "bmp", "gif", "webp", "tif", "tiff"];
         extensions.push(Project::EXTENSION);
         if let Some(p) = self.pick_file(|d| d
-            .add_filter("Supported", &extensions)
-            .add_filter("All files", &["*"]))
+            .add_filter(i18n::t("file.supported"), &extensions)
+            .add_filter(i18n::t("file.all"), &["*"]))
         {
             self.open_any(p);
         }
     }
 
     fn dialog_open(&mut self) {
-        if let Some(p) = self.pick_file(|d| d.add_filter("RigelCut project", &[Project::EXTENSION])) {
+        if let Some(p) = self.pick_file(|d| d.add_filter(i18n::t("file.project"), &[Project::EXTENSION])) {
             self.open_any(p);
         }
     }
 
     fn save_project(&mut self, save_as: bool) -> bool {
         let path = if save_as || self.project_path.is_none() {
-            self.save_file(|d| d.add_filter("RigelCut project", &[Project::EXTENSION]).set_file_name(format!("project.{}", Project::EXTENSION)))
+            self.save_file(|d| d.add_filter(i18n::t("file.project"), &[Project::EXTENSION]).set_file_name(format!("project.{}", Project::EXTENSION)))
         } else {
             self.project_path.clone()
         };
@@ -1111,14 +1122,14 @@ impl App {
         }
         match self.project.save(&path) {
             Ok(()) => {
-                self.info(format!("Saved {}", path.display()));
+                self.info(i18n::tf("msg.saved", &[("path", &path.display().to_string())]));
                 self.note_file(&path, true);
                 self.project_path = Some(path);
                 self.mark_clean();
                 true
             }
             Err(e) => {
-                self.error(format!("Save failed: {e:#}"));
+                self.error(i18n::tf("msg.save_failed", &[("error", &format!("{e:#}"))]));
                 false
             }
         }
@@ -1126,7 +1137,7 @@ impl App {
 
     fn save_gcode(&mut self) {
         if self.project.objects.is_empty() {
-            self.error("Nothing to export");
+            self.error(i18n::t("msg.nothing_to_export"));
             return;
         }
         let Some(mut path) = self.save_file(|d| d.add_filter("G-code", &["gcode", "nc", "gc"]).set_file_name("job.gcode"))
@@ -1142,7 +1153,7 @@ impl App {
     /// Start a background generation for `purpose`; refuses while one is running.
     fn spawn_job_gen(&mut self, project: Project, opts: JobOptions, purpose: JobPurpose) -> bool {
         if self.job_gen.is_some() {
-            self.error("Already generating G-code – wait for it or cancel it first");
+            self.error(i18n::t("msg.already_generating"));
             return false;
         }
         let ctx = self.egui_ctx.clone();
@@ -1169,7 +1180,7 @@ impl App {
                 Poll::Failed(error) => {
                     self.preview_task = None;
                     self.show_preview = false;
-                    self.error(format!("Preview failed: {error}"));
+                    self.error(i18n::tf("msg.preview_failed", &[("error", &error.to_string())]));
                 }
             }
         }
@@ -1197,22 +1208,22 @@ impl App {
         let out = match r {
             Poll::Done(out) => out,
             Poll::Cancelled => {
-                self.info(format!("{} cancelled", purpose.label()));
+                self.info(i18n::tf("msg.task_cancelled", &[("task", &i18n::t(purpose.label()))]));
                 return;
             }
             Poll::Failed(error) => {
-                self.error(format!("{} failed: {error}", purpose.label()));
+                self.error(i18n::tf("msg.task_failed", &[("task", &i18n::t(purpose.label())), ("error", &error.to_string())]));
                 return;
             }
             Poll::Stale => {
                 // The design changed while generating: never use the old G-code.
                 match purpose {
                     JobPurpose::Motion { action: MotionAction::Start, .. } => {
-                        self.info("Design changed while preparing the job – regenerating");
+                        self.info(i18n::t("msg.changed_regenerating"));
                         self.prepare_motion(MotionAction::Start);
                     }
                     JobPurpose::Motion { action: MotionAction::Frame, .. } =>
-                        self.error("Design changed – click Frame again."),
+                        self.error(i18n::t("msg.changed_frame")),
                     JobPurpose::Export(_) | JobPurpose::TestEstimate => {}
                 }
                 return;
@@ -1223,16 +1234,16 @@ impl App {
             JobPurpose::Motion { action, placement } => self.finish_motion(action, placement, out),
             JobPurpose::Export(path) => match std::fs::write(&path, out.gcode) {
                 Ok(()) => {
-                    self.info(format!("Wrote {}", path.display()));
+                    self.info(i18n::tf("msg.wrote", &[("path", &path.display().to_string())]));
                     if let Some(d) = crate::recent::canonical(&path).parent() {
                         self.settings.last_save_dir = Some(d.to_path_buf());
                         self.save_settings();
                     }
                 }
-                Err(e) => self.error(format!("Write failed: {e}")),
+                Err(e) => self.error(i18n::tf("msg.write_failed", &[("error", &e.to_string())])),
             },
             JobPurpose::TestEstimate => {
-                self.info(format!("Material test added – estimated {}. Frame it, then Start.", gcode::fmt_duration(out.stats.seconds)))
+                self.info(i18n::tf("msg.test_added", &[("duration", &gcode::fmt_duration(out.stats.seconds))]))
             }
         }
     }
@@ -1244,7 +1255,7 @@ impl App {
             rows.push((jg.purpose.label(), jg.task.progress(), 1));
         }
         if let Some(t) = self.preview_task.as_ref().filter(|t| t.started.elapsed() > GEN_BAR_DELAY) {
-            rows.push(("Updating preview", t.progress(), 2));
+            rows.push(("task.preview", t.progress(), 2));
         }
         if rows.is_empty() {
             return;
@@ -1259,9 +1270,9 @@ impl App {
                 for (label, f, which) in rows {
                     ui.horizontal(|ui| {
                         ui.spinner();
-                        ui.label(label);
+                        ui.label(i18n::t(label));
                         ui.add(egui::ProgressBar::new(f).desired_width(220.0).show_percentage());
-                        if ui.button("Cancel").clicked() {
+                        if ui.button(i18n::t("dialog.cancel")).clicked() {
                             cancel = which;
                         }
                     });
@@ -1307,12 +1318,12 @@ impl App {
             .filter(|o| self.sel.contains(&o.id) && matches!(o.kind, ObjKind::Vector(_)))
             .collect();
         if picked.len() < 2 && picked.iter().all(|o| crate::weld::closed_count(&o.world_paths()) < 2) {
-            self.error("Weld: select at least two overlapping shapes");
+            self.error(i18n::t("msg.weld_two"));
             return;
         }
         let layer = picked[0].layer;
         if picked.iter().any(|o| o.layer != layer) {
-            self.error("Weld: the selected objects are on different layers – move them to one layer first");
+            self.error(i18n::t("msg.weld_layers"));
             return;
         }
         let groups: Vec<Vec<PathData>> = picked.iter().map(|o| o.world_paths()).collect();
@@ -1322,7 +1333,7 @@ impl App {
             groups.iter().zip(&picked).map(|(paths, o)| (paths.as_slice(), fill && o.nonzero_fill)),
         );
         if crate::weld::closed_count(&paths) == 0 {
-            self.error("Weld: the selection has no closed shapes");
+            self.error(i18n::t("msg.weld_no_closed"));
             return;
         }
         let after = crate::weld::closed_count(&paths);
@@ -1337,7 +1348,7 @@ impl App {
         self.project.objects.insert(at.min(self.project.objects.len()), obj);
         self.sel.clear();
         self.sel.insert(id);
-        self.info(format!("Welded {n} object(s): {before} closed contours → {after}"));
+        self.info(i18n::tf("msg.welded", &[("count", &n.to_string()), ("before", &before.to_string()), ("after", &after.to_string())]));
     }
 
     fn duplicate_selection(&mut self) {
@@ -1475,19 +1486,19 @@ impl App {
 
     fn prepare_motion(&mut self, action: MotionAction) {
         if !self.machine.can_start_job() {
-            self.error(format!("{} not started – connect and wait for the controller to report Idle", action.name()));
+            self.error(i18n::t(action.not_idle_key()));
             return;
         }
         let bb = self.project.output_bbox();
         if bb.is_empty() {
-            self.error(match action {
-                MotionAction::Start => "Nothing to burn (no output layers with objects)",
-                MotionAction::Frame => "Nothing to frame",
-            });
+            self.error(i18n::t(match action {
+                MotionAction::Start => "msg.nothing_to_burn",
+                MotionAction::Frame => "msg.nothing_to_frame",
+            }));
             return;
         }
         let Some(placement) = self.job_placement(bb) else {
-            self.error("Current position unknown – wait for a status report");
+            self.error(i18n::t("msg.no_position"));
             return;
         };
         self.spawn_job_gen(self.project.clone(), JobOptions { offset: placement.offset }, JobPurpose::Motion { action, placement });
@@ -1495,24 +1506,24 @@ impl App {
 
     fn finish_motion(&mut self, action: MotionAction, placement: JobPlacement, out: GenOutput) {
         if !self.machine.can_start_job() {
-            self.error(format!("{} not started – connect and wait for the controller to report Idle", action.name()));
+            self.error(i18n::t(action.not_idle_key()));
             return;
         }
         if self.job_placement(placement.design) != Some(placement) {
-            let button = match action {
-                MotionAction::Start => "Start",
-                MotionAction::Frame => "Frame",
-            };
-            self.error(format!("Job placement changed or is unknown – click {button} again."));
+            self.error(i18n::t(match action {
+                MotionAction::Start => "msg.placement_start",
+                MotionAction::Frame => "msg.placement_frame",
+            }));
             return;
         }
         let bounds = placement.preflight(&out.stats);
         let bed = self.bed_bbox();
         let warning = bounds.motion_warning(&bed);
+        let warning = warning.as_deref();
         match action {
             MotionAction::Start => self.confirm_start(out, placement, warning),
             MotionAction::Frame if !bounds.frame_fits(&bed) => {
-                self.error("Frame outline extends outside the bed area – no frame was sent.");
+                self.error(i18n::t("msg.frame_outside"));
             }
             MotionAction::Frame => {
                 if let Some(warning) = warning {
@@ -1543,7 +1554,7 @@ impl App {
         if let Some(warning) = warning {
             warnings.push(warning.into());
         }
-        warnings.extend(notices.iter().map(ToString::to_string));
+        warnings.extend(notices.iter().map(|notice| i18n::core(&notice.to_string())));
         let checklist = self.machine.start_checklist(&self.settings.checklist, self.project.air_assist_layer().as_deref());
         let ticks = vec![false; checklist.len()];
         self.pending_start = Some(PendingStart { rev: self.rev, placement, gcode: g, stats, warnings, checklist, ticks });
@@ -1555,15 +1566,15 @@ impl App {
 
     fn start_job(&mut self, p: PendingStart) {
         if !self.machine.can_start_job() {
-            self.error("Job not started – connect and wait for the controller to report Idle");
+            self.error(i18n::t("msg.job_not_idle"));
             return;
         }
         if p.rev != self.rev {
-            self.error("Design changed – click Start again to review the updated job.");
+            self.error(i18n::t("msg.changed_start"));
             return;
         }
         if self.job_placement(p.placement.design) != Some(p.placement) {
-            self.error("Job placement changed or is unknown – click Start again to review the updated job.");
+            self.error(i18n::t("msg.placement_review"));
             return;
         }
         let sd = self.over_wifi() && self.settings.sd_upload;
@@ -1602,21 +1613,21 @@ impl App {
 
     fn frame_selection(&mut self) {
         if !self.machine.can_start_job() {
-            self.error("Frame not started – connect and wait for the controller to report Idle");
+            self.error(i18n::t("msg.frame_not_idle"));
             return;
         }
         let bb = self.project.selection_output_bbox(&self.sel);
         if bb.is_empty() {
-            self.error("Nothing selected to frame");
+            self.error(i18n::t("msg.nothing_selected_frame"));
             return;
         }
         let Some(placement) = self.job_placement(bb) else {
-            self.error("Current position unknown – wait for a status report");
+            self.error(i18n::t("msg.no_position"));
             return;
         };
         let bounds = BoundsPreflight { design: placement.placed_design(), motion: None, work_offset: placement.work_offset };
         if !bounds.frame_fits(&self.bed_bbox()) {
-            self.error("Frame outline extends outside the bed area – no frame was sent.");
+            self.error(i18n::t("msg.frame_outside"));
             return;
         }
         let outline = gcode::frame_outline_for_selection(&self.project, &self.sel, bb, self.settings.frame_shape);
@@ -1632,7 +1643,7 @@ impl App {
     /// 3×3 picker for which point of the job's bounding box sits at the head.
     fn anchor_picker(&mut self, ui: &mut egui::Ui) {
         ui.horizontal(|ui| {
-            ui.label("Head at job's").on_hover_text("Which point of the job's bounding box is placed at the current laser position");
+            ui.label(i18n::t("anchor.label")).on_hover_text(i18n::t("anchor.tip"));
             egui::Grid::new("start_anchor").spacing(Vec2::splat(2.0)).show(ui, |ui| {
                 for (i, a) in StartAnchor::GRID.into_iter().enumerate() {
                     let on = self.settings.start_anchor == a;
@@ -1641,7 +1652,7 @@ impl App {
                     let fill = if on { v.selection.bg_fill } else if resp.hovered() { v.widgets.hovered.bg_fill } else { v.widgets.inactive.bg_fill };
                     ui.painter().rect_filled(rect, 2.0, fill);
                     ui.painter().circle_filled(rect.center(), if on { 4.0 } else { 2.0 }, if on { v.selection.stroke.color } else { v.weak_text_color() });
-                    if resp.on_hover_text(a.label()).clicked() {
+                    if resp.on_hover_text(i18n::core(a.label())).clicked() {
                         self.settings.start_anchor = a;
                     }
                     if i % 3 == 2 {
@@ -1649,18 +1660,18 @@ impl App {
                     }
                 }
             });
-            ui.weak(self.settings.start_anchor.label());
+            ui.weak(i18n::core(self.settings.start_anchor.label()));
         });
         match self.landing_bbox() {
             None if self.machine.status().is_none() => {
-                ui.weak("Head position unknown – connect to place the job.");
+                ui.weak(i18n::t("anchor.unknown"));
             }
             Some(b) if !self.bed_bbox().contains_box(&b) => {
                 ui.colored_label(
                     Color32::from_rgb(220, 120, 0),
-                    format!(
-                        "⚠ From here the job would leave the bed (machine X {:.1}…{:.1}, Y {:.1}…{:.1}). Move the head or pick another anchor.",
-                        b.min.x, b.max.x, b.min.y, b.max.y
+                    i18n::tf(
+                        "anchor.leave_bed",
+                        &[("x1", &format!("{:.1}", b.min.x)), ("x2", &format!("{:.1}", b.max.x)), ("y1", &format!("{:.1}", b.min.y)), ("y2", &format!("{:.1}", b.max.y))],
                     ),
                 );
             }
@@ -1701,9 +1712,9 @@ impl App {
     fn apply_machine_effect(&mut self, effect: MachineEffect) {
         match effect {
             MachineEffect::None => {}
-            MachineEffect::Connecting { port } => self.push_log(LogKind::Info, format!("Connecting to {port}…")),
+            MachineEffect::Connecting { port } => self.push_log(LogKind::Info, i18n::tf("msg.connecting", &[("port", &port)])),
             MachineEffect::Connected { banner, port } => {
-                self.push_log(LogKind::Info, format!("Connected: {banner}"));
+                self.push_log(LogKind::Info, i18n::tf("msg.connected", &[("banner", &banner)]));
                 if port != device::SIMULATOR && self.settings.probe_new_machines && !self.settings.known_machines.contains(&port) {
                     self.open_setup(false);
                 }
@@ -1717,28 +1728,40 @@ impl App {
                 }
                 match error {
                     Some(e) => {
+                        let e = i18n::core(&e);
                         self.push_log(LogKind::Error, e.clone());
                         self.error(e);
                     }
-                    None => self.push_log(LogKind::Info, "Disconnected".into()),
+                    None => self.push_log(LogKind::Info, i18n::t("laser.state.disconnected")),
                 }
             }
             MachineEffect::Rehandshaking => {
                 self.cancel_frame_preflight();
                 self.pending_start = None;
             }
-            MachineEffect::Log(k, line) => self.push_log(k, line),
+            MachineEffect::Log(k, line) => {
+                let line = if matches!(k, LogKind::Info | LogKind::Error) { i18n::core(&line) } else { line };
+                self.push_log(k, line)
+            }
             MachineEffect::JobFinished(done) => {
                 self.resume.finished(&done.name, done.ok, done.acked, &done.raw_msg, done.last_pos);
                 self.log_job(done.job, done.log_result);
-                self.push_log(if done.ok { LogKind::Info } else { LogKind::Error }, done.message.clone());
-                if done.ok { self.info(done.message) } else { self.error(done.message) }
+                let message = if done.ok {
+                    i18n::core(&done.message)
+                } else if done.name.is_empty() {
+                    i18n::core(&done.raw_msg)
+                } else {
+                    format!("{}: {}", i18n::core(&done.name), i18n::core(&done.raw_msg))
+                };
+                self.push_log(if done.ok { LogKind::Info } else { LogKind::Error }, message.clone());
+                if done.ok { self.info(message) } else { self.error(message) }
             }
             MachineEffect::WorkerStopped { message, aborted_job } => {
                 self.cancel_frame_preflight();
                 self.log_job(aborted_job, "disconnected".into());
                 self.pending_start = None;
-                self.push_log(LogKind::Error, message.into());
+                let message = i18n::core(message);
+                self.push_log(LogKind::Error, message.clone());
                 self.error(message);
             }
         }
@@ -1922,10 +1945,10 @@ impl App {
 
     fn port_label(&self, p: &str) -> String {
         if p.is_empty() {
-            return "Select a port…".into();
+            return i18n::t("laser.select_port");
         }
         if p == device::SIMULATOR {
-            return "🖥 Simulator".into();
+            return i18n::t("laser.simulator");
         }
         if let Some((_, l)) = self.settings.wifi_hosts.iter().find(|(u, _)| u == p) {
             return format!("📶 {l}");
@@ -1986,16 +2009,16 @@ impl App {
         if let Some(found) = done {
             self.search = None;
             if found.is_empty() {
-                self.error("No laser controller found on the network (is WiFi configured?)");
+                self.error(i18n::t("msg.no_controller_found"));
             } else {
                 for f in &found {
-                    self.push_log(LogKind::Info, format!("Found {} at {} {}", f.name, f.url(), f.status));
+                    self.push_log(LogKind::Info, i18n::tf("msg.found_at", &[("name", &f.name), ("url", &f.url()), ("status", &f.status)]));
                     self.remember_host(f.url(), f.label());
                 }
                 if found.len() == 1 && self.machine.is_disconnected() {
                     self.settings.port = found[0].url();
                 }
-                self.info(format!("Found {} controller(s) on WiFi", found.len()));
+                self.info(i18n::tf("msg.found_count", &[("count", &found.len().to_string())]));
             }
         }
     }
@@ -2005,10 +2028,10 @@ impl App {
         let n = self.presets.store.presets.len();
         let json = match self.presets.store.to_json() {
             Ok(j) => j,
-            Err(e) => return self.error(format!("Could not export presets: {e}")),
+            Err(e) => return self.error(i18n::tf("msg.presets_export_failed", &[("error", &e.to_string())])),
         };
         let Some(mut path) = self.save_file(|d| {
-            d.add_filter("Material presets", &["json"]).add_filter("All files", &["*"]).set_file_name("material-presets.json")
+            d.add_filter(i18n::t("file.presets"), &["json"]).add_filter(i18n::t("file.all"), &["*"]).set_file_name("material-presets.json")
         }) else {
             return;
         };
@@ -2016,20 +2039,20 @@ impl App {
             path.set_extension("json");
         }
         match std::fs::write(&path, json) {
-            Ok(()) => self.info(format!("Exported {n} preset(s) to {}", path.display())),
-            Err(e) => self.error(format!("Could not save {}: {e}", path.display())),
+            Ok(()) => self.info(i18n::tf("msg.presets_exported", &[("count", &n.to_string()), ("path", &path.display().to_string())])),
+            Err(e) => self.error(i18n::tf("msg.save_path_failed", &[("path", &path.display().to_string()), ("error", &e.to_string())])),
         }
     }
 
     /// Materials → Load presets…
     fn load_presets(&mut self) {
-        let Some(path) = self.pick_file(|d| d.add_filter("Material presets", &["json"]).add_filter("All files", &["*"])) else {
+        let Some(path) = self.pick_file(|d| d.add_filter(i18n::t("file.presets"), &["json"]).add_filter(i18n::t("file.all"), &["*"])) else {
             return;
         };
         let name = path.file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_default();
         let text = match std::fs::read_to_string(&path) {
             Ok(t) => t,
-            Err(e) => return self.error(format!("Could not read {}: {e}", path.display())),
+            Err(e) => return self.error(i18n::tf("msg.read_path_failed", &[("path", &path.display().to_string()), ("error", &e.to_string())])),
         };
         match MaterialStore::parse_presets(&text) {
             Ok(presets) => match self.presets.import(presets, &name) {
@@ -2037,7 +2060,7 @@ impl App {
                 Some(Notice::Error(m)) => self.error(m),
                 None => {} // conflicts: the dialog reports when the user has chosen
             },
-            Err(e) => self.error(format!("Cannot load {name}: {e}")),
+            Err(e) => self.error(i18n::tf("msg.load_name_failed", &[("name", &name), ("error", &i18n::core(&e.to_string()))])),
         }
     }
 
@@ -2198,7 +2221,7 @@ impl App {
                 if ui.button(i18n::t("menu.tools.material_test")).clicked() {
                     self.show_test = true;
                 }
-                if ui.button("Laser mirror alignment…").clicked() {
+                if ui.button(i18n::t("align.menu")).clicked() {
                     self.open_alignment();
                     ui.close();
                 }
@@ -2349,7 +2372,7 @@ impl App {
         let l = self.project.layer_mut(id).unwrap();
         let name_resp = ui
             .horizontal(|ui| {
-                ui.label("Name");
+                ui.label(i18n::t("layer.name"));
                 ui.text_edit_singleline(&mut l.name)
             })
             .inner;
@@ -2357,7 +2380,7 @@ impl App {
         let mut apply_preset: Option<Preset> = None;
         ui.horizontal(|ui| {
             apply_preset = self.presets.apply_combo(ui, l.mode);
-            if ui.button("Save as preset…").on_hover_text("Store these settings in the material library").clicked() {
+            if ui.button(i18n::t("layer.save_preset")).on_hover_text(i18n::t("layer.save_preset_tip")).clicked() {
                 self.presets.begin_save(Preset::from_layer(String::new(), l));
             }
         });
@@ -2367,63 +2390,56 @@ impl App {
             if let Some(l) = self.project.layer_mut(id) {
                 p.apply_to(l);
             }
-            self.info(format!("Applied preset “{}” – Ctrl+Z to undo", p.name));
+            self.info(i18n::tf("msg.preset_applied", &[("name", &p.name)]));
             before_layers = self.project.layers.clone();
         }
         let l = self.project.layer_mut(id).unwrap();
         egui::Grid::new("layer_settings").num_columns(2).show(ui, |ui| {
-            ui.label("Speed");
+            ui.label(i18n::t("layer.speed"));
             tracker.track_drag("speed", ui, &mut l.speed, 1.0..=MAX_RATE, |dv| dv.speed(10.0).suffix(" mm/min"));
             ui.end_row();
-            ui.label("Max power");
+            ui.label(i18n::t("layer.max_power"));
             tracker.track_slider("power", ui, &mut l.power, 0.0..=100.0, |s| s.suffix(" %"));
             ui.end_row();
             if l.mode == LayerMode::Image && l.dither == Dither::Grayscale {
-                ui.label("Min power");
+                ui.label(i18n::t("layer.min_power"));
                 tracker.track_slider("min_power", ui, &mut l.min_power, 0.0..=100.0, |s| s.suffix(" %"));
                 ui.end_row();
             }
-            ui.label("Passes");
+            ui.label(i18n::t("layer.passes"));
             tracker.track_drag("passes", ui, &mut l.passes, 1..=50, |dv| dv);
             ui.end_row();
-            ui.label("Air assist");
+            ui.label(i18n::t("layer.air_assist"));
             tracker.discrete(ui.checkbox(&mut l.air_assist, "M8").changed());
             ui.end_row();
             let cut = l.mode == LayerMode::Line;
             if l.mode.is_path() {
                 if cut {
-                    ui.label("Kerf offset");
+                    ui.label(i18n::t("layer.kerf"));
                     tracker
                         .track_drag("kerf_offset", ui, &mut l.kerf_offset, -5.0..=5.0, |dv| dv.speed(0.005).max_decimals(3).suffix(" mm"))
                         .on_hover_text(
-                            "Kerf compensation. Positive moves outer contours outward and holes inward so parts come out \
-                             to size (use half the measured cut width); negative does the reverse. Open paths are not \
-                             changed. Turn on Preview to see the compensated path.",
+                            i18n::t("layer.kerf_tip"),
                         );
                     ui.end_row();
                 }
-                ui.label("Weld");
+                ui.label(i18n::t("layer.weld"));
                 tracker.discrete(
-                    ui.checkbox(&mut l.weld, "Weld before cutting")
+                    ui.checkbox(&mut l.weld, i18n::t("layer.weld_before"))
                         .on_hover_text(
-                            "Merge closed shapes whose outlines cross or touch (overlapping letters, circles, ...) into \
-                             one outline at G-code time, so overlaps and shared edges are cut once. Shapes inside \
-                             others without touching them (cut-outs) and open paths are not changed.",
+                            i18n::t("layer.weld_tip"),
                         )
                         .changed(),
                 );
                 ui.end_row();
                 if cut {
-                    ui.label("Tabs");
+                    ui.label(i18n::t("layer.tabs"));
                     ui.horizontal(|ui| {
                         tracker.track_drag("tab_count", ui, &mut l.tab_count, 0..=20, |dv| dv).on_hover_text(
-                            "Holding tabs per closed outer contour (0 = off): short uncut bridges that keep the part in the sheet. \
-                             Placed evenly along the contour, moved off corners where possible. Holes and open paths \
-                             never get tabs; contours shorter than 3 × tab width get none, and fewer tabs fit on \
-                             short ones. Turn on Preview to see the gaps.",
+                            i18n::t("layer.tabs_tip"),
                         );
                         ui.add_enabled_ui(l.tab_count > 0, |ui| {
-                            ui.label("width");
+                            ui.label(i18n::t("layer.tab_width"));
                             tracker.track_drag("tab_width", ui, &mut l.tab_width, 0.1..=20.0, |dv| dv.speed(0.05).max_decimals(2).suffix(" mm"));
                         });
                     });
@@ -2431,72 +2447,68 @@ impl App {
                     if l.tab_count > 0 && l.passes > 1 {
                         ui.label("");
                         tracker.discrete(
-                            ui.checkbox(&mut l.tabs_on_last_passes_only, "Tabs on last pass only")
-                                .on_hover_text("Earlier passes cut through the tabs, so only the last pass leaves them: thinner, easier-to-break tabs.")
+                            ui.checkbox(&mut l.tabs_on_last_passes_only, i18n::t("layer.tabs_last"))
+                                .on_hover_text(i18n::t("layer.tabs_last_tip"))
                                 .changed(),
                         );
                         ui.end_row();
                     }
                 }
-                ui.label("Seam");
+                ui.label(i18n::t("layer.seam"));
                 egui::ComboBox::from_id_salt(("seam", l.id))
-                    .selected_text(l.seam.label())
+                    .selected_text(i18n::core(l.seam.label()))
                     .show_ui(ui, |ui| {
                         for m in Seam::ALL {
-                            tracker.discrete(ui.selectable_value(&mut l.seam, m, m.label()).changed());
+                            tracker.discrete(ui.selectable_value(&mut l.seam, m, i18n::core(m.label())).changed());
                         }
                     })
                     .response
                     .on_hover_text(
-                        "Where closed contours start and end. Nearest: the point on the outline closest to the head. \
-                         Lower-left: the point nearest each contour's lower-left corner, moved a little off a sharp \
-                         corner onto the edge, so the seam lands in the same spot on every part.",
+                        i18n::t("layer.seam_tip"),
                     );
                 ui.end_row();
                 if cut {
-                    ui.label("Lead-in");
+                    ui.label(i18n::t("layer.lead_in"));
                     ui.horizontal(|ui| {
                         tracker.track_drag("lead_in", ui, &mut l.lead_in, 0.0..=20.0, |dv| dv.speed(0.05).max_decimals(2).suffix(" mm")).on_hover_text(
-                            "Start burning this far out in the scrap (outside outer contours, inside holes) and run \
-                             into the contour, so the pierce mark is not on the part (0 = off). Shortened or dropped \
-                             where it would cross the part or another path. Tabs stay clear of the seam.",
+                            i18n::t("layer.lead_in_tip"),
                         );
                         ui.add_enabled_ui(l.lead_in > 0.0, |ui| {
-                            egui::ComboBox::from_id_salt(("lead_kind", l.id)).width(70.0).selected_text(l.lead_in_kind.label()).show_ui(ui, |ui| {
+                            egui::ComboBox::from_id_salt(("lead_kind", l.id)).width(70.0).selected_text(i18n::core(l.lead_in_kind.label())).show_ui(ui, |ui| {
                                 for k in LeadKind::ALL {
-                                    tracker.discrete(ui.selectable_value(&mut l.lead_in_kind, k, k.label()).changed());
+                                    tracker.discrete(ui.selectable_value(&mut l.lead_in_kind, k, i18n::core(k.label())).changed());
                                 }
                             });
                         });
                     });
                     ui.end_row();
-                    ui.label("Overcut");
+                    ui.label(i18n::t("layer.overcut"));
                     tracker
                         .track_drag("overcut", ui, &mut l.overcut, 0.0..=10.0, |dv| dv.speed(0.05).max_decimals(2).suffix(" mm"))
-                        .on_hover_text("Keep cutting this far past the seam after closing a contour so the cut fully closes (0 = off). Never cuts through a tab.");
+                        .on_hover_text(i18n::t("layer.overcut_tip"));
                     ui.end_row();
                 }
             }
             if !l.mode.is_path() {
-                ui.label("Interval");
+                ui.label(i18n::t("layer.interval"));
                 ui.horizontal(|ui| {
                     tracker.track_drag("interval", ui, &mut l.interval, 0.02..=2.0, |dv| dv.speed(0.005).max_decimals(3).suffix(" mm"));
                     ui.weak(format!("{:.0} DPI", 25.4 / l.interval.max(1e-3)));
                 });
                 ui.end_row();
-                ui.label("Overscan");
+                ui.label(i18n::t("layer.overscan"));
                 tracker.track_drag("overscan", ui, &mut l.overscan, 0.0..=20.0, |dv| dv.speed(0.1).suffix(" mm"));
                 ui.end_row();
-                ui.label("Bi-directional");
+                ui.label(i18n::t("layer.bidirectional"));
                 tracker.discrete(ui.checkbox(&mut l.bidirectional, "").changed());
                 ui.end_row();
             }
             if l.mode == LayerMode::Fill {
-                ui.label("Scan angle");
+                ui.label(i18n::t("layer.scan_angle"));
                 ui.horizontal(|ui| {
                     tracker
                         .track_drag("scan_angle", ui, &mut l.scan_angle, -180.0..=180.0, |dv| dv.speed(1.0).max_decimals(1).suffix("°"))
-                        .on_hover_text("Direction of the fill lines, counter-clockwise from +X (0 = horizontal rows)");
+                        .on_hover_text(i18n::t("layer.scan_angle_tip"));
                     for a in [0.0, 45.0, 90.0] {
                         if ui.selectable_label(l.scan_angle == a, format!("{a:.0}°")).clicked() && l.scan_angle != a {
                             l.scan_angle = a;
@@ -2505,35 +2517,35 @@ impl App {
                     }
                 });
                 ui.end_row();
-                ui.label("Crosshatch");
+                ui.label(i18n::t("layer.crosshatch"));
                 tracker.discrete(
-                    ui.checkbox(&mut l.crosshatch, "+90° pass")
-                        .on_hover_text("Run a second full fill pass perpendicular to the first (doubles the fill time)")
+                    ui.checkbox(&mut l.crosshatch, i18n::t("layer.crosshatch_pass"))
+                        .on_hover_text(i18n::t("layer.crosshatch_tip"))
                         .changed(),
                 );
                 ui.end_row();
-                ui.label("Fill shapes");
+                ui.label(i18n::t("layer.fill_shapes"));
                 tracker.discrete(
-                    ui.checkbox(&mut l.fill_individually, "Individually")
-                        .on_hover_text("Fill each separate shape completely before moving to the next, instead of crossing empty gaps on every row.")
+                    ui.checkbox(&mut l.fill_individually, i18n::t("layer.individually"))
+                        .on_hover_text(i18n::t("layer.individually_tip"))
                         .changed(),
                 );
                 ui.end_row();
             }
             if l.mode == LayerMode::Image {
-                ui.label("Dither");
-                egui::ComboBox::from_id_salt("dither").selected_text(l.dither.label()).show_ui(ui, |ui| {
+                ui.label(i18n::t("layer.dither"));
+                egui::ComboBox::from_id_salt("dither").selected_text(i18n::core(l.dither.label())).show_ui(ui, |ui| {
                     for d in Dither::ALL {
-                        tracker.discrete(ui.selectable_value(&mut l.dither, d, d.label()).changed());
+                        tracker.discrete(ui.selectable_value(&mut l.dither, d, i18n::core(d.label())).changed());
                     }
                 });
                 ui.end_row();
                 if l.dither == Dither::Threshold {
-                    ui.label("Threshold");
+                    ui.label(i18n::t("layer.threshold"));
                     tracker.track_slider("threshold", ui, &mut l.threshold, 0..=255, |s| s);
                     ui.end_row();
                 }
-                ui.label("Invert");
+                ui.label(i18n::t("layer.invert"));
                 tracker.discrete(ui.checkbox(&mut l.invert, "").changed());
                 ui.end_row();
             }
@@ -2701,14 +2713,14 @@ impl App {
             self.anchor_picker(ui);
         }
         if let Some((sent, total)) = self.machine.upload() {
-            ui.add(egui::ProgressBar::new(sent as f32 / total.max(1) as f32).text(format!("Uploading to SD… {} / {} kB", sent / 1024, total / 1024)));
+            ui.add(egui::ProgressBar::new(sent as f32 / total.max(1) as f32).text(i18n::tf("laser.uploading", &[("sent", &(sent / 1024).to_string()), ("total", &(total / 1024).to_string())])));
         } else if let Some(j) = self.machine.job() {
             let f = j.fraction();
             let el = j.elapsed_secs();
             let text = if j.estimate > 0.0 {
-                format!("{} {:.0}% — {} / ~{}", j.name, f * 100.0, gcode::fmt_duration(el), gcode::fmt_duration(j.estimate))
+                format!("{} {:.0}% — {} / ~{}", i18n::core(&j.name), f * 100.0, gcode::fmt_duration(el), gcode::fmt_duration(j.estimate))
             } else {
-                format!("{} {:.0}%", j.name, f * 100.0)
+                format!("{} {:.0}%", i18n::core(&j.name), f * 100.0)
             };
             ui.add(egui::ProgressBar::new(f).text(text));
         }
@@ -2735,7 +2747,7 @@ impl App {
                         self.send("$WiFi/Mode=STA>AP");
                         self.send("$Bye");
                         self.wifi_pass.clear();
-                        self.info("WiFi settings sent; the controller is restarting. Then use 📶 Search WiFi.");
+                        self.info(i18n::t("msg.wifi_sent"));
                     }
                     if ui.button(i18n::t("laser.wifi_status")).clicked() {
                         self.send("[ESP420]");
@@ -2756,14 +2768,19 @@ impl App {
         if self.show_preview
             && let Some(p) = &self.preview
         {
-            ui.label(format!(
-                "Preview: est. {} · burn {:.0} mm · travel {:.0} mm · {} lines{}",
-                gcode::fmt_duration(p.stats.seconds),
-                p.stats.cut_mm,
-                p.stats.rapid_mm,
-                p.stats.lines,
-                if self.preview_task.is_some() { " (updating…)" } else { "" }
-            ));
+            let mut stats = i18n::tf(
+                "laser.preview_stats",
+                &[
+                    ("time", &gcode::fmt_duration(p.stats.seconds)),
+                    ("burn", &format!("{:.0}", p.stats.cut_mm)),
+                    ("travel", &format!("{:.0}", p.stats.rapid_mm)),
+                    ("lines", &p.stats.lines.to_string()),
+                ],
+            );
+            if self.preview_task.is_some() {
+                stats.push_str(&i18n::t("laser.preview_updating"));
+            }
+            ui.label(stats);
             ui.add(egui::Slider::new(&mut self.preview_t, 0.0..=1.0).text(i18n::t("laser.preview_progress")).show_value(false));
         }
     }
@@ -2812,7 +2829,7 @@ impl App {
                 if ui.button(i18n::t("move.set_origin")).on_hover_text("G10 L20 P1 X0 Y0").clicked() {
                     self.set_work_origin(true);
                 }
-                if ui.button(i18n::t("move.clear_origin")).on_hover_text("G10 L2 P1 X0 Y0 (work = machine coords)").clicked() {
+                if ui.button(i18n::t("move.clear_origin")).on_hover_text(i18n::t("move.work_machine_tip")).clicked() {
                     self.set_work_origin(false);
                 }
             });
@@ -2821,12 +2838,12 @@ impl App {
         if self.connected() && ui.button(i18n::t("move.cancel_jog")).clicked() {
             let _ = self.dev.send(DevCmd::Realtime(0x85));
         }
-        ui.weak(match mo {
-            MachineOrigin::BottomLeft => "↑ = Y+ (towards the back of the machine)",
-            MachineOrigin::TopLeft => "↑ = Y− (towards the back of the machine; origin is back-left)",
-            MachineOrigin::BottomRight => "↑ = Y+ (towards the back), → = X− (origin is front-right)",
-            MachineOrigin::TopRight => "↑ = Y−, → = X− (origin is back-right); arrows follow the canvas",
-        });
+        ui.weak(i18n::t(match mo {
+            MachineOrigin::BottomLeft => "move.axes_front_left",
+            MachineOrigin::TopLeft => "move.axes_back_left",
+            MachineOrigin::BottomRight => "move.axes_front_right",
+            MachineOrigin::TopRight => "move.axes_back_right",
+        }));
     }
 
     /// "Pulse" button with power / duration: a short stationary test fire for aligning mirrors and lens.
@@ -2842,7 +2859,7 @@ impl App {
                     .max_decimals(1)
                     .suffix(" %"),
             )
-            .on_hover_text(format!("{} – {} % of max S ({})", pulse::MIN_POWER, pulse::MAX_POWER, self.settings.s_max));
+            .on_hover_text(i18n::tf("move.power_tip", &[("min", &pulse::MIN_POWER.to_string()), ("max", &pulse::MAX_POWER.to_string()), ("smax", &self.settings.s_max.to_string())]));
             ui.label(i18n::t("move.time"));
             ui.add(egui::DragValue::new(&mut self.settings.pulse_ms).speed(1.0).range(pulse::MIN_MS..=pulse::MAX_MS).suffix(" ms"))
                 .on_hover_text(format!("{} – {} ms", pulse::MIN_MS, pulse::MAX_MS));
@@ -2851,14 +2868,13 @@ impl App {
         self.settings.pulse_power = pulse::clamp_power(self.settings.pulse_power);
         self.settings.pulse_ms = pulse::clamp_ms(self.settings.pulse_ms);
         let blocked = self.pulse_button_blocked_reason(ui.ctx());
-        let tip = format!(
-            "Fires one short stationary pulse (M3 S{} for {} ms, then M5) at the head's current position, for aligning mirrors and the lens.              Wear laser safety glasses and keep the beam path clear.",
-            pulse::power_s(self.settings.pulse_power, self.settings.s_max),
-            self.settings.pulse_ms
+        let tip = i18n::tf(
+            "move.pulse_tip",
+            &[("s", &pulse::power_s(self.settings.pulse_power, self.settings.s_max).to_string()), ("ms", &self.settings.pulse_ms.to_string())],
         );
         let btn = egui::Button::new(RichText::new(i18n::t("move.pulse")).strong());
         let r = ui.add_enabled(blocked.is_none(), btn).on_hover_text(tip);
-        let r = match blocked {
+        let r = match &blocked {
             Some(why) => r.on_disabled_hover_text(why),
             None => r,
         };
@@ -2866,17 +2882,18 @@ impl App {
             self.fire_pulse();
         }
         ui.weak(i18n::t("move.pulse_hint"));
-        if ui.button("Guided alignment…").clicked() {
+        if ui.button(i18n::t("align.guided")).clicked() {
             self.open_alignment();
         }
     }
 
-    fn pulse_blocked_reason(&self) -> Option<&'static str> {
+    fn pulse_blocked_reason(&self) -> Option<String> {
         pulse::blocked_reason(self.connected(), self.busy(), self.machine.state_str())
-            .or_else(|| self.pulse_ready_at.filter(|&t| Instant::now() < t).map(|_| "The previous pulse is still firing"))
+            .map(i18n::core)
+            .or_else(|| self.pulse_ready_at.filter(|&t| Instant::now() < t).map(|_| i18n::t("msg.pulse_busy")))
     }
 
-    fn pulse_button_blocked_reason(&self, ctx: &egui::Context) -> Option<&'static str> {
+    fn pulse_button_blocked_reason(&self, ctx: &egui::Context) -> Option<String> {
         if let Some(remaining) = self.pulse_ready_at.and_then(|t| t.checked_duration_since(Instant::now())) {
             ctx.request_repaint_after(remaining);
         }
@@ -2886,7 +2903,7 @@ impl App {
     /// Send one alignment pulse (see `pulse::pulse_lines`), if the machine is connected and idle.
     fn fire_pulse(&mut self) -> bool {
         if let Some(why) = self.pulse_blocked_reason() {
-            self.error(format!("Pulse not fired: {why}"));
+            self.error(i18n::tf("msg.pulse_not_fired", &[("reason", &why)]));
             return false;
         }
         let (pct, ms) = (pulse::clamp_power(self.settings.pulse_power), pulse::clamp_ms(self.settings.pulse_ms));
@@ -2894,7 +2911,7 @@ impl App {
             self.send(&l);
         }
         self.pulse_ready_at = Some(Instant::now() + std::time::Duration::from_millis((ms + pulse::COOLDOWN_MS) as u64));
-        self.info(format!("Test pulse: {pct:.1} % (S{}) for {ms} ms", pulse::power_s(pct, self.settings.s_max)));
+        self.info(i18n::tf("msg.test_pulse", &[("power", &format!("{pct:.1}")), ("s", &pulse::power_s(pct, self.settings.s_max).to_string()), ("ms", &ms.to_string())]));
         true
     }
 
@@ -2962,7 +2979,7 @@ impl App {
             if let Some(p) = self.project.linked_file.clone() {
                 ui.separator();
                 let name = p.file_name().map(|f| f.to_string_lossy().into_owned()).unwrap_or_default();
-                ui.label(format!("🔗 {name}")).on_hover_text(format!("{}\nReloads automatically when saved", p.display()));
+                ui.label(format!("🔗 {name}")).on_hover_text(i18n::tf("status.reloads", &[("path", &p.display().to_string())]));
                 if ui.small_button(i18n::t("status.unlink")).clicked() {
                     self.unlink();
                 }
@@ -3019,16 +3036,16 @@ impl App {
         }
         resp.context_menu(|ui| {
             let disabled_reason = if self.sel.is_empty() {
-                Some("Select one or more objects to frame")
+                Some("canvas.select_to_frame")
             } else if self.job_gen.is_some() {
-                Some("Generating G-code…")
+                Some("canvas.generating")
             } else if !self.machine.can_start_job() {
-                Some("Connect and wait for the controller to report Idle")
+                Some("canvas.wait_idle")
             } else {
                 None
             };
-            let button = ui.add_enabled(disabled_reason.is_none(), egui::Button::new("⬚ Frame selected"));
-            let button = if let Some(reason) = disabled_reason { button.on_disabled_hover_text(reason) } else { button };
+            let button = ui.add_enabled(disabled_reason.is_none(), egui::Button::new(i18n::t("canvas.frame_selected")));
+            let button = if let Some(reason) = disabled_reason { button.on_disabled_hover_text(i18n::t(reason)) } else { button };
             if button.clicked() {
                 ui.close();
                 self.frame_selection();
@@ -3470,7 +3487,7 @@ impl App {
         match testgen::generate(&mut p, &self.test, self.bed(), self.settings.curve_tolerance) {
             Ok(_) => Some(p),
             Err(e) => {
-                self.error(format!("Material test: {e:#}"));
+                self.error(i18n::tf("msg.test_failed", &[("error", &format!("{e:#}"))]));
                 None
             }
         }
@@ -3498,11 +3515,11 @@ impl App {
                 self.sel = added.ids.into_iter().collect();
                 self.show_preview = true;
                 self.preview_t = 1.0;
-                let at = if added.moved { format!(" on a free spot at {:.0}, {:.0} mm", added.origin.x, added.origin.y) } else { String::new() };
-                self.info(format!("Material test {} added{at} – estimating time…", added.number));
+                let at = if added.moved { i18n::tf("msg.test_free_spot", &[("x", &format!("{:.0}", added.origin.x)), ("y", &format!("{:.0}", added.origin.y))]) } else { String::new() };
+                self.info(i18n::tf("msg.test_estimating", &[("number", &added.number.to_string()), ("at", &at)]));
                 self.spawn_job_gen(self.project.clone(), JobOptions::default(), JobPurpose::TestEstimate);
             }
-            Err(e) => self.error(format!("Material test: {e:#}")),
+            Err(e) => self.error(i18n::tf("msg.test_failed", &[("error", &format!("{e:#}"))])),
         }
     }
 
@@ -3521,8 +3538,8 @@ impl App {
             return;
         }
         match std::fs::write(&path, crate::svg_export::to_svg(&p, self.bed())) {
-            Ok(()) => self.info(format!("Wrote {}", path.display())),
-            Err(e) => self.error(format!("Write failed: {e}")),
+            Ok(()) => self.info(i18n::tf("msg.wrote", &[("path", &path.display().to_string())])),
+            Err(e) => self.error(i18n::tf("msg.write_failed", &[("error", &e.to_string())])),
         }
     }
 
@@ -3542,14 +3559,14 @@ impl App {
             }
             Err(e) => {
                 h.rows.clear();
-                h.load_error = Some(format!("Could not read job history: {e}"));
+                h.load_error = Some(i18n::tf("msg.history_read_failed", &[("error", &e.to_string())]));
             }
         }
     }
 
     fn poll_history_file(&mut self) {
         while let Ok(err) = self.history.open_error_rx.try_recv() {
-            self.error(format!("Could not open job history: {err}"));
+            self.error(i18n::tf("history.open_error", &[("error", &i18n::core(&err))]));
         }
     }
 
@@ -3571,7 +3588,7 @@ impl App {
                 }
                 let button = ui.add_enabled(blocked.is_none(), egui::Button::new(i18n::t("history.open_file")));
                 open_file = match blocked {
-                    Some(reason) => button.on_disabled_hover_text(reason).clicked(),
+                    Some(reason) => button.on_disabled_hover_text(i18n::t(reason)).clicked(),
                     None => button.clicked(),
                 };
                 if ui.add_enabled(!h.rows.is_empty(), egui::Button::new(i18n::t("history.clear"))).clicked() {
@@ -3651,7 +3668,10 @@ impl App {
                         let start = r.start.replace('T', " ");
                         let estimate = joblog::fmt_duration(r.estimate_s);
                         let actual = joblog::fmt_duration(r.duration_s);
-                        let texts = [start.trim_end_matches('Z'), &r.file, &r.connection, &estimate, &actual, &r.result];
+                        let file = i18n::core(&r.file);
+                        let connection = i18n::core(&r.connection);
+                        let result = i18n::core(&r.result);
+                        let texts = [start.trim_end_matches('Z'), &file, &connection, &estimate, &actual, &result];
                         for (cell, text) in cells.into_iter().zip(texts) {
                             ui.place(cell, egui::Label::new(text).truncate());
                         }
@@ -3666,7 +3686,7 @@ impl App {
         if open_file
             && let Err(err) = history_file::open_in_background(path.as_deref(), ctx.clone(), self.history.open_error_tx.clone())
         {
-            self.error(i18n::tf("history.open_error", &[("error", &err.to_string())]));
+            self.error(i18n::tf("history.open_error", &[("error", &i18n::core(&err.to_string()))]));
             ctx.request_repaint();
         }
         if let Some(t) = copy {
@@ -3782,9 +3802,9 @@ impl App {
                 }
                 if t.kind == TestKind::Image {
                     ui.label(i18n::t("testgen.dither"));
-                    egui::ComboBox::from_id_salt("testdither").selected_text(t.dither.label()).show_ui(ui, |ui| {
+                    egui::ComboBox::from_id_salt("testdither").selected_text(i18n::core(t.dither.label())).show_ui(ui, |ui| {
                         for d in Dither::ALL {
-                            ui.selectable_value(&mut t.dither, d, d.label());
+                            ui.selectable_value(&mut t.dither, d, i18n::core(d.label()));
                         }
                     });
                     ui.end_row();
@@ -3905,7 +3925,7 @@ impl App {
                 let (r, c) = self.presets.test_cell;
                 let (r, c) = (r.clamp(1, self.test.rows.max(1)) - 1, c.clamp(1, self.test.cols.max(1)) - 1);
                 let l = self.test.cell_layer(r, c);
-                let mut name = format!("{} {:.0}mm/min {}%", if l.mode == LayerMode::Fill { "Engrave" } else { "Line" }, l.speed, l.power);
+                let mut name = format!("{} {:.0}mm/min {}%", i18n::t(if l.mode == LayerMode::Fill { "presets.engrave_name" } else { "presets.line_name" }), l.speed, l.power);
                 if l.passes > 1 {
                     name += &format!(" x{}", l.passes);
                 }
@@ -4078,9 +4098,16 @@ impl App {
                 let dur = gcode::fmt_duration(p.stats.seconds);
                 ui.label(i18n::tf("dialog.start_job.estimated_time", &[("duration", &dur)]));
                 if let Some(bbox) = p.stats.motion_bbox {
-                    ui.label(format!(
-                        "Area: X {:.1}–{:.1}, Y {:.1}–{:.1} mm ({:.1} × {:.1})",
-                        bbox.min.x, bbox.max.x, bbox.min.y, bbox.max.y, bbox.width(), bbox.height()
+                    ui.label(i18n::tf(
+                        "dialog.start_job.area",
+                        &[
+                            ("x1", &format!("{:.1}", bbox.min.x)),
+                            ("x2", &format!("{:.1}", bbox.max.x)),
+                            ("y1", &format!("{:.1}", bbox.min.y)),
+                            ("y2", &format!("{:.1}", bbox.max.y)),
+                            ("w", &format!("{:.1}", bbox.width())),
+                            ("h", &format!("{:.1}", bbox.height())),
+                        ],
                     ));
                 }
                 let lines_s = p.stats.lines.to_string();
@@ -4093,9 +4120,9 @@ impl App {
                     ui.label(RichText::new(i18n::t("dialog.start_job.before_start")).strong());
                     for (e, t) in p.checklist.iter().zip(p.ticks.iter_mut()) {
                         ui.horizontal(|ui| {
-                            ui.checkbox(t, &e.label);
+                            ui.checkbox(t, i18n::core(&e.label));
                             if let Some(h) = &e.hint {
-                                ui.label(RichText::new(format!("({h})")).weak());
+                                ui.label(RichText::new(format!("({})", i18n::core(h))).weak());
                             }
                         });
                     }
@@ -5114,6 +5141,24 @@ mod tests {
             written == original,
             "export did not write the original project"
         );
+    }
+
+    #[test]
+    fn history_sorts_by_translated_values() {
+        let record = |value: &str| joblog::JobRecord {
+            start: String::new(),
+            end: String::new(),
+            file: value.into(),
+            connection: value.into(),
+            estimate_s: 0.0,
+            duration_s: 0.0,
+            result: value.into(),
+            layers: Vec::new(),
+        };
+        let translate = |s: &str| if s == "alpha" { "Zulu".to_string() } else { s.to_string() };
+        for col in [1, 2, 5] {
+            assert_eq!(compare_records(&record("alpha"), &record("mike"), col, translate), std::cmp::Ordering::Greater);
+        }
     }
 
     #[test]

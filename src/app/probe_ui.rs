@@ -110,8 +110,8 @@ impl Setup {
                     self.read = ConfigRead::Reading { since: Instant::now(), probe };
                 } else if since.elapsed().as_secs() >= IDLE_WAIT_SECS {
                     let why = match state {
-                        Some(s) => format!("the controller is busy ({s})"),
-                        None => "no status from the controller".into(),
+                        Some(s) => i18n::tf("probe.busy", &[("state", s)]),
+                        None => i18n::t("probe.no_status"),
                     };
                     self.read = ConfigRead::Failed(why);
                 }
@@ -229,7 +229,7 @@ impl App {
                             for p in &mut st.props {
                                 let differs = p.differs();
                                 ui.add_enabled(differs, egui::Checkbox::without_text(&mut p.accept));
-                                ui.label(p.param.label()).on_hover_text(format!("from {}", p.param.source_hint(source)));
+                                ui.label(i18n::core(p.param.label())).on_hover_text(i18n::tf("probe.from", &[("source", &i18n::core(p.param.source_hint(source)))]));
                                 ui.label(fmt_value(p.current, p.param.unit()));
                                 if differs {
                                     ui.label(RichText::new(fmt_value(p.detected, p.param.unit())).strong());
@@ -284,7 +284,7 @@ impl App {
                     .props
                     .iter()
                     .filter(|p| p.accept && p.differs())
-                    .map(|p| format!("{} {}", p.param.label(), fmt_value(p.detected, p.param.unit())))
+                    .map(|p| format!("{} {}", i18n::core(p.param.label()), fmt_value(p.detected, p.param.unit())))
                     .collect();
                 machine::apply(s, &st.props);
                 s.frame_power = st.frame_power;
@@ -292,7 +292,7 @@ impl App {
                 if !changed.is_empty() {
                     self.fitted = false;
                     self.invalidate_preview();
-                    self.info(format!("Machine set up: {}", changed.join(", ")));
+                    self.info(i18n::tf("probe.machine_set_up", &[("summary", &changed.join(", "))]));
                 }
             }
             let s = &mut self.settings;
@@ -302,7 +302,7 @@ impl App {
             }
             if self.settings_load_failed {
                 self.error(
-                    "Machine setup applied in memory only — existing settings.json failed to load; click Save in Machine settings to overwrite it",
+                    i18n::t("probe.memory_only"),
                 );
             } else {
                 self.save_settings();

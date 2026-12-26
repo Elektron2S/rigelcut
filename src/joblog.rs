@@ -9,6 +9,7 @@ use std::time::{SystemTime, UNIX_EPOCH};
 
 use serde::{Deserialize, Serialize};
 
+use crate::i18n;
 use crate::model::{LayerMode, Project};
 
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
@@ -155,21 +156,48 @@ pub fn fmt_duration(s: f64) -> String {
 }
 
 pub fn layers_text(r: &JobRecord) -> String {
-    r.layers.iter().map(|l| format!("{} {} {:.0} mm/min {:.0}% ×{}", l.name, l.mode, l.speed, l.power, l.passes)).collect::<Vec<_>>().join("; ")
+    r.layers.iter().map(|l| format!("{} {} {:.0} mm/min {:.0}% ×{}", l.name, i18n::core(&l.mode), l.speed, l.power, l.passes)).collect::<Vec<_>>().join("; ")
 }
 
 /// Settings summary for "Copy settings to clipboard".
 pub fn settings_text(r: &JobRecord) -> String {
-    let mut s = format!("{} — {} ({}, {})\n", r.file, r.start, r.connection, r.result);
+    let mut s = format!("{} — {} ({}, {})\n", r.file, r.start, i18n::core(&r.connection), i18n::core(&r.result));
     for l in &r.layers {
-        s += &format!("{}: {}, {:.0} mm/min, {:.0}% power, {} pass(es)\n", l.name, l.mode, l.speed, l.power, l.passes);
+        s += &i18n::tf(
+            "core.history.settings_line",
+            &[
+                ("layer", &l.name),
+                ("mode", &i18n::core(&l.mode)),
+                ("speed", &format!("{:.0}", l.speed)),
+                ("power", &format!("{:.0}", l.power)),
+                ("passes", &l.passes.to_string()),
+            ],
+        );
+        s.push('\n');
     }
     s
 }
 
 pub fn matches_filter(r: &JobRecord, f: &str) -> bool {
+    matches_filter_with(r, f, i18n::core)
+}
+
+fn matches_filter_with(r: &JobRecord, f: &str, translate: impl Fn(&str) -> String) -> bool {
     let f = f.trim().to_lowercase();
-    f.is_empty() || format!("{} {} {} {} {}", r.start, r.file, r.connection, r.result, layers_text(r)).to_lowercase().contains(&f)
+    f.is_empty()
+        || format!(
+            "{} {} {} {} {} {} {} {}",
+            r.start,
+            r.file,
+            translate(&r.file),
+            r.connection,
+            translate(&r.connection),
+            r.result,
+            translate(&r.result),
+            layers_text(r)
+        )
+        .to_lowercase()
+        .contains(&f)
 }
 
 #[cfg(test)]
@@ -192,6 +220,25 @@ mod tests {
             layers: vec![LayerSummary { name: "Cut".into(), mode: "Line".into(), speed: 600.0, power: 80.0, passes: 2 }],
         };
         st.finish(UNIX_EPOCH + Duration::from_secs(1_700_000_075), result.into())
+    }
+
+    #[test]
+    fn filter_matches_stored_and_translated_values() {
+        let mut r = rec("completed");
+        r.file = "(unsaved)".into();
+        let translate = |s: &str| {
+            match s {
+                "(unsaved)" => "(não salvo)",
+                "Simulator" => "Simulador",
+                "completed" => "concluído",
+                other => other,
+            }
+            .to_string()
+        };
+        for f in ["(unsaved)", "NÃO SALVO", "simulator", "simulador", "completed", "concluído"] {
+            assert!(matches_filter_with(&r, f, translate), "{f}");
+        }
+        assert!(!matches_filter_with(&r, "stopped", translate));
     }
 
     #[test]

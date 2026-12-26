@@ -8,6 +8,7 @@
 use eframe::egui::{self, Align, Color32, Layout, RichText, Sense, Shape, Stroke, StrokeKind, UiBuilder, Vec2};
 
 use super::{c32, App};
+use crate::i18n;
 use crate::model::{Layer, LayerMode};
 
 /// The list never gets less than this much height (about three rows), so it stays usable in a
@@ -67,11 +68,11 @@ fn cell<R>(ui: &mut egui::Ui, width: f32, add: impl FnOnce(&mut egui::Ui) -> R) 
 fn header(ui: &mut egui::Ui, cols: &Cols) {
     ui.horizontal(|ui| {
         ui.spacing_mut().item_spacing.x = COL_GAP;
-        cell(ui, cols.name, |ui| ui.strong("Layer"));
-        cell(ui, Cols::MODE, |ui| ui.strong("Mode"));
-        cell(ui, Cols::SPEED, |ui| ui.strong("Spd / Pwr"));
-        cell(ui, Cols::TOGGLE, |ui| ui.strong("Out"));
-        cell(ui, Cols::TOGGLE, |ui| ui.strong("Show"));
+        cell(ui, cols.name, |ui| ui.strong(i18n::t("layers.col_layer")));
+        cell(ui, Cols::MODE, |ui| ui.strong(i18n::t("layers.col_mode")));
+        cell(ui, Cols::SPEED, |ui| ui.strong(i18n::t("layers.col_speed_power")));
+        cell(ui, Cols::TOGGLE, |ui| ui.strong(i18n::t("layers.col_out")));
+        cell(ui, Cols::TOGGLE, |ui| ui.strong(i18n::t("layers.col_show")));
     });
 }
 
@@ -158,18 +159,15 @@ fn layer_row(ui: &mut egui::Ui, l: &mut Layer, rc: RowCtx, cols: &Cols, swap: &m
             cell(ui, Cols::MODE, |ui| {
                 egui::ComboBox::from_id_salt(("mode", l.id))
                     .width(Cols::MODE - 2.0)
-                    .selected_text(l.mode.label())
+                    .selected_text(i18n::core(l.mode.label()))
                     .show_ui(ui, |ui| {
                         for m in LayerMode::ALL {
-                            changed |= ui.selectable_value(&mut l.mode, m, m.label()).changed();
+                            changed |= ui.selectable_value(&mut l.mode, m, i18n::core(m.label())).changed();
                         }
                     })
                     .response
                     .on_hover_text(
-                        "Cut: follow outlines with constant power (M3) to cut through.\n\
-                         Mark: follow outlines with dynamic power (M4) to score the surface.\n\
-                         Fill: engrave the inside of closed shapes (M4).\n\
-                         Image: engrave bitmaps (M4).",
+                        i18n::t("layers.mode_tip"),
                     );
             });
             cell(ui, Cols::SPEED, |ui| {

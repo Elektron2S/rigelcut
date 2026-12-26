@@ -17,7 +17,7 @@ impl<T> Operation<T> {
                 Ok(result) => *self = Self::Done(result),
                 Err(TryRecvError::Disconnected) => {
                     *self = Self::Done(Err(
-                        "The background update task stopped unexpectedly.".into()
+                        i18n::t("update.task_stopped")
                     ));
                 }
                 Err(TryRecvError::Empty) => {}
@@ -149,7 +149,7 @@ impl AboutUi {
             Some(Operation::Done(Err(error))) => {
                 ui.colored_label(
                     ui.visuals().error_fg_color,
-                    i18n::tf("about.check_failed", &[("error", error.as_str())]),
+                    i18n::tf("about.check_failed", &[("error", &i18n::core(error))]),
                 );
             }
             Some(Operation::Done(Ok(Update::UpToDate))) => {
@@ -203,7 +203,7 @@ impl AboutUi {
                     .as_deref()
                     .filter(|notes| !notes.trim().is_empty())
                 {
-                    ui.collapsing("Release notes", |ui| {
+                    ui.collapsing(i18n::t("update.release_notes"), |ui| {
                         ui.label(notes);
                     });
                 }
@@ -214,25 +214,25 @@ impl AboutUi {
             Some(Operation::Pending(_)) => {
                 ui.horizontal(|ui| {
                     ui.spinner();
-                    ui.label("Downloading installer…");
+                    ui.label(i18n::t("update.downloading"));
                 });
             }
             Some(Operation::Done(Ok(Download::Ready(path)))) => {
-                ui.label("Installer downloaded. It will open after the active job stops.");
-                ui.label(format!("Downloaded to: {}", path.display()));
+                ui.label(i18n::t("update.wait_job"));
+                ui.label(i18n::tf("update.downloaded_to", &[("path", &path.display().to_string())]));
             }
             Some(Operation::Done(Ok(Download::Launched(path)))) => {
-                ui.label("Installer started. Follow its instructions, then reopen RigelCut.");
-                ui.label(format!("Downloaded to: {}", path.display()));
+                ui.label(i18n::t("update.started"));
+                ui.label(i18n::tf("update.downloaded_to", &[("path", &path.display().to_string())]));
             }
             Some(Operation::Done(Ok(Download::Manual(path, reason)))) => {
-                ui.label(reason);
-                ui.label(format!("Downloaded to: {}", path.display()));
+                ui.label(i18n::core(reason));
+                ui.label(i18n::tf("update.downloaded_to", &[("path", &path.display().to_string())]));
             }
             Some(Operation::Done(Err(error))) => {
                 ui.colored_label(
                     ui.visuals().error_fg_color,
-                    format!("Download failed: {error}"),
+                    i18n::tf("update.download_failed", &[("error", &i18n::core(error))]),
                 );
             }
         }

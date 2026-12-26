@@ -19,6 +19,7 @@ use super::{App, ACCEL, MAX_RATE};
 use crate::device::DevCmd;
 use crate::gcode;
 use crate::geom::P;
+use crate::i18n;
 use crate::machine_state::JobRun;
 use crate::resume::{Program, ResumeProgram};
 
@@ -117,39 +118,37 @@ impl App {
         let alarm = self.machine.is_alarm();
         egui::Modal::new(egui::Id::unique("resume_job")).show(ctx, |ui| {
             ui.set_max_width(460.0);
-            ui.heading(crate::i18n::t("dialog.resume_job"));
-            ui.label(format!("The job ended early: {}", o.reason));
+            ui.heading(i18n::t("dialog.resume_job"));
+            ui.label(i18n::tf("resume.ended_early", &[("reason", &i18n::core(&o.reason))]));
             if o.sd {
                 ui.label(
-                    "Jobs run from the SD card can't be resumed: the controller only reports how much of the file it has read, \
-                     not which line the laser was on. Run the job again, or stream it over USB/WiFi (untick \"SD upload\") \
-                     to be able to resume.",
+                    i18n::t("resume.sd_explain"),
                 );
-                if ui.button("Close").clicked() {
+                if ui.button(i18n::t("dialog.close")).clicked() {
                     close = true;
                 }
                 return;
             }
             match o.last {
-                Some(l) => ui.label(format!("Last line acknowledged by the controller: {} of {}.", l + 1, p.len())),
-                None => ui.label("The controller acknowledged no lines of the job."),
+                Some(l) => ui.label(i18n::tf("resume.last_ack", &[("line", &(l + 1).to_string()), ("total", &p.len().to_string())])),
+                None => ui.label(i18n::t("resume.no_ack")),
             };
-            ui.weak("Acknowledged lines may still have been queued, so the suggestion starts a little earlier.");
+            ui.weak(i18n::t("resume.ack_note"));
             ui.add_space(4.0);
             ui.horizontal(|ui| {
-                ui.radio_value(&mut d.by_layer, false, "From line");
+                ui.radio_value(&mut d.by_layer, false, i18n::t("resume.from_line"));
                 ui.add_enabled(!d.by_layer, egui::DragValue::new(&mut d.line).range(1..=p.len().max(1)));
-                if ui.add_enabled(!d.by_layer && d.line != d.suggested, egui::Button::new("↺").small()).on_hover_text(format!("Suggested: line {}", d.suggested)).clicked() {
+                if ui.add_enabled(!d.by_layer && d.line != d.suggested, egui::Button::new("↺").small()).on_hover_text(i18n::tf("resume.suggested", &[("line", &d.suggested.to_string())])).clicked() {
                     d.line = d.suggested;
                 }
             });
             if !p.layers().is_empty() {
                 ui.horizontal(|ui| {
-                    ui.radio_value(&mut d.by_layer, true, "From start of layer");
+                    ui.radio_value(&mut d.by_layer, true, i18n::t("resume.from_layer"));
                     ui.add_enabled_ui(d.by_layer, |ui| {
                         egui::ComboBox::from_id_salt("resume_layer").selected_text(p.layers()[d.layer].label.clone()).show_ui(ui, |ui| {
                             for (i, l) in p.layers().iter().enumerate() {
-                                ui.selectable_value(&mut d.layer, i, format!("{} (line {})", l.label, l.line + 1));
+                                ui.selectable_value(&mut d.layer, i, i18n::tf("resume.layer_line", &[("layer", &l.label), ("line", &(l.line + 1).to_string())]));
                             }
                         });
                     });
@@ -165,33 +164,33 @@ impl App {
             ui.separator();
             match r {
                 Ok(rp) => {
-                    let layer = p.layer_of(rp.from).map(|l| format!(" (layer {})", l.label)).unwrap_or_default();
-                    ui.label(format!("Resumes at line {}{layer}.", rp.from + 1));
+                    let layer = p.layer_of(rp.from).map(|l| i18n::tf("resume.in_layer", &[("layer", &l.label)])).unwrap_or_default();
+                    ui.label(i18n::tf("resume.resumes_at", &[("line", &(rp.from + 1).to_string()), ("layer", &layer)]));
                     if rp.from != want {
-                        ui.weak("That line is inside a raster/fill row: the whole row is redone from its lead-in.");
+                        ui.weak(i18n::t("resume.row_note"));
                     }
-                    ui.label(format!("Remaining: est. {} · {} lines", gcode::fmt_duration(stats.seconds), stats.lines));
-                    ui.weak("The laser is switched off (M5) for the move to the resume point; power, feed and air assist are restored first.");
+                    ui.label(i18n::tf("resume.remaining", &[("time", &gcode::fmt_duration(stats.seconds)), ("lines", &stats.lines.to_string())]));
+                    ui.weak(i18n::t("resume.m5_note"));
                 }
                 Err(e) => {
-                    ui.label(RichText::new(format!("⚠ {e}")).color(Color32::from_rgb(220, 120, 0)));
+                    ui.label(RichText::new(format!("⚠ {}", i18n::core(e))).color(Color32::from_rgb(220, 120, 0)));
                 }
             }
             ui.label(
-                RichText::new("The workpiece and machine zero must not have moved. If the controller lost its position (alarm, power cycle), home it first.")
+                RichText::new(i18n::t("resume.workpiece"))
                     .color(Color32::from_rgb(220, 120, 0)),
             );
             if alarm {
-                ui.label(RichText::new("⚠ Controller is in ALARM state – home ($H) or unlock ($X) first.").color(Color32::from_rgb(220, 120, 0)));
+                ui.label(RichText::new(i18n::t("resume.alarm")).color(Color32::from_rgb(220, 120, 0)));
             }
-            ui.label(RichText::new("Lid closed, air assist and extraction on?").strong());
+            ui.label(RichText::new(i18n::t("resume.checks")).strong());
             let ok = r.is_ok() && can_start;
             let mut resume = false;
             ui.horizontal(|ui| {
-                let b = ui.add_enabled(ok, egui::Button::new(RichText::new("▶ Resume").strong()));
-                let b = if can_start { b } else { b.on_disabled_hover_text("Connect, and wait for the current job to end") };
+                let b = ui.add_enabled(ok, egui::Button::new(RichText::new(i18n::t("resume.resume")).strong()));
+                let b = if can_start { b } else { b.on_disabled_hover_text(i18n::t("resume.wait")) };
                 resume = b.clicked();
-                if ui.button("Cancel").clicked() {
+                if ui.button(i18n::t("dialog.cancel")).clicked() {
                     close = true;
                 }
             });
@@ -214,7 +213,7 @@ impl App {
         let stats = gcode::interpret(&rp.gcode, &self.settings, MAX_RATE, ACCEL).1;
         self.machine.begin_job(JobRun::new("Job", stats.lines, stats.seconds, Some(self.job_log_start(stats.seconds))));
         self.resume.source = Some(Source { orig: Some((o.program, rp.from, rp.preamble)), run: rp.gcode, sd: false });
-        self.push_log(crate::device::LogKind::Info, format!("Resuming job from line {}", rp.from + 1));
+        self.push_log(crate::device::LogKind::Info, i18n::tf("resume.resuming", &[("line", &(rp.from + 1).to_string())]));
         let _ = self.dev.send(DevCmd::StartJob { name: "job (resumed)".into(), lines });
     }
 }
