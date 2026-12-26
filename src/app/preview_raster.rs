@@ -6,6 +6,7 @@ use crate::model::PreviewMaterial;
 
 pub(super) const FULL_UV: Rect = Rect::from_min_max(Pos2::ZERO, Pos2::new(1.0, 1.0));
 const REFERENCE_SPEED_MM_S: f64 = 60.0;
+const REFERENCE_PPM: f64 = 6.0;
 
 #[derive(Clone, Copy, PartialEq, Eq)]
 pub(super) struct PixelWindow {
@@ -157,8 +158,10 @@ impl Raster {
             let dose = if classic {
                 a
             } else {
-                let exposure = duration * REFERENCE_SPEED_MM_S * self.ppm / n as f64;
-                a * exposure as f32 * (self.ppm as f32 / 6.0).clamp(0.25, 1.0)
+                // The raster sums time in each texel; scale by inverse pixel area to get a dose.
+                let exposure =
+                    duration * REFERENCE_SPEED_MM_S * self.ppm.powi(2) / (n as f64 * REFERENCE_PPM);
+                a * exposure as f32
             };
             for i in first..=last {
                 let f = i as f64 / n as f64;
@@ -395,14 +398,15 @@ mod tests {
             let first_mark = raster.image(&first).pixels()[center];
             let image = raster.image(&second);
             let second_mark = image.pixels()[center];
-            assert_eq!(first[center], 0.6);
             if material == PreviewMaterial::Flat {
+                assert_eq!(first[center], 0.6);
                 assert_eq!(first, second);
                 assert_eq!(first_mark, second_mark);
                 assert_eq!(image.pixels()[above].a(), 0);
                 continue;
             }
-            assert_eq!(second[center], 1.2);
+            assert!((first[center] - 0.8).abs() < 1e-5);
+            assert!((second[center] - 1.6).abs() < 1e-5);
             if is_wood(material) {
                 assert!(second_mark.r() < first_mark.r());
                 assert!(second_mark.r() > second_mark.b());
@@ -469,6 +473,34 @@ mod tests {
             raster.image(&slow).pixels()[center].to_srgba_unmultiplied()[0]
                 < raster.image(&fast).pixels()[center].to_srgba_unmultiplied()[0]
         );
+    }
+
+    #[test]
+    fn dense_fill_keeps_the_same_dose_when_zoomed_out() {
+        let segments: Vec<_> = (0..200)
+            .map(|row| {
+                let y = (row as f64 + 0.5) * 0.1;
+                Seg {
+                    a: P::new(1.0, y),
+                    b: P::new(19.0, y),
+                    s: Some(420),
+                    rapid: false,
+                    t_end: (row + 1) as f64 * 18.0 / REFERENCE_SPEED_MM_S,
+                }
+            })
+            .collect();
+        for zoom in [0.5, 2.0, 5.0, 8.0] {
+            let raster = Raster::new(20.0, 20.0, FULL_UV, PreviewMaterial::Birch, zoom);
+            let pixels = raster.burn(&segments, 60.0, 1000);
+            let [w, h] = raster.window.size();
+            let interior = h / 4..3 * h / 4;
+            let average = interior
+                .clone()
+                .map(|row| pixels[row * w + w / 2])
+                .sum::<f32>()
+                / interior.len() as f32;
+            assert!((average - 0.7).abs() < 0.01, "zoom {zoom}: dose {average}");
+        }
     }
 
     #[test]
