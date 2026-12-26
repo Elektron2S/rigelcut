@@ -3,6 +3,7 @@ use eframe::egui::{self, Align2, Color32, FontId, Painter, Pos2, Rect, RichText,
 use super::App;
 use crate::i18n;
 use crate::pulse;
+use crate::uiutil::{self, Tone};
 
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 enum Step {
@@ -168,13 +169,11 @@ enum Turn {
 }
 
 impl Turn {
-    fn color(self, dark_mode: bool) -> Color32 {
-        match (self, dark_mode) {
-            (Self::Tighten, true) => Color32::from_rgb(101, 223, 171),
-            (Self::Tighten, false) => Color32::from_rgb(15, 115, 79),
-            (Self::Loosen, true) => Color32::from_rgb(255, 186, 94),
-            (Self::Loosen, false) => Color32::from_rgb(153, 84, 14),
-        }
+    fn color(self, visuals: &egui::Visuals) -> Color32 {
+        uiutil::tone(visuals, match self {
+            Self::Tighten => Tone::Success,
+            Self::Loosen => Tone::Warning,
+        })
     }
 
     fn symbol(self) -> &'static str {
@@ -327,6 +326,7 @@ impl App {
                 let step = align.step;
                 let progress = ui.weak(i18n::tf("align.step_of", &[("step", &(step as usize + 1).to_string()), ("total", &Step::ALL.len().to_string())]));
                 ui.heading(i18n::t(step.title()));
+                uiutil::fade_on_change(ui, "align_step", step as usize);
                 beam_path_ui(ui, step.beam_focus());
 
                 match step {
@@ -705,9 +705,8 @@ fn adjustment_ui(ui: &mut egui::Ui, mirror: Mirror, selection: &mut Option<usize
     ui.weak(i18n::t("align.screw_layout"));
     adjustment_diagrams(ui, mirror, selected, time - *started_at);
     ui.horizontal_wrapped(|ui| {
-        let dark = ui.visuals().dark_mode;
-        ui.colored_label(Turn::Tighten.color(dark), i18n::t("align.tighten_cw"));
-        ui.colored_label(Turn::Loosen.color(dark), i18n::t("align.loosen_ccw"));
+        ui.colored_label(Turn::Tighten.color(ui.visuals()), i18n::t("align.tighten_cw"));
+        ui.colored_label(Turn::Loosen.color(ui.visuals()), i18n::t("align.loosen_ccw"));
     });
 }
 
@@ -832,7 +831,7 @@ fn adjustment_diagrams(ui: &mut egui::Ui, mirror: Mirror, offset: Option<&Offset
 fn result_preview(painter: &Painter, v: &egui::Visuals, rect: Rect, mirror: Mirror, offset: &Offset, frame: CorrectionFrame) {
     let font = FontId::proportional(12.0);
     let laser = laser_color(v.dark_mode);
-    let aligned = Turn::Tighten.color(v.dark_mode);
+    let aligned = Turn::Tighten.color(v);
     painter.rect(rect, 9.0, v.extreme_bg_color, v.window_stroke, StrokeKind::Inside);
     painter.text(
         rect.center_top() + vec2(0.0, 10.0),
@@ -900,7 +899,7 @@ fn screw_diagram(
     for (i, (&label, (x, y))) in mirror.screws().iter().zip(mirror.screw_positions()).enumerate() {
         let center = pos2(r.left() + x * r.width(), r.top() + y);
         let turn = adjustment.and_then(|(turn, screws)| screws.contains(&i).then_some(turn));
-        let color = turn.map_or(v.weak_text_color(), |turn| turn.color(v.dark_mode));
+        let color = turn.map_or(v.weak_text_color(), |turn| turn.color(v));
         let width = if turn.is_some() { 2.5 } else { 1.5 };
         painter.circle(center, 13.0, metal, Stroke::new(width, color));
         painter.circle_stroke(center, 9.5, edge);
