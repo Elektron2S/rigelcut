@@ -37,7 +37,7 @@ impl PixelWindow {
 pub(super) struct CacheKey {
     pub(super) raster: Raster,
     zoom: f32,
-    progress: f32,
+    completed: usize,
     s_max: u32,
 }
 
@@ -47,7 +47,7 @@ impl CacheKey {
         bh: f64,
         visible_uv: Rect,
         zoom: f32,
-        progress: f32,
+        completed: usize,
         s_max: u32,
     ) -> Self {
         let padded_uv = visible_uv
@@ -56,14 +56,14 @@ impl CacheKey {
         Self {
             raster: Raster::new(bw, bh, padded_uv),
             zoom,
-            progress,
+            completed,
             s_max,
         }
     }
 
-    pub(super) fn covers(&self, visible: &Raster, zoom: f32, progress: f32, s_max: u32) -> bool {
+    pub(super) fn covers(&self, visible: &Raster, zoom: f32, completed: usize, s_max: u32) -> bool {
         self.zoom == zoom
-            && (self.progress - progress).abs() <= 1e-4
+            && self.completed == completed
             && self.s_max == s_max
             && self.raster.ppm == visible.ppm
             && self.raster.bh == visible.bh
@@ -107,7 +107,7 @@ impl Raster {
         let x_bounds = [left, left + w as isize];
         let y_bounds = [top, top + h as isize];
         for s in segments {
-            if s.t_end > t_end + 1e-9 {
+            if s.t_end > t_end {
                 break;
             }
             let Some(pw) = s.s else { continue };
@@ -197,16 +197,16 @@ mod tests {
     #[test]
     fn padded_cache_reuses_texture_only_while_it_covers_the_view() {
         let uv = Rect::from_min_max(Pos2::new(0.5, 0.5), Pos2::new(0.75, 0.75));
-        let cache = CacheKey::padded(400.0, 400.0, uv, 4.0, 0.5, 1000);
+        let cache = CacheKey::padded(400.0, 400.0, uv, 4.0, 500, 1000);
         let near = Raster::new(400.0, 400.0, uv.translate(Vec2::new(0.02, -0.02)));
         let far = Raster::new(400.0, 400.0, uv.translate(Vec2::new(0.04, 0.0)));
-        assert!(cache.covers(&near, 4.0, 0.5, 1000));
-        assert!(!cache.covers(&far, 4.0, 0.5, 1000));
-        assert!(!cache.covers(&near, 4.1, 0.5, 1000));
-        assert!(!cache.covers(&near, 4.0, 0.6, 1000));
-        assert!(!cache.covers(&near, 4.0, 0.5, 500));
+        assert!(cache.covers(&near, 4.0, 500, 1000));
+        assert!(!cache.covers(&far, 4.0, 500, 1000));
+        assert!(!cache.covers(&near, 4.1, 500, 1000));
+        assert!(!cache.covers(&near, 4.0, 501, 1000));
+        assert!(!cache.covers(&near, 4.0, 500, 500));
         let resized = Raster::new(500.0, 500.0, uv);
-        assert!(!cache.covers(&resized, 4.0, 0.5, 1000));
+        assert!(!cache.covers(&resized, 4.0, 500, 1000));
     }
 
     #[test]
@@ -322,7 +322,7 @@ mod tests {
                 settings.bed_height,
                 uv,
                 1.0,
-                1.0,
+                segments.len(),
                 settings.s_max,
             )
             .raster;
@@ -366,7 +366,7 @@ mod tests {
             ),
         ] {
             let mut previous = Raster::new(400.0, 400.0, uv).window;
-            let mut cache = CacheKey::padded(400.0, 400.0, uv, 4.0, 0.6, 1000);
+            let mut cache = CacheKey::padded(400.0, 400.0, uv, 4.0, 600, 1000);
             let (mut exact, mut padded) = (0, 0);
             for step in 1..=120 {
                 let visible_uv = uv
@@ -377,9 +377,9 @@ mod tests {
                     exact += 1;
                     previous = raster.window;
                 }
-                if !cache.covers(&raster, 4.0, 0.6, 1000) {
+                if !cache.covers(&raster, 4.0, 600, 1000) {
                     padded += 1;
-                    cache = CacheKey::padded(400.0, 400.0, visible_uv, 4.0, 0.6, 1000);
+                    cache = CacheKey::padded(400.0, 400.0, visible_uv, 4.0, 600, 1000);
                 }
             }
             println!(

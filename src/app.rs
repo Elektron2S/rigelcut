@@ -36,6 +36,7 @@ mod fill_ui;
 mod history_file;
 mod lang_ui;
 mod layers_ui;
+mod playback_ui;
 mod preview_raster;
 mod probe_ui;
 mod resume_ui;
@@ -302,6 +303,8 @@ pub struct App {
     preview: Option<Preview>,
     show_preview: bool,
     preview_t: f32,
+    preview_playing: bool,
+    preview_speed: u32,
     cur_layer: Option<u32>,
     project_path: Option<PathBuf>,
     pending_unsaved: Option<PendingUnsaved>,
@@ -470,6 +473,8 @@ impl App {
             preview: None,
             show_preview: false,
             preview_t: 1.0,
+            preview_playing: false,
+            preview_speed: 1,
             cur_layer: None,
             project_path: None,
             pending_unsaved: None,
@@ -612,6 +617,7 @@ impl App {
         self.invalidate_preview();
     }
     fn invalidate_preview(&mut self) {
+        self.preview_playing = false;
         self.rev += 1;
     }
     fn do_undo(&mut self) {
@@ -1165,6 +1171,7 @@ impl App {
     /// Collect finished background runs. Called once per frame.
     fn poll_preview(&mut self) {
         if !self.show_preview {
+            self.preview_playing = false;
             self.preview_task = None; // dropping cancels it
         }
         if let Some(t) = &self.preview_task {
@@ -1179,7 +1186,7 @@ impl App {
                 Poll::Stale | Poll::Cancelled => self.preview_task = None,
                 Poll::Failed(error) => {
                     self.preview_task = None;
-                    self.show_preview = false;
+                    self.close_playback();
                     self.error(i18n::tf("msg.preview_failed", &[("error", &error.to_string())]));
                 }
             }
@@ -1286,7 +1293,7 @@ impl App {
             }
             2 => {
                 self.preview_task = None;
-                self.show_preview = false;
+                self.close_playback();
             }
             _ => {}
         }
@@ -1806,9 +1813,10 @@ impl App {
         let to_uv = egui::emath::RectTransform::from_to(bed, preview_raster::FULL_UV);
         let visible_uv = to_uv.transform_rect(visible);
         let raster = preview_raster::Raster::new(bw, bh, visible_uv);
-        if pv.texture.as_ref().is_none_or(|tex| !tex.key.covers(&raster, self.zoom, t, smax)) {
-            let t_end = pv.stats.seconds * t as f64;
-            let key = preview_raster::CacheKey::padded(bw, bh, visible_uv, self.zoom, t, smax);
+        let t_end = pv.stats.seconds * f64::from(t);
+        let completed = pv.segs.partition_point(|s| s.t_end <= t_end);
+        if pv.texture.as_ref().is_none_or(|tex| !tex.key.covers(&raster, self.zoom, completed, smax)) {
+            let key = preview_raster::CacheKey::padded(bw, bh, visible_uv, self.zoom, completed, smax);
             let img = key.raster.image(&key.raster.burn(&pv.segs, t_end, smax));
             pv.texture = Some(PreviewTexture {
                 handle: ctx.load_texture("preview", img, egui::TextureOptions::NEAREST),
@@ -2781,7 +2789,6 @@ impl App {
                 stats.push_str(&i18n::t("laser.preview_updating"));
             }
             ui.label(stats);
-            ui.add(egui::Slider::new(&mut self.preview_t, 0.0..=1.0).text(i18n::t("laser.preview_progress")).show_value(false));
         }
     }
 
@@ -2995,6 +3002,7 @@ impl App {
 
     fn canvas(&mut self, ui: &mut egui::Ui) {
         let rect = ui.available_rect_before_wrap();
+        self.playback_timeline(ui.ctx(), rect);
         let resp = ui.allocate_rect(rect, Sense::click_and_drag());
         let painter = ui.painter_at(rect);
         let ctx = ui.ctx().clone();
@@ -3289,15 +3297,17 @@ impl App {
                     painter.image(t.handle.id(), from_uv.transform_rect(t.key.raster.window.uv()), preview_raster::FULL_UV, Color32::WHITE);
                 }
                 let t_end = p.stats.seconds * self.preview_t as f64;
-                let prefix = &p.segs[..p.segs.partition_point(|s| s.t_end <= t_end + 1e-9)];
+                let prefix = &p.segs[..p.segs.partition_point(|s| s.t_end <= t_end)];
                 // Long travel moves only: per-row raster/fill hops would bury the burn preview.
                 let min_len = 4.0 / self.zoom as f64 + 3.0;
                 let rapid_stroke = Stroke::new(0.8, Color32::from_rgba_unmultiplied(230, 60, 60, 90));
                 for s in prefix.iter().filter(|s| s.s.is_none() && s.a.dist(s.b) > min_len).take(5000) {
                     painter.line_segment([self.to_screen(s.a), self.to_screen(s.b)], rapid_stroke);
                 }
-                if let Some(head) = prefix.last() {
-                    painter.circle_stroke(self.to_screen(head.b), 5.0, Stroke::new(2.0, Color32::from_rgb(230, 60, 60)));
+                if let Some(head) = playback_ui::sample_playback_head(&p.segs, t_end) {
+                    let active = &p.segs[head.seg_idx];
+                    playback_ui::draw_playback_head(&painter, self.to_screen(active.a), self.to_screen(head.pos),
+                        &head, self.settings.s_max, dark);
                 }
             }
         }
@@ -3418,6 +3428,7 @@ impl App {
     }
 
     fn shortcuts(&mut self, ctx: &egui::Context) {
+        self.playback_shortcut(ctx);
         if self.pending_unsaved.is_some() || ctx.egui_wants_keyboard_input() {
             return;
         }
@@ -5576,6 +5587,106 @@ mod tests {
 
     fn canvas_button(app: &mut App, pos: Pos2, pressed: bool) {
         canvas_button_with_modifiers(app, pos, pressed, Modifiers::NONE);
+    }
+
+    fn playback_app() -> App {
+        let mut app = headless_app();
+        app.settings.bed_width = 120.0;
+        app.settings.bed_height = 120.0;
+        app.show_preview = true;
+        app.preview_rev = app.rev;
+        app.preview = Some(Preview {
+            segs: vec![Seg { a: P::new(0.0, 0.0), b: P::new(30.0, 30.0), s: Some(500), rapid: false, t_end: 100.0 }],
+            stats: Stats { seconds: 100.0, ..Default::default() },
+            texture: None,
+        });
+        app
+    }
+
+    fn canvas_text_position(output: &egui::FullOutput, label: &str) -> Pos2 {
+        fn position(shape: &Shape, label: &str) -> Option<Pos2> {
+            match shape {
+                Shape::Text(text) if text.galley.text() == label => Some(text.visual_bounding_rect().center()),
+                Shape::Vec(shapes) => shapes.iter().find_map(|shape| position(shape, label)),
+                _ => None,
+            }
+        }
+        output.shapes.iter().find_map(|shape| position(&shape.shape, label))
+            .unwrap_or_else(|| panic!("missing canvas label {label:?}"))
+    }
+
+    #[test]
+    fn canvas_timeline_buttons_speed_and_scrub_control_playback() {
+        let mut app = playback_app();
+        canvas_frame(&mut app, vec![]);
+        let click = |app: &mut App, label: &str| {
+            let output = render_canvas(app, vec![]);
+            let pos = canvas_text_position(&output, label);
+            output.drop_without_applying_deltas();
+            canvas_button(app, pos, true);
+            canvas_button(app, pos, false);
+        };
+        click(&mut app, &i18n::t("laser.playback_play"));
+        assert!(app.preview_playing);
+        assert_eq!(app.preview_t, 0.0, "playing from the end restarts");
+        click(&mut app, &i18n::t("laser.playback_pause"));
+        assert!(!app.preview_playing);
+        assert!(app.preview_t > 0.0);
+        click(&mut app, "1x");
+        click(&mut app, "25x");
+        assert_eq!(app.preview_speed, 25);
+
+        click(&mut app, &i18n::t("laser.playback_play"));
+        let output = render_canvas(&mut app, vec![]);
+        let elapsed = format!("{} / {}", gcode::fmt_duration(f64::from(app.preview_t) * 100.0), gcode::fmt_duration(100.0));
+        let readout = canvas_text_position(&output, &elapsed);
+        output.drop_without_applying_deltas();
+        let start = Pos2::new(readout.x - 150.0, readout.y);
+        canvas_button(&mut app, start, true);
+        assert!(!app.preview_playing);
+        let progress = app.preview_t;
+        let end = start + Vec2::new(45.0, 0.0);
+        canvas_frame(&mut app, vec![egui::Event::PointerMoved(end)]);
+        assert!(app.preview_t > progress, "the scrubber updates during the drag");
+        canvas_button(&mut app, end, false);
+        assert!(matches!(app.drag, Drag::None));
+        click(&mut app, &i18n::t("laser.playback_rewind"));
+        assert_eq!(app.preview_t, 0.0);
+        click(&mut app, &i18n::t("laser.playback_play"));
+        click(&mut app, &i18n::t("laser.playback_close"));
+        assert!(!app.preview_playing && !app.show_preview);
+    }
+
+    #[test]
+    fn canvas_playback_shortcut_respects_focus_and_empty_or_stale_preview() {
+        let mut app = playback_app();
+        let ctx = app.egui_ctx.clone();
+        let frame = |app: &mut App, events, focus_edit| {
+            ctx.run_ui(egui::RawInput { events, ..Default::default() }, |ui| {
+                app.playback_shortcut(ui.ctx());
+                if focus_edit {
+                    ui.text_edit_singleline(&mut app.console_in).request_focus();
+                }
+            }).drop_without_applying_deltas();
+        };
+        let space = |pressed| vec![egui::Event::Key {
+            key: Key::Space, physical_key: None, pressed, repeat: false, modifiers: Modifiers::NONE,
+        }];
+        frame(&mut app, space(true), false);
+        assert!(app.preview_playing && app.preview_t == 0.0);
+        frame(&mut app, space(false), true);
+        frame(&mut app, space(true), true);
+        assert!(app.preview_playing, "Space in a focused text edit does not pause");
+        app.invalidate_preview();
+        assert!(!app.preview_playing);
+        frame(&mut app, space(false), false);
+        frame(&mut app, space(true), false);
+        assert!(!app.preview_playing, "a stale preview cannot play");
+        app.preview_rev = app.rev;
+        app.preview.as_mut().unwrap().segs.clear();
+        frame(&mut app, space(false), false);
+        frame(&mut app, space(true), false);
+        assert!(!app.preview_playing, "an empty preview cannot play");
     }
 
     fn canvas_button_with_modifiers(app: &mut App, pos: Pos2, pressed: bool, modifiers: Modifiers) {
