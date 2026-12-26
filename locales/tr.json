@@ -769,6 +769,7 @@
     "resume.checkpoint_machine_position": "Kaydedilen makine konumu: X {x} mm, Y {y} mm",
     "resume.discard": "At",
     "resume.discard_failed": "Devam noktası silinemedi: {error}",
+    "resume.checkpoint_save_failed": "Çökme sonrası kurtarma verileri kaydedilemedi: {error}",
     "resume.ended_early": "İş erken bitti: {reason}",
     "resume.sd_explain": "SD karttan çalıştırılan işler sürdürülemez: denetleyici yalnızca dosyanın ne kadarını okuduğunu bildirir, lazerin hangi satırda olduğunu değil. Sürdürebilmek için işi yeniden çalıştırın veya USB/WiFi üzerinden aktarın (\"SD yükleme\" işaretini kaldırın).",
     "resume.last_ack": "Denetleyicinin onayladığı son satır: {line} / {total}.",

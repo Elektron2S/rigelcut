@@ -769,6 +769,7 @@
     "resume.checkpoint_machine_position": "Posisi mesin tersimpan: X {x} mm, Y {y} mm",
     "resume.discard": "Buang",
     "resume.discard_failed": "Tidak dapat membuang titik pemulihan: {error}",
+    "resume.checkpoint_save_failed": "Tidak dapat menyimpan data pemulihan jika aplikasi berhenti mendadak: {error}",
     "resume.ended_early": "Pekerjaan berakhir lebih awal: {reason}",
     "resume.sd_explain": "Pekerjaan yang dijalankan dari kartu SD tidak dapat dilanjutkan: pengontrol hanya melaporkan berapa banyak berkas yang dibaca, bukan baris tempat laser berada. Jalankan ulang pekerjaan, atau alirkan lewat USB/WiFi (hapus centang \"Unggah SD\") agar bisa dilanjutkan.",
     "resume.last_ack": "Baris terakhir yang dikonfirmasi pengontrol: {line} dari {total}.",

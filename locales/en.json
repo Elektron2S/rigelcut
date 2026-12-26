@@ -769,6 +769,7 @@
     "resume.checkpoint_machine_position": "Checkpoint machine position: X {x} mm, Y {y} mm",
     "resume.discard": "Discard",
     "resume.discard_failed": "Could not discard the resume checkpoint: {error}",
+    "resume.checkpoint_save_failed": "Could not save crash recovery data: {error}",
     "resume.ended_early": "The job ended early: {reason}",
     "resume.sd_explain": "Jobs run from the SD card can't be resumed: the controller only reports how much of the file it has read, not which line the laser was on. Run the job again, or stream it over USB/WiFi (untick \"SD upload\") to be able to resume.",
     "resume.last_ack": "Last line acknowledged by the controller: {line} of {total}.",

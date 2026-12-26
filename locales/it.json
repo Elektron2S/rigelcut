@@ -769,6 +769,7 @@
     "resume.checkpoint_machine_position": "Posizione macchina salvata: X {x} mm, Y {y} mm",
     "resume.discard": "Scarta",
     "resume.discard_failed": "Impossibile eliminare il punto di ripresa: {error}",
+    "resume.checkpoint_save_failed": "Impossibile salvare i dati di ripristino dopo un arresto anomalo: {error}",
     "resume.ended_early": "Il lavoro è terminato in anticipo: {reason}",
     "resume.sd_explain": "I lavori eseguiti dalla scheda SD non possono essere ripresi: il controller indica solo quanta parte del file ha letto, non la riga su cui era il laser. Esegui di nuovo il lavoro o invialo via USB/WiFi (disattiva \"Caricamento SD\") per poterlo riprendere.",
     "resume.last_ack": "Ultima riga confermata dal controller: {line} di {total}.",

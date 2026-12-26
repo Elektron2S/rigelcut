@@ -769,6 +769,7 @@
     "resume.checkpoint_machine_position": "保存された機械座標：X {x} mm、Y {y} mm",
     "resume.discard": "破棄",
     "resume.discard_failed": "再開用チェックポイントを破棄できませんでした：{error}",
+    "resume.checkpoint_save_failed": "クラッシュ復旧データを保存できませんでした：{error}",
     "resume.ended_early": "ジョブが途中で終了しました：{reason}",
     "resume.sd_explain": "SD カードから実行したジョブは再開できません。コントローラーはファイルをどこまで読んだかのみを報告し、レーザーがどの行にあったかは分かりません。もう一度実行するか、USB/WiFi で送信（「SD アップロード」をオフ）すれば再開できます。",
     "resume.last_ack": "コントローラーが最後に応答した行：{total} 行中 {line} 行目。",

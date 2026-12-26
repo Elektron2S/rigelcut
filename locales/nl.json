@@ -769,6 +769,7 @@
     "resume.checkpoint_machine_position": "Opgeslagen machinepositie: X {x} mm, Y {y} mm",
     "resume.discard": "Verwerpen",
     "resume.discard_failed": "Het hervattingspunt kon niet worden verwijderd: {error}",
+    "resume.checkpoint_save_failed": "De herstelgegevens voor een crash konden niet worden opgeslagen: {error}",
     "resume.ended_early": "De taak is voortijdig geëindigd: {reason}",
     "resume.sd_explain": "Taken die vanaf de SD-kaart draaien kunnen niet worden hervat: de controller meldt alleen hoeveel van het bestand is gelezen, niet op welke regel de laser was. Voer de taak opnieuw uit of stream haar via USB/wifi (vink \"SD-upload\" uit) om te kunnen hervatten.",
     "resume.last_ack": "Laatste door de controller bevestigde regel: {line} van {total}.",

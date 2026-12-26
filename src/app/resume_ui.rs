@@ -17,7 +17,7 @@ use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 use eframe::egui::{self, Color32, RichText};
 
 use super::{App, ACCEL, MAX_RATE};
-use crate::device::{DevCmd, Status};
+use crate::device::{DevCmd, LogKind, Status};
 use crate::gcode;
 use crate::geom::P;
 use crate::i18n;
@@ -56,6 +56,8 @@ pub(super) struct ResumeUi {
     dialog: Option<Dialog>,
     pub(super) checkpoint_path: Option<PathBuf>,
     pending_reconnect_resume: bool,
+    checkpoint_warned: bool,
+    checkpoint_warning: Option<String>,
 }
 
 impl ResumeUi {
@@ -73,6 +75,8 @@ impl ResumeUi {
     }
 
     fn start_stream(&mut self, gcode: String, program: Box<Program>, resumed: Option<ResumeProgram>, port: &str, status: Option<&Status>) {
+        self.checkpoint_warned = false;
+        self.checkpoint_warning = None;
         let floor = resumed.as_ref().map_or(0, |run| run.from);
         self.source = Some(Source {
             checkpoint: JobCheckpoint {
@@ -142,7 +146,11 @@ impl ResumeUi {
         })();
         match save {
             Ok(()) => src.dirty = false,
-            Err(err) => eprintln!("{}: {err}", path.display()),
+            Err(err) if !self.checkpoint_warned => {
+                self.checkpoint_warned = true;
+                self.checkpoint_warning = Some(format!("{}: {err}", path.display()));
+            }
+            Err(_) => {}
         }
         src.last_saved = Some((Instant::now(), cp.acked_count));
     }
@@ -232,6 +240,12 @@ impl ResumeUi {
 }
 
 impl App {
+    pub(super) fn log_checkpoint_warning(&mut self) {
+        if let Some(error) = self.resume.checkpoint_warning.take() {
+            self.push_log(LogKind::Error, i18n::tf("resume.checkpoint_save_failed", &[("error", &error)]));
+        }
+    }
+
     pub(super) fn resume_window(&mut self, ctx: &egui::Context) {
         let (Some(o), Some(d)) = (&self.resume.offer, &mut self.resume.dialog) else { return };
         let mut close = false;
@@ -355,7 +369,8 @@ impl App {
         self.machine.begin_job(JobRun::new("Job", stats.lines, stats.seconds, Some(self.job_log_start(stats.seconds))));
         self.resume.pending_reconnect_resume = false;
         self.resume.start_stream(checkpoint.gcode, program, Some(rp), self.machine.conn_port(), self.machine.status());
-        self.push_log(crate::device::LogKind::Info, i18n::tf("resume.resuming", &[("line", &(from + 1).to_string())]));
+        self.log_checkpoint_warning();
+        self.push_log(LogKind::Info, i18n::tf("resume.resuming", &[("line", &(from + 1).to_string())]));
         let _ = self.dev.send(DevCmd::StartJob { name: "job (resumed)".into(), lines });
     }
 }
@@ -506,6 +521,38 @@ mod tests {
         assert_eq!(checkpoint.wpos, Some([2.25, 2.25]));
         app.resume.discard().unwrap();
         std::fs::remove_dir(path.parent().unwrap()).unwrap();
+    }
+
+    #[test]
+    fn logs_the_first_checkpoint_write_failure_of_each_stream() {
+        fn warnings(app: &App) -> usize {
+            app.log.iter().filter(|(kind, line)| matches!(kind, LogKind::Error) && line.contains("resume_checkpoint.json")).count()
+        }
+
+        let (mut app, events, commands, path) = app("write-warning");
+        let payload = path.with_extension("gcode");
+        std::fs::create_dir_all(&payload).unwrap();
+        connect(&events, "/dev/ttyUSB0");
+        start(&mut app, &commands);
+        assert_eq!(warnings(&app), 1);
+        assert!(!path.exists());
+
+        status(&events, "<Hold:1>", 2);
+        app.poll_device();
+        assert_eq!(warnings(&app), 1);
+        std::fs::remove_dir(&payload).unwrap();
+        status(&events, "<Hold:0>", 3);
+        app.poll_device();
+        assert_eq!(read(&path).acked_count, 3);
+        assert_eq!(warnings(&app), 1);
+
+        events.send(DevEvent::JobFinished { ok: true, msg: "Job complete".into() }).unwrap();
+        app.poll_device();
+        std::fs::create_dir(&payload).unwrap();
+        status(&events, "<Idle>", 0);
+        start(&mut app, &commands);
+        assert_eq!(warnings(&app), 2);
+        std::fs::remove_dir_all(path.parent().unwrap()).unwrap();
     }
 
     #[test]

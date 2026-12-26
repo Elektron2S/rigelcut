@@ -769,6 +769,7 @@
     "resume.checkpoint_machine_position": "Gespeicherte Maschinenposition: X {x} mm, Y {y} mm",
     "resume.discard": "Verwerfen",
     "resume.discard_failed": "Der Wiederaufnahmepunkt konnte nicht verworfen werden: {error}",
+    "resume.checkpoint_save_failed": "Die Daten für die Wiederaufnahme nach einem Absturz konnten nicht gespeichert werden: {error}",
     "resume.ended_early": "Der Auftrag endete vorzeitig: {reason}",
     "resume.sd_explain": "Aufträge von der SD-Karte können nicht fortgesetzt werden: Der Controller meldet nur, wie viel der Datei gelesen wurde, nicht bei welcher Zeile der Laser war. Starten Sie den Auftrag neu oder streamen Sie ihn über USB/WLAN („SD-Übertragung“ deaktivieren), um fortsetzen zu können.",
     "resume.last_ack": "Letzte vom Controller bestätigte Zeile: {line} von {total}.",

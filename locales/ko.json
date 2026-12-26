@@ -769,6 +769,7 @@
     "resume.checkpoint_machine_position": "저장된 기계 좌표: X {x} mm, Y {y} mm",
     "resume.discard": "삭제",
     "resume.discard_failed": "재개 체크포인트를 삭제하지 못했습니다: {error}",
+    "resume.checkpoint_save_failed": "충돌 복구 데이터를 저장하지 못했습니다: {error}",
     "resume.ended_early": "작업이 일찍 끝났습니다: {reason}",
     "resume.sd_explain": "SD 카드에서 실행한 작업은 재개할 수 없습니다. 컨트롤러는 파일을 얼마나 읽었는지만 알려 주며 레이저가 어느 줄에 있었는지는 알려 주지 않습니다. 다시 실행하거나, 재개할 수 있도록 USB/WiFi로 전송하세요(\"SD 업로드\" 해제).",
     "resume.last_ack": "컨트롤러가 마지막으로 확인한 줄: 전체 {total}줄 중 {line}번째.",

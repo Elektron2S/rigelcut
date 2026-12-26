@@ -1581,6 +1581,7 @@ impl App {
         }
         let sd = self.over_wifi() && self.settings.sd_upload;
         self.resume.started(&p.gcode, sd, self.machine.conn_port(), self.machine.status());
+        self.log_checkpoint_warning();
         if sd {
             self.machine.begin_sd_job(JobRun::new("SD job", 1000, p.stats.seconds, Some(self.job_log_start(p.stats.seconds))));
             let _ = self.dev.send(DevCmd::UploadAndRun { name: "rigelcut.gcode".into(), gcode: p.gcode, http_port: self.settings.http_port });
@@ -1714,6 +1715,7 @@ impl App {
             };
             self.apply_machine_effect(effect);
         }
+        self.log_checkpoint_warning();
     }
 
     /// React in the GUI to a connection / job transition reported by [`MachineState`].
@@ -4523,6 +4525,7 @@ impl eframe::App for App {
         if let Some(exit) = finish_job_on_exit(job, &self.events, self.job_log_path.as_deref(), &self.dev) {
             self.resume.checkpoint_progress(None, exit.status.as_ref(), false);
             self.resume.finished(&exit.name, exit.ok, exit.acked, &exit.message);
+            self.log_checkpoint_warning();
         }
         self.save_settings();
     }

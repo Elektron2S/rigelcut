@@ -769,6 +769,7 @@
     "resume.checkpoint_machine_position": "Vị trí máy đã lưu: X {x} mm, Y {y} mm",
     "resume.discard": "Loại bỏ",
     "resume.discard_failed": "Không thể xoá điểm khôi phục: {error}",
+    "resume.checkpoint_save_failed": "Không thể lưu dữ liệu khôi phục sau sự cố: {error}",
     "resume.ended_early": "Công việc kết thúc sớm: {reason}",
     "resume.sd_explain": "Không thể tiếp tục công việc chạy từ thẻ SD: bộ điều khiển chỉ báo đã đọc bao nhiêu phần tệp, không báo laser đang ở dòng nào. Hãy chạy lại, hoặc truyền qua USB/WiFi (bỏ chọn \"Tải lên SD\") để có thể tiếp tục.",
     "resume.last_ack": "Dòng cuối được bộ điều khiển xác nhận: {line} / {total}.",

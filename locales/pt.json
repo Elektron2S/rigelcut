@@ -769,6 +769,7 @@
     "resume.checkpoint_machine_position": "Posição da máquina salva: X {x} mm, Y {y} mm",
     "resume.discard": "Descartar",
     "resume.discard_failed": "Não foi possível descartar o ponto de retomada: {error}",
+    "resume.checkpoint_save_failed": "Não foi possível salvar os dados de recuperação após falha: {error}",
     "resume.ended_early": "O trabalho terminou antes do fim: {reason}",
     "resume.sd_explain": "Trabalhos executados do cartão SD não podem ser retomados: o controlador só informa quanto do arquivo foi lido, não em qual linha o laser estava. Execute o trabalho de novo ou transmita por USB/WiFi (desmarque \"Envio SD\") para poder retomar.",
     "resume.last_ack": "Última linha confirmada pelo controlador: {line} de {total}.",

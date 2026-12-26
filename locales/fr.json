@@ -769,6 +769,7 @@
     "resume.checkpoint_machine_position": "Position machine enregistrée : X {x} mm, Y {y} mm",
     "resume.discard": "Ignorer",
     "resume.discard_failed": "Impossible de supprimer le point de reprise : {error}",
+    "resume.checkpoint_save_failed": "Impossible de sauvegarder les données de reprise après un plantage : {error}",
     "resume.ended_early": "Le travail s'est interrompu : {reason}",
     "resume.sd_explain": "Les travaux exécutés depuis la carte SD ne peuvent pas être repris : le contrôleur indique seulement la quantité de fichier lue, pas la ligne où se trouvait le laser. Relancez le travail ou envoyez-le en flux par USB/WiFi (décochez « Envoi SD ») pour pouvoir reprendre.",
     "resume.last_ack": "Dernière ligne acquittée par le contrôleur : {line} sur {total}.",
