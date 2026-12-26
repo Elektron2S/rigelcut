@@ -79,6 +79,7 @@
     "partgen.panel_right": "Rechts",
     "partgen.panel_top": "Deksel",
     "partgen.gauge_header": "SNIJBREEDTE (mm)",
+    "preflight.off": "Voorcontrole: uit",
     "preflight.overlay": "Voorcontrole",
     "preflight.estimate": "Geschatte lasertijd: {time}",
     "preflight.ready": "Gereed",

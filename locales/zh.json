@@ -79,6 +79,7 @@
     "partgen.panel_right": "右板",
     "partgen.panel_top": "顶盖",
     "partgen.gauge_header": "切缝宽度 (mm)",
+    "preflight.off": "作业预检：关闭",
     "preflight.overlay": "作业预检",
     "preflight.estimate": "预计加工时间：{time}",
     "preflight.ready": "就绪",

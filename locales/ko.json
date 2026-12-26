@@ -79,6 +79,7 @@
     "partgen.panel_right": "오른쪽",
     "partgen.panel_top": "뚜껑",
     "partgen.gauge_header": "절단 폭 (mm)",
+    "preflight.off": "사전 점검: 꺼짐",
     "preflight.overlay": "사전 점검",
     "preflight.estimate": "예상 가공 시간: {time}",
     "preflight.ready": "준비됨",

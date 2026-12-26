@@ -79,6 +79,7 @@
     "partgen.panel_right": "右",
     "partgen.panel_top": "ふた",
     "partgen.gauge_header": "切りしろ (mm)",
+    "preflight.off": "事前チェック：オフ",
     "preflight.overlay": "事前チェック",
     "preflight.estimate": "加工時間の目安：{time}",
     "preflight.ready": "準備完了",
