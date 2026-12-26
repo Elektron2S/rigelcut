@@ -1,5 +1,5 @@
 use std::fs;
-use std::io::{self, Read};
+use std::io::{self, Read, Write};
 use std::net::{IpAddr, Ipv4Addr, SocketAddr, ToSocketAddrs};
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
@@ -11,13 +11,82 @@ use ureq::unversioned::resolver::{ResolvedSocketAddrs, Resolver};
 use ureq::unversioned::transport::{DefaultConnector, NextTimeout};
 use url::{Host, Url};
 
-use crate::updater;
+use crate::{i18n, updater};
 
 const MAX_BYTES: u64 = 50 * 1024 * 1024;
 const MAX_REDIRECTS: usize = 10;
 pub const INVALID_URL: &str = "msg.remote_open_invalid_url";
 pub const UNSUPPORTED_FILE: &str = "msg.remote_open_unsupported_file";
-pub const DOWNLOAD_FAILED: &str = "msg.remote_open_download_failed";
+const USER_AGENT: &str = concat!("RigelCut/", env!("CARGO_PKG_VERSION"));
+const BLOCKED_ADDRESS: &str = "msg.remote_open_blocked_address";
+
+#[derive(Debug, PartialEq, Eq)]
+pub enum DownloadError {
+    Dns,
+    BlockedAddress,
+    Tls,
+    Http(u16),
+    Redirect,
+    RedirectLimit,
+    Empty,
+    TooLarge,
+    Timeout,
+    Network,
+    Incomplete,
+    Storage,
+    Worker,
+}
+
+impl DownloadError {
+    pub fn message(&self) -> String {
+        let reason = match self {
+            Self::Http(status) => format!("HTTP {status}"),
+            Self::Dns => i18n::t("msg.remote_open_dns"),
+            Self::BlockedAddress => i18n::t(BLOCKED_ADDRESS),
+            Self::Tls => i18n::t("msg.remote_open_tls"),
+            Self::Redirect => i18n::t("msg.remote_open_redirect"),
+            Self::RedirectLimit => i18n::t("msg.remote_open_redirect_limit"),
+            Self::Empty => i18n::t("msg.remote_open_empty"),
+            Self::TooLarge => i18n::t("msg.remote_open_too_large"),
+            Self::Timeout => i18n::t("msg.remote_open_timeout"),
+            Self::Network => i18n::t("msg.remote_open_network"),
+            Self::Incomplete => i18n::t("msg.remote_open_incomplete"),
+            Self::Storage => i18n::t("msg.remote_open_storage"),
+            Self::Worker => i18n::t("msg.remote_open_worker"),
+        };
+        i18n::tf("msg.remote_open_download_failed", &[("reason", &reason)])
+    }
+
+    fn from_request(error: &ureq::Error) -> Self {
+        match error {
+            ureq::Error::StatusCode(status) => Self::Http(*status),
+            ureq::Error::HostNotFound => Self::Dns,
+            ureq::Error::Tls(_) | ureq::Error::Rustls(_) | ureq::Error::TlsRequired => Self::Tls,
+            ureq::Error::Timeout(_) => Self::Timeout,
+            ureq::Error::BodyExceedsLimit(_) => Self::TooLarge,
+            ureq::Error::TooManyRedirects => Self::RedirectLimit,
+            ureq::Error::RedirectFailed => Self::Redirect,
+            ureq::Error::Io(error) => Self::from_read(error),
+            _ => Self::Network,
+        }
+    }
+
+    fn from_read(error: &io::Error) -> Self {
+        if let Some(cause) = error.get_ref() {
+            if let Some(error) = cause.downcast_ref::<ureq::Error>() {
+                return Self::from_request(error);
+            }
+            if cause.is::<rustls::Error>() {
+                return Self::Tls;
+            }
+        }
+        match error.kind() {
+            io::ErrorKind::TimedOut => Self::Timeout,
+            io::ErrorKind::UnexpectedEof => Self::Incomplete,
+            _ => Self::Network,
+        }
+    }
+}
 
 pub struct DownloadUrl {
     url: Url,
@@ -98,21 +167,24 @@ fn literal_ip(host: Host<&str>) -> Option<IpAddr> {
 fn resolve_public(
     url: &Url,
     resolve: &mut impl FnMut(&str, u16) -> io::Result<Vec<SocketAddr>>,
-) -> Result<Vec<SocketAddr>, &'static str> {
+) -> Result<Vec<SocketAddr>, DownloadError> {
     if url.scheme() != "https" || !url.username().is_empty() || url.password().is_some() {
-        return Err(DOWNLOAD_FAILED);
+        return Err(DownloadError::Redirect);
     }
     let port = url
         .port_or_known_default()
         .filter(|&port| port != 0)
-        .ok_or(DOWNLOAD_FAILED)?;
-    let host = url.host().ok_or(DOWNLOAD_FAILED)?;
+        .ok_or(DownloadError::Redirect)?;
+    let host = url.host().ok_or(DownloadError::Redirect)?;
     let addresses = match host {
-        Host::Domain(host) => resolve(host, port).map_err(|_| DOWNLOAD_FAILED)?,
+        Host::Domain(host) => resolve(host, port).map_err(|_| DownloadError::Dns)?,
         literal => vec![SocketAddr::new(literal_ip(literal).unwrap(), port)],
     };
-    if addresses.is_empty() || addresses.iter().any(|addr| !is_global_ip(addr.ip())) {
-        return Err(DOWNLOAD_FAILED);
+    if addresses.is_empty() {
+        return Err(DownloadError::Dns);
+    }
+    if addresses.iter().any(|addr| !is_global_ip(addr.ip())) {
+        return Err(DownloadError::BlockedAddress);
     }
     Ok(addresses)
 }
@@ -145,7 +217,7 @@ enum Response<R> {
 fn request(
     url: &Url,
     addresses: Vec<SocketAddr>,
-) -> Result<Response<impl Read + use<>>, &'static str> {
+) -> Result<Response<impl Read + use<>>, DownloadError> {
     #[allow(
         deprecated,
         reason = "ring builds on all supported installers without requiring CMake"
@@ -169,10 +241,15 @@ fn request(
         DefaultConnector::default(),
         PinnedAddresses(addresses),
     );
+    get(&agent, url)
+}
+
+fn get(agent: &ureq::Agent, url: &Url) -> Result<Response<impl Read + use<>>, DownloadError> {
     let response = agent
         .get(url.as_str())
+        .header("User-Agent", USER_AGENT)
         .call()
-        .map_err(|_| DOWNLOAD_FAILED)?;
+        .map_err(|err| DownloadError::from_request(&err))?;
     match response.status().as_u16() {
         301 | 302 | 303 | 307 | 308 => {
             let location = response
@@ -180,7 +257,7 @@ fn request(
                 .get("location")
                 .and_then(|value| value.to_str().ok())
                 .filter(|value| !value.is_empty())
-                .ok_or(DOWNLOAD_FAILED)?;
+                .ok_or(DownloadError::Redirect)?;
             Ok(Response::Redirect(location.to_owned()))
         }
         200 => Ok(Response::Body(
@@ -190,16 +267,32 @@ fn request(
                 .limit(MAX_BYTES)
                 .reader(),
         )),
-        _ => Err(DOWNLOAD_FAILED),
+        status => Err(DownloadError::Http(status)),
     }
 }
 
-fn copy_download(mut body: impl Read, dest: &Path) -> Result<(), &'static str> {
-    let mut file = fs::File::create(dest).map_err(|_| DOWNLOAD_FAILED)?;
-    let len =
-        io::copy(&mut body.by_ref().take(MAX_BYTES), &mut file).map_err(|_| DOWNLOAD_FAILED)?;
-    if len == 0 || body.read(&mut [0]).map_err(|_| DOWNLOAD_FAILED)? != 0 {
-        return Err(DOWNLOAD_FAILED);
+fn copy_download(mut body: impl Read, dest: &Path) -> Result<(), DownloadError> {
+    let mut file = fs::File::create(dest).map_err(|_| DownloadError::Storage)?;
+    let mut buf = [0; 16 * 1024];
+    let mut len = 0;
+    loop {
+        let remaining = (MAX_BYTES - len + 1).min(buf.len() as u64) as usize;
+        let count = match body.read(&mut buf[..remaining]) {
+            Err(err) if err.kind() == io::ErrorKind::Interrupted => continue,
+            result => result.map_err(|err| DownloadError::from_read(&err))?,
+        };
+        if count == 0 {
+            break;
+        }
+        len += count as u64;
+        if len > MAX_BYTES {
+            return Err(DownloadError::TooLarge);
+        }
+        file.write_all(&buf[..count])
+            .map_err(|_| DownloadError::Storage)?;
+    }
+    if len == 0 {
+        return Err(DownloadError::Empty);
     }
     Ok(())
 }
@@ -228,7 +321,7 @@ impl DownloadUrl {
             .and_then(literal_ip)
             .is_some_and(|ip| !is_global_ip(ip))
         {
-            return Err(INVALID_URL);
+            return Err(BLOCKED_ADDRESS);
         }
         url.set_fragment(None);
         let segment = url
@@ -267,14 +360,13 @@ impl DownloadUrl {
     pub fn start(
         self,
         repaint: impl FnOnce() + Send + 'static,
-    ) -> Receiver<Result<DownloadedFile, String>> {
+    ) -> Receiver<Result<DownloadedFile, DownloadError>> {
         updater::worker(
             move || {
                 self.download(
                     |host, port| Ok((host, port).to_socket_addrs()?.collect()),
                     request,
                 )
-                .map_err(str::to_owned)
             },
             repaint,
         )
@@ -283,8 +375,8 @@ impl DownloadUrl {
     fn download<R: Read>(
         self,
         mut resolve: impl FnMut(&str, u16) -> io::Result<Vec<SocketAddr>>,
-        mut request: impl FnMut(&Url, Vec<SocketAddr>) -> Result<Response<R>, &'static str>,
-    ) -> Result<DownloadedFile, &'static str> {
+        mut request: impl FnMut(&Url, Vec<SocketAddr>) -> Result<Response<R>, DownloadError>,
+    ) -> Result<DownloadedFile, DownloadError> {
         let mut builder = tempfile::Builder::new();
         builder.prefix("rigelcut-open-");
         #[cfg(unix)]
@@ -292,14 +384,14 @@ impl DownloadUrl {
             use std::os::unix::fs::PermissionsExt;
             builder.permissions(fs::Permissions::from_mode(0o700));
         }
-        let dir = builder.tempdir().map_err(|_| DOWNLOAD_FAILED)?;
+        let dir = builder.tempdir().map_err(|_| DownloadError::Storage)?;
         let path = dir.path().join(self.filename);
         let mut url = self.url;
         for _ in 0..=MAX_REDIRECTS {
             let addresses = resolve_public(&url, &mut resolve)?;
             match request(&url, addresses)? {
                 Response::Redirect(location) => {
-                    url = url.join(&location).map_err(|_| DOWNLOAD_FAILED)?;
+                    url = url.join(&location).map_err(|_| DownloadError::Redirect)?;
                     url.set_fragment(None);
                 }
                 Response::Body(body) => {
@@ -308,7 +400,7 @@ impl DownloadUrl {
                 }
             }
         }
-        Err(DOWNLOAD_FAILED)
+        Err(DownloadError::RedirectLimit)
     }
 }
 
@@ -417,12 +509,12 @@ mod tests {
             "[::ffff:192.168.0.1]",
         ] {
             let url = format!("https://{host}/job.svg");
-            assert_eq!(DownloadUrl::parse(&url).err(), Some(INVALID_URL));
+            assert_eq!(DownloadUrl::parse(&url).err(), Some(BLOCKED_ADDRESS));
             assert_eq!(
                 resolve_public(&Url::parse(&url).unwrap(), &mut |_, _| panic!(
                     "literal must not use DNS"
                 )),
-                Err(DOWNLOAD_FAILED)
+                Err(DownloadError::BlockedAddress)
             );
         }
     }
@@ -441,31 +533,56 @@ mod tests {
     #[test]
     fn checks_all_dns_results_before_connecting() {
         let private = "[fd00::1]:8443".parse().unwrap();
-        for ips in [vec![], vec![private], vec![public_address(8443), private]] {
+        for (ips, expected) in [
+            (Ok(vec![]), DownloadError::Dns),
+            (
+                Err(io::Error::other("private resolver details")),
+                DownloadError::Dns,
+            ),
+            (Ok(vec![private]), DownloadError::BlockedAddress),
+            (
+                Ok(vec![public_address(8443), private]),
+                DownloadError::BlockedAddress,
+            ),
+        ] {
             let result = DownloadUrl::parse("https://example.com:8443/job.svg")
                 .unwrap()
                 .download(
                     |host, port| {
                         assert_eq!((host, port), ("example.com", 8443));
-                        Ok(ips.clone())
+                        ips.as_ref()
+                            .cloned()
+                            .map_err(|err| io::Error::from(err.kind()))
                     },
                     |_, _| -> Result<Response<Cursor<&[u8]>>, _> {
                         panic!("blocked before connecting")
                     },
                 );
-            assert_eq!(result.unwrap_err(), DOWNLOAD_FAILED);
+            assert_eq!(result.unwrap_err(), expected);
         }
     }
 
     #[test]
     fn checks_each_redirect_before_connecting_again() {
-        for (location, allowed) in [
-            ("https://127.0.0.1/job.svg", false),
-            ("https://[fe80::1]/job.svg", false),
-            ("https://private.example/job.svg", false),
-            ("http://public.example/job.svg", false),
-            ("https://public.example/signed?token=abc", true),
-            ("/signed?token=abc", true),
+        for (location, expected) in [
+            (
+                "https://127.0.0.1/job.svg",
+                Some(DownloadError::BlockedAddress),
+            ),
+            (
+                "https://[fe80::1]/job.svg",
+                Some(DownloadError::BlockedAddress),
+            ),
+            (
+                "https://private.example/job.svg",
+                Some(DownloadError::BlockedAddress),
+            ),
+            (
+                "http://public.example/job.svg",
+                Some(DownloadError::Redirect),
+            ),
+            ("https://public.example/signed?token=abc", None),
+            ("/signed?token=abc", None),
         ] {
             let mut requests = 0;
             let result = DownloadUrl::parse("https://example.com/job.svg")
@@ -489,8 +606,8 @@ mod tests {
                         }
                     },
                 );
-            assert_eq!(result.is_ok(), allowed);
-            assert_eq!(requests, if allowed { 2 } else { 1 });
+            assert_eq!(requests, if expected.is_none() { 2 } else { 1 });
+            assert_eq!(result.err(), expected);
         }
     }
 
@@ -506,7 +623,7 @@ mod tests {
                     Ok(Response::Redirect("/redirect".into()))
                 },
             );
-        assert_eq!(result.unwrap_err(), DOWNLOAD_FAILED);
+        assert_eq!(result.unwrap_err(), DownloadError::RedirectLimit);
         assert_eq!(requests, 11);
     }
 
@@ -530,8 +647,93 @@ mod tests {
                 drop(file);
                 assert!(!path.parent().unwrap().exists());
             } else {
-                assert_eq!(result.unwrap_err(), DOWNLOAD_FAILED);
+                assert_eq!(
+                    result.unwrap_err(),
+                    if size == 0 {
+                        DownloadError::Empty
+                    } else {
+                        DownloadError::TooLarge
+                    }
+                );
             }
+        }
+    }
+
+    #[test]
+    fn sends_versioned_user_agent_and_reports_only_the_http_status() {
+        use std::io::{BufRead, BufReader};
+        use std::net::TcpListener;
+        let listener = TcpListener::bind(("127.0.0.1", 0)).unwrap();
+        let url = Url::parse(&format!(
+            "http://{}/job.svg?token=secret-token",
+            listener.local_addr().unwrap()
+        ))
+        .unwrap();
+        let server = std::thread::spawn(move || {
+            let (mut socket, _) = listener.accept().unwrap();
+            socket
+                .set_read_timeout(Some(Duration::from_secs(5)))
+                .unwrap();
+            let mut headers = BufReader::new(&mut socket).lines();
+            assert!(headers.next().unwrap().unwrap().starts_with("GET "));
+            let expected = format!("user-agent: RigelCut/{}", env!("CARGO_PKG_VERSION"));
+            let found = headers
+                .map(Result::unwrap)
+                .take_while(|line| !line.is_empty())
+                .any(|line| line.eq_ignore_ascii_case(&expected));
+            assert!(found, "the request must send {expected}");
+            socket
+                .write_all(b"HTTP/1.1 404 Not Found\r\nContent-Length: 0\r\n\r\n")
+                .unwrap();
+        });
+        let agent = ureq::config::Config::builder()
+            .proxy(None)
+            .timeout_global(Some(Duration::from_secs(5)))
+            .build()
+            .new_agent();
+        let error = get(&agent, &url).err().unwrap();
+        server.join().unwrap();
+        assert_eq!(error, DownloadError::Http(404));
+        let message = error.message();
+        assert!(message.contains("HTTP 404"));
+        assert!(!message.contains("secret-token"));
+        assert!(!message.contains("127.0.0.1"));
+    }
+
+    #[test]
+    fn classifies_transport_failures_without_echoing_error_details() {
+        for (error, expected) in [
+            (ureq::Error::Tls("secret-token"), DownloadError::Tls),
+            (
+                ureq::Error::Io(io::Error::new(
+                    io::ErrorKind::InvalidData,
+                    rustls::Error::General("secret-token".into()),
+                )),
+                DownloadError::Tls,
+            ),
+            (
+                ureq::Error::Io(io::Error::new(
+                    io::ErrorKind::ConnectionRefused,
+                    "secret-token",
+                )),
+                DownloadError::Network,
+            ),
+            (
+                ureq::Error::Io(io::Error::new(io::ErrorKind::TimedOut, "secret-token")),
+                DownloadError::Timeout,
+            ),
+            (
+                ureq::Error::Io(io::Error::new(io::ErrorKind::UnexpectedEof, "secret-token")),
+                DownloadError::Incomplete,
+            ),
+            (
+                ureq::Error::BodyExceedsLimit(MAX_BYTES),
+                DownloadError::TooLarge,
+            ),
+        ] {
+            let reason = DownloadError::from_request(&error);
+            assert_eq!(reason, expected);
+            assert!(!reason.message().contains("secret-token"));
         }
     }
 }

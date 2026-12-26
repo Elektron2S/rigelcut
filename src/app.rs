@@ -24,7 +24,7 @@ use crate::machine_state::{Conn, JobRun, MachineEffect, MachineState};
 use crate::jobgen::{GenOutput, GenTask, Limits, Poll};
 use crate::testgen::{self, CellShape, RowVar, TestKind, TestParams};
 use crate::ipc;
-use crate::remote_open::{self, DownloadUrl, DownloadedFile};
+use crate::remote_open::{DownloadError, DownloadUrl, DownloadedFile};
 use crate::pulse;
 use crate::materials::{MaterialStore, Preset};
 use crate::materials_ui::{Notice, PresetsUi};
@@ -333,7 +333,7 @@ pub struct App {
     wifi_pass: String,
     wifi_hostname: String,
     ipc: Option<Receiver<ipc::Msg>>,
-    remote_open: Option<Receiver<Result<DownloadedFile, String>>>,
+    remote_open: Option<Receiver<Result<DownloadedFile, DownloadError>>>,
     remote_open_queue: VecDeque<DownloadUrl>,
     link_seen: Option<LinkedFileStamp>,
     link_pending: Option<(LinkedFileStamp, Instant)>,
@@ -869,7 +869,7 @@ impl App {
             let result = match rx.try_recv() {
                 Ok(result) => result,
                 Err(mpsc::TryRecvError::Empty) => return,
-                Err(mpsc::TryRecvError::Disconnected) => Err(remote_open::DOWNLOAD_FAILED.into()),
+                Err(mpsc::TryRecvError::Disconnected) => Err(DownloadError::Worker),
             };
             self.remote_open = None;
             match result {
@@ -881,7 +881,7 @@ impl App {
                     let ext = path.extension().and_then(|ext| ext.to_str()).unwrap_or_default();
                     self.import_unlinked(path, ext);
                 }
-                Err(key) => self.error(i18n::t(&key)),
+                Err(error) => self.error(error.message()),
             }
         }
         self.start_remote_open();
@@ -4644,6 +4644,7 @@ mod tests {
 
     #[test]
     fn remote_open_reports_invalid_urls_and_extensions_without_downloading() {
+        use crate::remote_open;
         let mut app = headless_app();
         for (url, key) in [
             ("", remote_open::INVALID_URL),
@@ -4657,6 +4658,19 @@ mod tests {
             assert!(app.remote_open.is_none());
             assert!(app.remote_open_queue.is_empty());
         }
+    }
+
+    #[test]
+    fn remote_open_shows_the_redacted_download_failure() {
+        let mut app = headless_app();
+        let (tx, rx) = mpsc::channel();
+        tx.send(Err(DownloadError::Http(404))).unwrap();
+        app.remote_open = Some(rx);
+        app.poll_remote_open();
+        let (message, is_error, _) = app.message.as_ref().unwrap();
+        assert!(*is_error);
+        assert_eq!(message, &DownloadError::Http(404).message());
+        assert!(message.contains("HTTP 404"));
     }
 
     #[test]

@@ -401,9 +401,9 @@ fn transfer_command(
 }
 
 pub fn worker<T: Send + 'static>(
-    work: impl FnOnce() -> Result<T, String> + Send + 'static,
+    work: impl FnOnce() -> T + Send + 'static,
     repaint: impl FnOnce() + Send + 'static,
-) -> Receiver<Result<T, String>> {
+) -> Receiver<T> {
     let (tx, rx) = mpsc::channel();
     thread::spawn(move || {
         let _ = tx.send(work());
