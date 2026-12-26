@@ -1,6 +1,7 @@
 use eframe::egui::{self, Align2, Color32, FontId, Painter, Pos2, Rect, RichText, Sense, Shape, Stroke, StrokeKind, Vec2, pos2, vec2};
 
 use super::App;
+use crate::i18n;
 use crate::pulse;
 
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
@@ -26,12 +27,12 @@ impl Step {
 
     fn title(self) -> &'static str {
         match self {
-            Self::Preparation => "Preparation",
-            Self::SideNear => "Side mirror — Near pulse (left)",
-            Self::SideFarPulse => "Side mirror — Far pulse (right)",
-            Self::SideAdjust => "Side mirror — Adjust screws",
-            Self::CentralPulse => "Central mirror — Place tape and pulse",
-            Self::CentralAdjust => "Central mirror — Adjust and verify",
+            Self::Preparation => "align.title.preparation",
+            Self::SideNear => "align.title.side_near",
+            Self::SideFarPulse => "align.title.side_far",
+            Self::SideAdjust => "align.title.side_adjust",
+            Self::CentralPulse => "align.title.central_pulse",
+            Self::CentralAdjust => "align.title.central_adjust",
         }
     }
 
@@ -290,6 +291,15 @@ const CENTRAL_OFFSETS: [Offset; 5] = [
     Offset::aligned("Centered", "Alignment complete!"),
 ];
 
+fn screw_label(screw: &str) -> String {
+    match screw {
+        "Upper-rear" => i18n::t("align.screw.upper_rear"),
+        "Upper-front" => i18n::t("align.screw.upper_front"),
+        "Bottom" => i18n::t("align.screw.bottom"),
+        _ => screw.into(),
+    }
+}
+
 fn selected_offset(selection: Option<usize>, offsets: &[Offset]) -> Option<&Offset> {
     selection.and_then(|i| offsets.get(i))
 }
@@ -304,7 +314,8 @@ impl App {
         let mut open = true;
         let mut finished = false;
         let height = align.step.window_height().min(below_menu.height());
-        egui::Window::new("Laser mirror alignment")
+        egui::Window::new(i18n::t("align.window_title"))
+            .id(egui::Id::unique("alignment_window"))
             .resizable(false)
             .default_width(580.0)
             .min_height(height)
@@ -314,39 +325,39 @@ impl App {
             .open(&mut open)
             .show(ctx, |ui| {
                 let step = align.step;
-                let progress = ui.weak(format!("Step {} of {}", step as usize + 1, Step::ALL.len()));
-                ui.heading(step.title());
+                let progress = ui.weak(i18n::tf("align.step_of", &[("step", &(step as usize + 1).to_string()), ("total", &Step::ALL.len().to_string())]));
+                ui.heading(i18n::t(step.title()));
                 beam_path_ui(ui, step.beam_focus());
 
                 match step {
                     Step::Preparation => {
-                        ui.label("Gather masking tape (or paper labels), a 2 mm / 2.5 mm Allen key, and laser safety glasses rated for your laser.");
-                        ui.label("Make small adjustments (¼ turn is often enough). Turn clockwise to tighten, or counter-clockwise to loosen.");
+                        ui.label(i18n::t("align.prep_gather"));
+                        ui.label(i18n::t("align.prep_adjust"));
                     }
                     Step::SideNear => {
-                        ui.label("Place fresh masking tape over the target at the laser head entrance. Move the head left, closest to the side mirror, and fire the first pulse.");
+                        ui.label(i18n::t("align.side_near_text"));
                         head_position_ui(ui, HeadPosition::Near);
                         self.guided_pulse_ui(ui);
-                        ui.weak("Note which mark is the first (left / near) pulse.");
+                        ui.weak(i18n::t("align.side_near_note"));
                     }
                     Step::SideFarPulse => {
-                        ui.label("Keep the same tape. Move the head all the way to the right, farthest from the side mirror, and fire the second pulse.");
+                        ui.label(i18n::t("align.side_far_text"));
                         head_position_ui(ui, HeadPosition::Far);
                         self.guided_pulse_ui(ui);
                     }
                     Step::SideAdjust => {
-                        ui.label("Where did the second mark land relative to the first?");
+                        ui.label(i18n::t("align.side_question"));
                         adjustment_ui(ui, Mirror::Side, &mut align.side_offset, &mut align.correction_started_at);
                     }
                     Step::CentralPulse => {
-                        ui.label("Confirm the side mirror is aligned first. Place masking tape over the laser head exit (nozzle), then fire a test pulse.");
+                        ui.label(i18n::t("align.central_text"));
                         self.guided_pulse_ui(ui);
-                        ui.weak("Keep the tape oriented as it was on the nozzle so you can identify which side the mark is offset toward.");
+                        ui.weak(i18n::t("align.central_note"));
                     }
                     Step::CentralAdjust => {
-                        ui.label("Where did the mark land relative to the center of the nozzle?");
+                        ui.label(i18n::t("align.central_question"));
                         adjustment_ui(ui, Mirror::Central, &mut align.central_offset, &mut align.correction_started_at);
-                        ui.label("After adjusting, place fresh tape over the nozzle and fire again to verify. Remove the tape when you're done.");
+                        ui.label(i18n::t("align.central_verify"));
                         align.record_central_verification(self.guided_pulse_ui(ui));
                     }
                 }
@@ -354,32 +365,32 @@ impl App {
                 ui.separator();
                 ui.horizontal_wrapped(|ui| {
                     if let Some(back) = step.back()
-                        && ui.button("Back").clicked()
+                        && ui.button(i18n::t("align.back")).clicked()
                     {
                         align.step = back;
                     }
-                    if step == Step::SideAdjust && ui.button("Retest (fresh tape)").clicked() {
+                    if step == Step::SideAdjust && ui.button(i18n::t("align.retest")).clicked() {
                         align.retest_side();
                     }
                     if let Some(next) = step.next() {
                         let label = match step {
-                            Step::Preparation => "Start: Side mirror →",
-                            Step::SideNear => "Next: Far pulse →",
-                            Step::SideFarPulse => "Next: Adjust screws →",
-                            Step::SideAdjust => "Next: Central mirror →",
-                            _ => "Next →",
+                            Step::Preparation => "align.next_side",
+                            Step::SideNear => "align.next_far",
+                            Step::SideFarPulse => "align.next_adjust",
+                            Step::SideAdjust => "align.next_central",
+                            _ => "align.next",
                         };
-                        if ui.button(label).clicked() {
+                        if ui.button(i18n::t(label)).clicked() {
                             align.step = next;
                         }
                     }
-                    if step == Step::CentralAdjust && ui.button("Finish").clicked() {
+                    if step == Step::CentralAdjust && ui.button(i18n::t("align.finish")).clicked() {
                         finished = true;
                     }
                     match step {
-                        Step::Preparation if ui.button("Skip to central mirror →").clicked() => align.step = Step::CentralPulse,
-                        Step::SideNear if ui.button("Jump to central mirror →").clicked() => align.step = Step::CentralPulse,
-                        Step::CentralPulse | Step::CentralAdjust if ui.button("Jump to side mirror →").clicked() => align.step = Step::SideNear,
+                        Step::Preparation if ui.button(i18n::t("align.skip_central")).clicked() => align.step = Step::CentralPulse,
+                        Step::SideNear if ui.button(i18n::t("align.jump_central")).clicked() => align.step = Step::CentralPulse,
+                        Step::CentralPulse | Step::CentralAdjust if ui.button(i18n::t("align.jump_side")).clicked() => align.step = Step::SideNear,
                         _ => {}
                     }
                 });
@@ -399,8 +410,8 @@ impl App {
                 let power = pulse::clamp_power(self.settings.pulse_power);
                 let time = pulse::clamp_ms(self.settings.pulse_ms);
                 let s = pulse::power_s(power, self.settings.s_max);
-                let fired = ui.add_enabled(blocked.is_none(), egui::Button::new("Fire pulse")).clicked() && self.fire_pulse();
-                ui.label(format!("Power {power:.1}%  ·  Time {time} ms  ·  S{s}"));
+                let fired = ui.add_enabled(blocked.is_none(), egui::Button::new(i18n::t("align.fire"))).clicked() && self.fire_pulse();
+                ui.label(i18n::tf("align.pulse_info", &[("power", &format!("{power:.1}")), ("time", &time.to_string()), ("s", &s.to_string())]));
                 fired
             })
             .inner;
@@ -410,7 +421,7 @@ impl App {
         if fired {
             ui.ctx().request_repaint();
         }
-        ui.weak("Wear laser safety glasses and keep the beam path clear before firing.");
+        ui.weak(i18n::t("align.safety"));
         fired
     }
 }
@@ -480,13 +491,13 @@ fn head_position_ui(ui: &mut egui::Ui, position: HeadPosition) {
     painter.line_segment([tape + vec2(0.0, 9.0), tape + vec2(-9.0, 26.0)], Stroke::new(1.0, v.weak_text_color()));
 
     for (point, label) in [
-        (mirror - vec2(0.0, 22.0), "Mirror 2 · Side"),
-        (head - vec2(0.0, 22.0), "Laser head"),
-        (rail.center() - vec2(0.0, 22.0), "Gantry rail"),
+        (mirror - vec2(0.0, 22.0), "align.mirror2"),
+        (head - vec2(0.0, 22.0), "align.laser_head"),
+        (rail.center() - vec2(0.0, 22.0), "align.gantry_rail"),
     ] {
-        painter.text(point, Align2::CENTER_BOTTOM, label, font.clone(), v.text_color());
+        painter.text(point, Align2::CENTER_BOTTOM, i18n::t(label), font.clone(), v.text_color());
     }
-    painter.text(tape + vec2(-12.0, 28.0), Align2::RIGHT_TOP, "Masking tape", font.clone(), v.text_color());
+    painter.text(tape + vec2(-12.0, 28.0), Align2::RIGHT_TOP, i18n::t("align.masking_tape"), font.clone(), v.text_color());
     if let Some([from, to]) = position.travel(rail) {
         let offset = vec2(0.0, 51.0);
         let stroke = Stroke::new(1.5, v.text_color());
@@ -498,7 +509,7 @@ fn head_position_ui(ui: &mut egui::Ui, position: HeadPosition) {
         painter.text(
             from.lerp(to, 0.5) + offset + vec2(0.0, 4.0),
             Align2::CENTER_TOP,
-            "Move head to the right",
+            i18n::t("align.move_right"),
             font,
             v.text_color(),
         );
@@ -577,15 +588,15 @@ fn beam_path_ui(ui: &mut egui::Ui, focus: BeamFocus) {
     painter.text(
         tube[0].lerp(tube[1], 0.5) - vec2(0.0, 12.0),
         Align2::CENTER_BOTTOM,
-        "Laser tube",
+        i18n::t("align.laser_tube"),
         font.clone(),
         v.text_color(),
     );
     for (node, label, mirror, label_offset, anchor, tilt) in [
-        (nodes[1], "Mirror 1", None, vec2(0.0, -11.0), Align2::CENTER_BOTTOM, -4.0),
+        (nodes[1], "align.mirror1", None, vec2(0.0, -11.0), Align2::CENTER_BOTTOM, -4.0),
         (
             nodes[2],
-            "Mirror 2 · Side",
+            "align.mirror2",
             Some(Mirror::Side),
             vec2(0.0, 11.0),
             Align2::CENTER_TOP,
@@ -593,7 +604,7 @@ fn beam_path_ui(ui: &mut egui::Ui, focus: BeamFocus) {
         ),
         (
             nodes[3],
-            "Mirror 3 · Central",
+            "align.mirror3",
             Some(Mirror::Central),
             vec2(6.0, -13.0),
             Align2::LEFT_BOTTOM,
@@ -619,14 +630,14 @@ fn beam_path_ui(ui: &mut egui::Ui, focus: BeamFocus) {
         painter.text(
             node + label_offset,
             anchor,
-            label,
+            i18n::t(label),
             font.clone(),
             if active { laser } else { v.text_color() },
         );
     }
     painter.rect_filled(Rect::from_center_size(nodes[4], vec2(16.0, 5.0)), 2.0, v.weak_text_color());
-    for (node, label, offset) in [(nodes[4], "Lens", vec2(13.0, -1.0)), (nodes[5], "Material", vec2(14.0, 7.0))] {
-        painter.text(node + offset, Align2::LEFT_CENTER, label, font.clone(), v.text_color());
+    for (node, label, offset) in [(nodes[4], "align.lens", vec2(13.0, -1.0)), (nodes[5], "align.material", vec2(14.0, 7.0))] {
+        painter.text(node + offset, Align2::LEFT_CENTER, i18n::t(label), font.clone(), v.text_color());
     }
 
     let phase = (time * 0.42).rem_euclid(1.0) as f32;
@@ -672,7 +683,7 @@ fn adjustment_ui(ui: &mut egui::Ui, mirror: Mirror, selection: &mut Option<usize
     let columns = ((available + spacing) / (126.0 + spacing)).floor().clamp(1.0, 3.0) as usize;
     let width = (available - spacing * (columns - 1) as f32) / columns as f32;
     if mirror == Mirror::Side {
-        ui.weak("● 1st (left / near)    ○ 2nd (right / far)");
+        ui.weak(i18n::t("align.legend"));
     }
     for (row, offsets) in offsets.chunks(columns).enumerate() {
         ui.horizontal(|ui| {
@@ -687,22 +698,22 @@ fn adjustment_ui(ui: &mut egui::Ui, mirror: Mirror, selection: &mut Option<usize
     }
     let selected = selected_offset(*selection, offsets);
     if let Some(offset) = selected {
-        ui.label(RichText::new(offset.instruction).strong());
+        ui.label(RichText::new(i18n::core(offset.instruction)).strong());
     } else {
-        ui.weak("Select the tile that matches your tape.");
+        ui.weak(i18n::t("align.select_tile"));
     }
-    ui.weak("Screw layout (schematic)");
+    ui.weak(i18n::t("align.screw_layout"));
     adjustment_diagrams(ui, mirror, selected, time - *started_at);
     ui.horizontal_wrapped(|ui| {
         let dark = ui.visuals().dark_mode;
-        ui.colored_label(Turn::Tighten.color(dark), "+ Tighten (clockwise)");
-        ui.colored_label(Turn::Loosen.color(dark), "− Loosen (counter-clockwise)");
+        ui.colored_label(Turn::Tighten.color(dark), i18n::t("align.tighten_cw"));
+        ui.colored_label(Turn::Loosen.color(dark), i18n::t("align.loosen_ccw"));
     });
 }
 
 fn offset_card(ui: &mut egui::Ui, width: f32, offset: Offset, mirror: Mirror, selected: bool) -> bool {
     let (r, response) = ui.allocate_exact_size(vec2(width, 76.0), Sense::click());
-    response.widget_info(|| egui::WidgetInfo::selected(egui::Role::RadioButton, ui.is_enabled(), selected, offset.label));
+    response.widget_info(|| egui::WidgetInfo::selected(egui::Role::RadioButton, ui.is_enabled(), selected, i18n::core(offset.label)));
     let painter = ui.painter_at(r);
     let v = ui.visuals();
     let widget = v.widgets.style(&response);
@@ -724,7 +735,7 @@ fn offset_card(ui: &mut egui::Ui, width: f32, offset: Offset, mirror: Mirror, se
     }
     tape_target(&painter, v, pos2(r.center().x, r.top() + 25.0), offset, mirror);
     let label = painter.layout(
-        offset.label.into(),
+        i18n::core(offset.label),
         FontId::proportional(12.0),
         v.text_color(),
         (r.width() - 10.0).max(0.0),
@@ -826,7 +837,7 @@ fn result_preview(painter: &Painter, v: &egui::Visuals, rect: Rect, mirror: Mirr
     painter.text(
         rect.center_top() + vec2(0.0, 10.0),
         Align2::CENTER_TOP,
-        "Result preview",
+        i18n::t("align.result_preview"),
         font.clone(),
         v.text_color(),
     );
@@ -854,15 +865,15 @@ fn result_preview(painter: &Painter, v: &egui::Visuals, rect: Rect, mirror: Mirr
     target_mark(painter, laser, dot, mirror);
 
     let (label, color) = if frame.aligned() {
-        (if mirror == Mirror::Side { "Marks overlap" } else { "Dot centered" }, aligned)
+        (if mirror == Mirror::Side { "align.marks_overlap" } else { "align.dot_centered" }, aligned)
     } else {
-        ("Toward center", v.weak_text_color())
+        ("align.toward_center", v.weak_text_color())
     };
-    painter.text(rect.center_bottom() - vec2(0.0, 20.0), Align2::CENTER_BOTTOM, label, font, color);
+    painter.text(rect.center_bottom() - vec2(0.0, 20.0), Align2::CENTER_BOTTOM, i18n::t(label), font, color);
     painter.text(
         rect.center_bottom() - vec2(0.0, 7.0),
         Align2::CENTER_BOTTOM,
-        "Illustration only",
+        i18n::t("align.illustration"),
         FontId::proportional(10.0),
         v.weak_text_color(),
     );
@@ -913,7 +924,7 @@ fn screw_diagram(
         } else {
             (-21.0, Align2::CENTER_BOTTOM)
         };
-        painter.text(center + vec2(0.0, dy), anchor, label, FontId::proportional(12.0), v.text_color());
+        painter.text(center + vec2(0.0, dy), anchor, screw_label(label), FontId::proportional(12.0), v.text_color());
     }
     let (rear, front, front_anchor) = match mirror {
         Mirror::Side => (
@@ -927,8 +938,8 @@ fn screw_diagram(
             Align2::LEFT_CENTER,
         ),
     };
-    painter.text(rear, Align2::LEFT_CENTER, "Rear", FontId::proportional(11.0), v.weak_text_color());
-    painter.text(front, front_anchor, "Front", FontId::proportional(11.0), v.weak_text_color());
+    painter.text(rear, Align2::LEFT_CENTER, i18n::t("align.rear"), FontId::proportional(11.0), v.weak_text_color());
+    painter.text(front, front_anchor, i18n::t("align.front"), FontId::proportional(11.0), v.weak_text_color());
 }
 
 fn screw_rotation_arrow(painter: &Painter, center: Pos2, turn: Turn, color: Color32, progress: f32, index: usize) {

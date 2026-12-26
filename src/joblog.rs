@@ -9,6 +9,7 @@ use std::time::{SystemTime, UNIX_EPOCH};
 
 use serde::{Deserialize, Serialize};
 
+use crate::i18n;
 use crate::model::{LayerMode, Project};
 
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
@@ -155,21 +156,32 @@ pub fn fmt_duration(s: f64) -> String {
 }
 
 pub fn layers_text(r: &JobRecord) -> String {
-    r.layers.iter().map(|l| format!("{} {} {:.0} mm/min {:.0}% ×{}", l.name, l.mode, l.speed, l.power, l.passes)).collect::<Vec<_>>().join("; ")
+    r.layers.iter().map(|l| format!("{} {} {:.0} mm/min {:.0}% ×{}", l.name, i18n::core(&l.mode), l.speed, l.power, l.passes)).collect::<Vec<_>>().join("; ")
 }
 
 /// Settings summary for "Copy settings to clipboard".
 pub fn settings_text(r: &JobRecord) -> String {
-    let mut s = format!("{} — {} ({}, {})\n", r.file, r.start, r.connection, r.result);
+    let mut s = format!("{} — {} ({}, {})\n", r.file, r.start, i18n::core(&r.connection), i18n::core(&r.result));
     for l in &r.layers {
-        s += &format!("{}: {}, {:.0} mm/min, {:.0}% power, {} pass(es)\n", l.name, l.mode, l.speed, l.power, l.passes);
+        s += &i18n::tf(
+            "core.history.settings_line",
+            &[
+                ("layer", &l.name),
+                ("mode", &i18n::core(&l.mode)),
+                ("speed", &format!("{:.0}", l.speed)),
+                ("power", &format!("{:.0}", l.power)),
+                ("passes", &l.passes.to_string()),
+            ],
+        );
+        s.push('\n');
     }
     s
 }
 
 pub fn matches_filter(r: &JobRecord, f: &str) -> bool {
     let f = f.trim().to_lowercase();
-    f.is_empty() || format!("{} {} {} {} {}", r.start, r.file, r.connection, r.result, layers_text(r)).to_lowercase().contains(&f)
+    f.is_empty()
+        || format!("{} {} {} {} {} {}", r.start, r.file, r.connection, r.result, i18n::core(&r.result), layers_text(r)).to_lowercase().contains(&f)
 }
 
 #[cfg(test)]

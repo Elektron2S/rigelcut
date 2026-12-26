@@ -293,6 +293,81 @@ pub fn tf(key: &str, args: &[(&str, &str)]) -> String {
     catalog.fmt(key, args)
 }
 
+/// Translates a message that a core module produced in English, by matching it against the
+/// `core.*` entries of the English catalog. Unknown text is returned unchanged.
+pub fn core(message: &str) -> String {
+    let catalog = Arc::clone(&active_lock().read().unwrap_or_else(|e| e.into_inner()));
+    translate_core(&catalog, message)
+}
+
+fn translate_core(catalog: &Catalog, message: &str) -> String {
+    static TEMPLATES: OnceLock<Vec<(&str, &str)>> = OnceLock::new();
+    let templates = TEMPLATES.get_or_init(|| {
+        let mut v: Vec<(&str, &str)> = english_catalog()
+            .iter()
+            .filter(|(key, _)| key.starts_with("core."))
+            .map(|(key, english)| (key.as_str(), english.as_str()))
+            .collect();
+        // Exact messages first, then the most specific templates.
+        v.sort_by_key(|&(key, english)| (!captures(english, english).is_some_and(|c| c.is_empty()), std::cmp::Reverse(english.len()), key));
+        v
+    });
+    for &(key, english) in templates {
+        let Some(found) = captures(english, message) else { continue };
+        let values: Vec<(&str, String)> = found
+            .into_iter()
+            .map(|(name, value)| {
+                if name.starts_with("t_") {
+                    let parts: Vec<String> = value.split("; ").map(|part| translate_core(catalog, part)).collect();
+                    (name, parts.join("; "))
+                } else {
+                    (name, value.to_string())
+                }
+            })
+            .collect();
+        let args: Vec<(&str, &str)> = values.iter().map(|(name, value)| (*name, value.as_str())).collect();
+        return catalog.fmt(key, &args);
+    }
+    message.to_string()
+}
+
+/// Matches `message` against a template with `{name}` placeholders; other braces are literal.
+fn captures<'a>(template: &'a str, message: &'a str) -> Option<Vec<(&'a str, &'a str)>> {
+    let mut found = Vec::new();
+    let mut message = message;
+    let mut pending: Option<&str> = None;
+    let mut literal_start = 0;
+    let mut search = 0;
+    while let Some(open) = template[search..].find('{').map(|i| i + search) {
+        search = open + 1;
+        let Some(close) = template[search..].find('}').map(|i| i + search) else { break };
+        let name = &template[search..close];
+        if name.is_empty() || !name.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'_') {
+            continue;
+        }
+        let literal = &template[literal_start..open];
+        match pending {
+            None => message = message.strip_prefix(literal)?,
+            Some(previous) => {
+                let at = message.find(literal)?;
+                found.push((previous, &message[..at]));
+                message = &message[at + literal.len()..];
+            }
+        }
+        pending = Some(name);
+        literal_start = close + 1;
+        search = literal_start;
+    }
+    let literal = &template[literal_start..];
+    match pending {
+        None => (message == literal).then_some(found),
+        Some(previous) => {
+            found.push((previous, message.strip_suffix(literal)?));
+            Some(found)
+        }
+    }
+}
+
 pub fn packs_dir() -> Option<PathBuf> {
     Some(dirs::config_dir()?.join("rigelcut").join("lang"))
 }
@@ -725,5 +800,88 @@ mod tests {
         assert_eq!(urls_seen.len(), 3);
 
         let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn every_translation_key_used_in_the_sources_exists_in_english() {
+        fn visit(dir: &Path, english: &HashMap<String, String>, missing: &mut BTreeSet<String>) {
+            let namespaces: BTreeSet<&str> = english.keys().filter_map(|key| key.split_once('.')).map(|(ns, _)| ns).collect();
+            for entry in fs::read_dir(dir).unwrap() {
+                let path = entry.unwrap().path();
+                if path.is_dir() {
+                    visit(&path, english, missing);
+                    continue;
+                }
+                if path.extension().is_none_or(|ext| ext != "rs") || path.ends_with("i18n.rs") {
+                    continue;
+                }
+                let source = fs::read_to_string(&path).unwrap();
+                for call in ["i18n::t(", "i18n::tf("] {
+                    for rest in source.split(call).skip(1) {
+                        if let Some((key, _)) = rest.trim_start().strip_prefix('"').and_then(|r| r.split_once('"'))
+                            && !english.contains_key(key)
+                        {
+                            missing.insert(format!("{}: {key}", path.display()));
+                        }
+                    }
+                }
+                // Keys held in constants or returned by functions and translated later.
+                for literal in source.split('"') {
+                    let Some((namespace, name)) = literal.split_once('.') else { continue };
+                    if namespaces.contains(namespace)
+                        && !name.is_empty()
+                        && name.bytes().all(|b| b.is_ascii_lowercase() || b.is_ascii_digit() || b == b'_' || b == b'.')
+                        && !["json", "gcode", "svg", "rcut", "run"].contains(&name)
+                        && !english.contains_key(literal)
+                    {
+                        missing.insert(format!("{}: {literal}", path.display()));
+                    }
+                }
+            }
+        }
+
+        let mut missing = BTreeSet::new();
+        visit(&Path::new(env!("CARGO_MANIFEST_DIR")).join("src"), english_catalog(), &mut missing);
+        assert!(missing.is_empty(), "keys missing from locales/en.json: {missing:#?}");
+    }
+
+    #[test]
+    fn core_messages_are_translated_in_every_locale() {
+        let locales = Path::new(env!("CARGO_MANIFEST_DIR")).join("locales");
+        for lang in [Language::En, Language::Pt].into_iter().chain(Language::DOWNLOADABLE) {
+            let text = fs::read_to_string(locales.join(format!("{}.json", lang.code()))).unwrap();
+            let file: LanguagePack = serde_json::from_str(&text).unwrap();
+            let catalog = Catalog { language: lang, strings: file.strings };
+            for (key, english) in english_catalog().iter().filter(|(key, _)| key.starts_with("core.")) {
+                let message = english.replace("{t_", "{").replace('{', "<").replace('}', ">");
+                if message == *english {
+                    let translated = translate_core(&catalog, english);
+                    assert_eq!(translated, catalog.get(key), "{}: {key}", lang.code());
+                }
+            }
+            for name in ["job", "frame", "job (resumed)"] {
+                let translated = translate_core(&catalog, &format!("Starting {name} (12 lines)"));
+                assert!(translated.contains("12"), "{}: {translated}", lang.code());
+                if lang != Language::En {
+                    assert_ne!(translated, format!("Starting {name} (12 lines)"), "{}", lang.code());
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn core_translation_fills_captures_and_keeps_unknown_text() {
+        let text = fs::read_to_string(Path::new(env!("CARGO_MANIFEST_DIR")).join("locales/pt.json")).unwrap();
+        let file: LanguagePack = serde_json::from_str(&text).unwrap();
+        let catalog = Catalog { language: Language::Pt, strings: file.strings };
+
+        let renamed = translate_core(&catalog, "a preset named \"Ply {3}\" already exists");
+        assert!(renamed.contains("Ply {3}") && !renamed.contains("already exists"), "{renamed}");
+        let finished = translate_core(&catalog, "Frame complete");
+        assert!(finished.contains(catalog.get("core.job.frame")) && !finished.contains("complete"), "{finished}");
+        assert_eq!(translate_core(&catalog, "not a material preset file (expected {\"presets\": [...]})"), catalog.get("core.preset.not_file"));
+        assert_eq!(translate_core(&catalog, "error:9 from controller ??"), "error:9 from controller ??");
+        assert_eq!(captures("{a} of {b}", "1 of 2"), Some(vec![("a", "1"), ("b", "2")]));
+        assert_eq!(captures("{a} of {b}", "1 in 2"), None);
     }
 }

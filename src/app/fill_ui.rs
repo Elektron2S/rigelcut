@@ -96,7 +96,7 @@ impl App {
         let plan = match nest::prepare_fill(&self.project, &path, self.settings.curve_tolerance, area, &skip, f.use_holes, opts) {
             Ok(p) => p,
             Err(e) => {
-                self.error(format!("Fill: could not use {}: {e:#}", path.display()));
+                self.error(i18n::tf("fill.load_failed", &[("path", &path.display().to_string()), ("error", &i18n::core(&format!("{e:#}")))]));
                 return;
             }
         };
@@ -109,7 +109,7 @@ impl App {
             ctx.request_repaint();
         });
         if spawned.is_err() {
-            self.error("Fill: could not start the worker thread");
+            self.error(i18n::t("fill.thread_failed"));
             return;
         }
         let name = path.file_name().map_or_else(|| path.display().to_string(), |n| n.to_string_lossy().into_owned());

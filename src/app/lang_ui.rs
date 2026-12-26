@@ -220,7 +220,7 @@ impl LanguageUi {
             }
             Err(TryRecvError::Disconnected) => {
                 self.pending = None;
-                let err = "Language pack download stopped unexpectedly.".to_string();
+                let err = i18n::t("lang.download_stopped");
                 self.last_error = Some((lang, err.clone()));
                 Some(LanguageEvent::Failed(lang, err))
             }
@@ -315,10 +315,7 @@ impl LanguageUi {
                     format!("⬇ {}", lang.native_name())
                 };
                 let tip = if !font_ok {
-                    format!(
-                        "No system font installed for {}. Install a system font that supports this language and restart RigelCut.",
-                        lang.english_name()
-                    )
+                    i18n::tf("lang.no_font", &[("language", lang.native_name())])
                 } else {
                     i18n::tf(
                         "menu.help.language_download_tip",
@@ -359,7 +356,7 @@ impl LanguageUi {
                     ui.visuals().error_fg_color,
                     i18n::tf(
                         "menu.help.language_download_failed",
-                        &[("language", lang.native_name()), ("error", err.as_str())],
+                        &[("language", lang.native_name()), ("error", &i18n::core(err))],
                     ),
                 );
             }
