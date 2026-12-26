@@ -2307,6 +2307,7 @@ impl App {
                     self.about.open(ui.ctx());
                 }
             });
+            scroll_to_new_focus(ui);
         });
         // numeric edit bar
         let bb = self.sel_bbox();
@@ -4386,6 +4387,23 @@ fn layer_selection_controls(ui: &mut egui::Ui, has_selection: bool) -> bool {
     .inner
 }
 
+/// Bring a control of this scroll area into view when keyboard focus moves to it.
+/// `Response::gained_focus` misses Shift+Tab, so the focused id is compared instead.
+fn scroll_to_new_focus(ui: &mut egui::Ui) {
+    let key = ui.scope_id().with("focus");
+    let focused = ui.memory(|m| m.focused());
+    if ui.data(|d| d.get_temp::<Option<egui::Id>>(key)) == Some(focused) {
+        return;
+    }
+    ui.data_mut(|d| d.insert_temp(key, focused));
+    if let Some(response) = focused.and_then(|id| ui.ctx().read_response(id))
+        && response.layer_id == ui.layer_id()
+        && ui.min_rect().y_range().contains(response.rect.center().y)
+    {
+        ui.scroll_to_rect(response.rect, None);
+    }
+}
+
 fn machine_settings_window(below_menu: Rect) -> egui::Window<'static> {
     egui::Window::new(i18n::t("dialog.machine_settings"))
         .id(egui::Id::unique("machine_settings"))
@@ -4635,6 +4653,44 @@ mod tests {
             }]);
         }
         assert!(about(&frame(Vec::new())));
+    }
+
+    #[test]
+    fn tabbing_across_a_narrow_toolbar_keeps_focus_in_view() {
+        let mut app = headless_app();
+        app.settings.snap_grid = true;
+        let ctx = egui::Context::default();
+        uiutil::apply_brand_theme(&ctx);
+        let screen = Rect::from_min_size(Pos2::ZERO, egui::vec2(500.0, 400.0));
+        let mut time = 0.0;
+        let mut frame = |events| {
+            time += 1.0;
+            let input = egui::RawInput { screen_rect: Some(screen), time: Some(time), events, ..Default::default() };
+            let mut out = ctx.run_ui(input, |ui| app.toolbar(ui));
+            out.textures_delta.clear();
+        };
+        frame(Vec::new());
+        let mut furthest: f32 = 0.0;
+        // forward past the wrap-around, then backward
+        for step in 0..45 {
+            frame(vec![egui::Event::Key {
+                key: Key::Tab,
+                physical_key: None,
+                pressed: true,
+                repeat: false,
+                modifiers: if step < 22 { egui::Modifiers::NONE } else { egui::Modifiers::SHIFT },
+            }]);
+            for _ in 0..6 {
+                frame(Vec::new());
+            }
+            let id = ctx.memory(|m| m.focused()).expect("a focused control");
+            let rect = ctx.read_response(id).expect("focused control drawn").rect;
+            if rect.center().y < 22.0 {
+                assert!(screen.x_range().contains(rect.left()) && screen.x_range().contains(rect.right()), "step {step}: {rect:?}");
+                furthest = furthest.max(rect.right());
+            }
+        }
+        assert!(furthest > 400.0);
     }
 
     #[test]
