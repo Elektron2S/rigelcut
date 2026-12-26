@@ -447,6 +447,7 @@ impl Panel {
     fn outline(&self, p: &FingerBoxParams) -> PathData {
         let P { x, y } = self.origin;
         let (w, h) = (self.width, self.height);
+        let half_kerf = p.kerf / 2.0;
         // The tab edge starts at the inner face of the sheet it mates with.
         // The slot edge starts at the outer face, filling the seam between tabs.
         let [bottom, right, top, left] = self.edges.map(|joint| if joint == Joint::Tab { p.thickness } else { 0.0 });
@@ -457,17 +458,18 @@ impl Panel {
             (P::new(x + w, y + h - top), P::new(-1.0, 0.0), w, self.edges[2], right),
             (P::new(x + left, y + h), P::new(0.0, -1.0), h, self.edges[3], top),
         ] {
-            pts.push(P::new(start.x + direction.x * inset, start.y + direction.y * inset));
+            let point = |d: f64, off: f64| {
+                let outward = off + half_kerf;
+                P::new(start.x + direction.x * d + direction.y * outward, start.y + direction.y * d - direction.x * outward)
+            };
+            pts.push(point(inset - half_kerf, 0.0));
             let (depth, extra) = match joint {
                 Joint::Flat => continue,
-                Joint::Tab => (p.thickness, p.kerf / 2.0),
-                Joint::Slot => (-p.thickness, -p.kerf / 2.0),
+                Joint::Tab => (p.thickness, half_kerf),
+                Joint::Slot => (-p.thickness, -half_kerf),
             };
             let n = p.fingers(len);
             let pitch = len / n as f64;
-            let point = |d: f64, off: f64| {
-                P::new(start.x + direction.x * d + direction.y * off, start.y + direction.y * d - direction.x * off)
-            };
             // Leave both corners flat. Active spans are symmetric under edge reversal.
             for i in (1..n - 1).step_by(2) {
                 let a = i as f64 * pitch - extra;
@@ -524,11 +526,11 @@ impl FingerBoxParams {
         for row in panels.chunks_mut(3) {
             let (mut x, mut height) = (0.0, 0.0_f64);
             for p in row {
-                p.origin = P::new(x, y);
-                x += p.width;
+                p.origin = P::new(x + self.kerf / 2.0, y + self.kerf / 2.0);
+                x += p.width + self.kerf;
                 width = width.max(x);
                 x += self.panel_gap;
-                height = height.max(p.height);
+                height = height.max(p.height + self.kerf);
             }
             y += height + self.panel_gap;
         }
@@ -797,6 +799,21 @@ mod tests {
             let len = |p: &Panel, edge: usize| if edge.is_multiple_of(2) { p.width } else { p.height };
             near(len(pa, a.1), len(pb, b.1));
         }
+    }
+
+    #[test]
+    fn box_kerf_expands_panel_bounds_and_offsets_slot_bottoms() {
+        use Joint::{Flat, Slot};
+        let mut p = FingerBoxParams { kerf: 0.0, ..FingerBoxParams::default() };
+        let panel = Panel::new(p.width, p.height, [Slot, Flat, Flat, Flat], "", "");
+        let nominal = panel.outline(&p);
+        p.kerf = 0.4;
+        let compensated = panel.outline(&p);
+        let nominal_bounds = crate::geom::BBox::of_points(&nominal.pts);
+        let compensated_bounds = crate::geom::BBox::of_points(&compensated.pts);
+        near(compensated_bounds.width() - nominal_bounds.width(), p.kerf);
+        near(compensated_bounds.height() - nominal_bounds.height(), p.kerf);
+        near(compensated.pts[2].y - nominal.pts[2].y, -p.kerf / 2.0);
     }
 
     #[test]
