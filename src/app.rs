@@ -23,6 +23,7 @@ use crate::machine_state::{Conn, JobRun, MachineEffect, MachineState};
 use crate::jobgen::{GenOutput, GenTask, Limits, Poll};
 use crate::testgen::{self, CellShape, RowVar, TestKind, TestParams};
 use crate::ipc;
+use crate::remote_open::{self, DownloadUrl, DownloadedFile};
 use crate::pulse;
 use crate::materials::{MaterialStore, Preset};
 use crate::materials_ui::{Notice, PresetsUi};
@@ -258,6 +259,7 @@ struct PendingStart {
 enum PendingUnsaved {
     New,
     OpenFile(PathBuf),
+    OpenDownloaded(DownloadedFile),
     Quit,
 }
 
@@ -330,6 +332,8 @@ pub struct App {
     wifi_pass: String,
     wifi_hostname: String,
     ipc: Option<Receiver<ipc::Msg>>,
+    remote_open: Option<Receiver<Result<DownloadedFile, String>>>,
+    remote_open_queue: VecDeque<DownloadUrl>,
     link_seen: Option<LinkedFileStamp>,
     link_pending: Option<(LinkedFileStamp, Instant)>,
     link_checked: Instant,
@@ -495,6 +499,8 @@ impl App {
             wifi_pass: String::new(),
             wifi_hostname: "laser-controller".into(),
             ipc: None,
+            remote_open: None,
+            remote_open_queue: VecDeque::new(),
             link_seen: None,
             link_pending: None,
             window_fitted: false,
@@ -696,6 +702,7 @@ impl App {
                 self.mark_clean();
             }
             PendingUnsaved::OpenFile(path) => self.open_project_now(path),
+            PendingUnsaved::OpenDownloaded(file) => self.load_project(file.path().to_path_buf(), false),
             PendingUnsaved::Quit => {
                 self.allow_close = true;
                 ctx.send_viewport_cmd(egui::ViewportCommand::Close);
@@ -743,22 +750,40 @@ impl App {
     }
 
     fn open_project_now(&mut self, path: PathBuf) {
+        self.load_project(path, true);
+    }
+
+    fn load_project(&mut self, path: PathBuf, local: bool) {
         match Project::load(&path) {
-            Ok(p) => {
+            Ok(mut p) => {
+                if !local {
+                    p.linked_file = None;
+                    p.linked_file_stamp = None;
+                    p.linked_source_ids.clear();
+                    for object in &mut p.objects {
+                        object.link_base = None;
+                    }
+                }
                 self.project = p;
                 self.undo.clear();
                 self.redo.clear();
                 self.layer_edit_coalesce = None;
                 self.sel.clear();
-                self.note_file(&path, false);
-                self.project_path = Some(path);
+                self.project_path = if local {
+                    self.note_file(&path, false);
+                    Some(path)
+                } else {
+                    None
+                };
                 self.link_seen = self
                     .project
                     .linked_file_stamp
                     .or_else(|| self.project.linked_file.as_deref().and_then(file_key));
                 self.link_pending = None;
                 self.changed();
-                self.mark_clean();
+                if local {
+                    self.mark_clean();
+                }
             }
             Err(e) => self.error(i18n::tf("msg.open_failed", &[("error", &format!("{e:#}"))])),
         }
@@ -778,6 +803,12 @@ impl App {
         let before = self.project.clone();
         let mut note = String::new();
         let r = match ext {
+            "svg" => import::import_downloaded_svg(&mut self.project, path, self.settings.curve_tolerance).map(|(ids, report)| {
+                if let Some(message) = report.notice() {
+                    note = format!("; {}", i18n::core(&message));
+                }
+                ids
+            }),
             "dxf" => dxf::import_dxf(&mut self.project, path, self.settings.curve_tolerance).map(|(ids, report)| {
                 let s = report.summary();
                 note = i18n::tf("msg.dxf_note", &[("layers", &report.layers.to_string()), ("units", &report.units.to_string())]);
@@ -808,8 +839,51 @@ impl App {
         match m {
             ipc::Msg::Raise => {}
             ipc::Msg::Open(p) => self.open_any(p),
+            ipc::Msg::OpenUrl(url) => match DownloadUrl::parse(&url) {
+                Ok(url) => {
+                    self.remote_open_queue.push_back(url);
+                    self.start_remote_open();
+                }
+                Err(key) => self.error(i18n::t(key)),
+            },
             ipc::Msg::Link { watch, from } => self.link_file(watch, from),
         }
+    }
+
+    fn start_remote_open(&mut self) {
+        if self.remote_open.is_none() && self.pending_unsaved.is_none()
+            && let Some(url) = self.remote_open_queue.pop_front()
+        {
+            let ctx = self.egui_ctx.clone();
+            self.remote_open = Some(url.start(move || ctx.request_repaint()));
+        }
+    }
+
+    fn poll_remote_open(&mut self) {
+        // Keep completed requests until an existing unsaved-changes prompt is resolved.
+        if self.pending_unsaved.is_some() {
+            return;
+        }
+        if let Some(rx) = &self.remote_open {
+            let result = match rx.try_recv() {
+                Ok(result) => result,
+                Err(mpsc::TryRecvError::Empty) => return,
+                Err(mpsc::TryRecvError::Disconnected) => Err(remote_open::DOWNLOAD_FAILED.into()),
+            };
+            self.remote_open = None;
+            match result {
+                Ok(file) if Project::has_extension(file.path()) => {
+                    self.request_transition(&self.egui_ctx.clone(), PendingUnsaved::OpenDownloaded(file));
+                }
+                Ok(file) => {
+                    let path = file.path();
+                    let ext = path.extension().and_then(|ext| ext.to_str()).unwrap_or_default();
+                    self.import_unlinked(path, ext);
+                }
+                Err(key) => self.error(i18n::t(&key)),
+            }
+        }
+        self.start_remote_open();
     }
 
     /// Live-link `watch`, loading its current content from `from`.
@@ -2990,6 +3064,10 @@ impl App {
                 ui.separator();
                 ui.label(RichText::new(m).color(if *err { Color32::RED } else { ui.visuals().text_color() })).on_hover_text(m);
             }
+            if self.remote_open.is_some() {
+                ui.separator();
+                ui.label(i18n::t("status.remote_open_downloading"));
+            }
         });
     }
 
@@ -4418,6 +4496,7 @@ impl eframe::App for App {
             }
         }
         self.handle_close_request(ctx, ctx.input(|i| i.viewport().close_requested()));
+        self.poll_remote_open();
         self.about.finish_download(self.machine.is_busy());
     }
 
@@ -4521,6 +4600,69 @@ mod tests {
             dev,
             events,
         )
+    }
+
+    #[test]
+    fn remote_open_reports_invalid_urls_and_extensions_without_downloading() {
+        let mut app = headless_app();
+        for (url, key) in [
+            ("", remote_open::INVALID_URL),
+            ("http://example.com/job.svg", remote_open::INVALID_URL),
+            ("https://example.com/job.png", remote_open::UNSUPPORTED_FILE),
+        ] {
+            app.handle_msg(ipc::Msg::OpenUrl(url.into()));
+            let (message, is_error, _) = app.message.as_ref().unwrap();
+            assert!(*is_error);
+            assert_eq!(message, &i18n::t(key));
+            assert!(app.remote_open.is_none());
+            assert!(app.remote_open_queue.is_empty());
+        }
+    }
+
+    #[test]
+    fn completed_remote_downloads_open_or_report_errors_and_remove_temporary_files() {
+        for (name, opens) in [
+            ("circles_line_kerf.rcut", true),
+            ("circles_line.svg", true),
+            ("tilted_ellipse.dxf", true),
+            ("malformed_link.svg", false),
+        ] {
+            let mut app = headless_app();
+            let file = DownloadedFile::fixture(&fixture(name));
+            let path = file.path().to_path_buf();
+            let (tx, rx) = mpsc::channel();
+            tx.send(Ok(file)).unwrap();
+            app.remote_open = Some(rx);
+            app.poll_remote_open();
+            assert_eq!(!app.project.objects.is_empty(), opens, "{name}");
+            assert_eq!(app.is_dirty(), opens);
+            assert!(app.project_path.is_none());
+            assert!(app.project.linked_file.is_none());
+            assert!(app.settings.recent_files.is_empty());
+            assert!(app.remote_open.is_none());
+            assert!(!path.exists());
+            if !opens {
+                assert!(app.message.as_ref().unwrap().1);
+            }
+        }
+    }
+
+    #[test]
+    fn downloaded_project_preserves_unsaved_edits_until_confirmation() {
+        let mut app = headless_app();
+        app.changed();
+        let file = DownloadedFile::fixture(&fixture("circles_line_kerf.rcut"));
+        let path = file.path().to_path_buf();
+        let (tx, rx) = mpsc::channel();
+        tx.send(Ok(file)).unwrap();
+        app.remote_open = Some(rx);
+        app.poll_remote_open();
+        assert!(matches!(&app.pending_unsaved, Some(PendingUnsaved::OpenDownloaded(_))));
+        assert!(app.project.objects.is_empty());
+        assert!(path.exists());
+        app.resolve_unsaved_discard(&app.egui_ctx.clone());
+        assert!(!app.project.objects.is_empty());
+        assert!(!path.exists());
     }
 
     #[test]

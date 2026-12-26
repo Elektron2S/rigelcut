@@ -1,6 +1,6 @@
 use std::cmp::Ordering;
 use std::fs;
-use std::io::{self, ErrorKind};
+use std::io::{self, ErrorKind, Read};
 use std::path::{Path, PathBuf};
 use std::process::{Command, Output, Stdio};
 use std::sync::mpsc::{self, Receiver};
@@ -17,6 +17,7 @@ const USER_AGENT: &str = concat!("RigelCut/", env!("CARGO_PKG_VERSION"));
 const ACCEPT: &str = "application/vnd.github+json";
 const PYTHON_TRANSFER: &str = r#"
 import sys
+from shutil import copyfileobj
 from urllib.parse import urlsplit
 from urllib.request import HTTPSHandler, HTTPRedirectHandler, Request, build_opener
 
@@ -34,7 +35,7 @@ if accept:
     headers["Accept"] = accept
 with build_opener(HTTPSHandler(), HTTPSRedirects()).open(Request(url, headers=headers), timeout=int(timeout)) as response:
     if not dest:
-        sys.stdout.buffer.write(response.read())
+        copyfileobj(response, sys.stdout.buffer, 65536)
     else:
         remaining = int(limit)
         with open(dest, "wb") as output:
@@ -207,13 +208,23 @@ pub(crate) fn parse_release(bytes: &[u8]) -> Result<Release, String> {
 pub(crate) fn transfer(
     url: &str,
     download: Option<(&Path, u64)>,
-    mut run: impl FnMut(&mut Command) -> io::Result<Output>,
+    run: impl FnMut(&mut Command) -> io::Result<Output>,
 ) -> Result<Vec<u8>, String> {
     let (seconds, accept) = if download.is_some() {
         ("300", "")
     } else {
         ("15", ACCEPT)
     };
+    transfer_with(url, download, seconds, accept, run)
+}
+
+fn transfer_with(
+    url: &str,
+    download: Option<(&Path, u64)>,
+    seconds: &str,
+    accept: &str,
+    mut run: impl FnMut(&mut Command) -> io::Result<Output>,
+) -> Result<Vec<u8>, String> {
     for program in ["curl", "wget", "python3"] {
         match run_transfer(program, url, download, seconds, accept, &mut run) {
             Err(error) if error.kind() == ErrorKind::NotFound => continue,
@@ -238,6 +249,50 @@ pub(crate) fn transfer(
         }
     }
     Err("Could not find curl, wget, or python3. Install one to check for updates.".into())
+}
+
+pub fn transfer_bounded(
+    url: &Url,
+    dest: &Path,
+    max_bytes: u64,
+    mut run: impl FnMut(&mut Command, &Path, u64) -> io::Result<Output>,
+) -> Result<(), String> {
+    // Stream to the file ourselves: wget and older versions of curl don't
+    // enforce a byte limit on responses with an unknown length.
+    transfer_with(url.as_str(), None, "300", "", |cmd| run(cmd, dest, max_bytes))?;
+    Ok(())
+}
+
+pub fn stream_download(command: &mut Command, dest: &Path, max_bytes: u64) -> io::Result<Output> {
+    let mut file = fs::File::create(dest)?;
+    let mut child = command
+        .stdin(Stdio::null())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()?;
+    let stderr = child.stderr.take().unwrap();
+    let stderr_reader = thread::spawn(move || {
+        let mut stderr = stderr.take(64 * 1024);
+        let mut bytes = Vec::new();
+        stderr.read_to_end(&mut bytes)?;
+        io::copy(&mut stderr.into_inner(), &mut io::sink())?;
+        Ok::<_, io::Error>(bytes)
+    });
+    let mut stdout = child.stdout.take().unwrap();
+    let copied = io::copy(&mut stdout.by_ref().take(max_bytes), &mut file)
+        .and_then(|_| {
+            if stdout.read(&mut [0])? > 0 {
+                return Err(io::Error::new(ErrorKind::InvalidData, "Download exceeds its size limit"));
+            }
+            Ok(())
+        });
+    if copied.is_err() {
+        let _ = child.kill();
+    }
+    let status = child.wait();
+    let stderr = stderr_reader.join().expect("download stderr reader panicked")?;
+    copied?;
+    Ok(Output { status: status?, stdout: Vec::new(), stderr })
 }
 
 fn run_transfer(
@@ -304,6 +359,7 @@ fn transfer_command(
             command.args([
                 "--disable",
                 "-fSLs",
+                "--globoff",
                 "--proto",
                 "=https",
                 "--proto-redir",
@@ -317,7 +373,7 @@ fn transfer_command(
                 command
                     .args(["--max-filesize", &size.to_string(), "-o"])
                     .arg(path);
-            } else {
+            } else if !accept.is_empty() {
                 command.args(["--header", &format!("Accept: {accept}")]);
             }
             command.args(["--", url]);
@@ -337,7 +393,10 @@ fn transfer_command(
             if let Some((path, _)) = download {
                 command.arg("-O").arg(path);
             } else {
-                command.args(["-O", "-", "--header", &format!("Accept: {accept}")]);
+                command.args(["-O", "-"]);
+                if !accept.is_empty() {
+                    command.args(["--header", &format!("Accept: {accept}")]);
+                }
             }
             command.args(["--", url]);
         }
@@ -366,7 +425,7 @@ fn transfer_command(
     command
 }
 
-pub(crate) fn worker<T: Send + 'static>(
+pub fn worker<T: Send + 'static>(
     work: impl FnOnce() -> Result<T, String> + Send + 'static,
     repaint: impl FnOnce() + Send + 'static,
 ) -> Receiver<Result<T, String>> {
@@ -593,6 +652,18 @@ mod tests {
                 assert_eq!(result.unwrap(), b"response");
                 assert_eq!(seen, programs[..=available]);
             }
+        }
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn stream_download_stops_at_the_limit_even_without_a_content_length() {
+        let dir = tempfile::tempdir().unwrap();
+        let dest = dir.path().join("download");
+        for (data, ok) in [("", true), ("12345", true), ("1234567", false)] {
+            let result = stream_download(Command::new("printf").arg(data), &dest, 5);
+            assert_eq!(result.is_ok(), ok);
+            assert_eq!(fs::read(&dest).unwrap(), &data.as_bytes()[..data.len().min(5)]);
         }
     }
 

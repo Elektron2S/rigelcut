@@ -11,6 +11,7 @@ mod macos_urls;
 mod materials_ui;
 mod portscan;
 mod recent;
+mod remote_open;
 mod uiutil;
 
 use std::collections::HashSet;
@@ -420,12 +421,12 @@ fn main() -> eframe::Result {
             }
             msgs.push(ipc::Msg::Link { watch, from });
         } else if let Some(url) = files[i].to_str().filter(|s| ipc::is_url(s)) {
-            // rigelcut://… from a sandboxed Inkscape, or file://… from the desktop entry
+            // Custom protocol requests and file:// desktop entry arguments.
             if let Some(m) = ipc::parse_url(url) {
                 msgs.push(match m {
                     ipc::Msg::Open(p) => ipc::Msg::Open(abs(&p)),
                     ipc::Msg::Link { watch, from } => ipc::Msg::Link { watch: abs(&watch), from: abs(&from) },
-                    ipc::Msg::Raise => ipc::Msg::Raise,
+                    m @ (ipc::Msg::Raise | ipc::Msg::OpenUrl(_)) => m,
                 });
             }
             i += 1;

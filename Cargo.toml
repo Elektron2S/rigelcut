@@ -10,7 +10,7 @@ default = ["desktop"]
 desktop = [
     "serial", "dep:eframe", "dep:rfd", "dep:zbus", "dep:interprocess",
     "dep:tokio", "dep:widestring", "dep:windows-sys", "dep:objc2",
-    "dep:objc2-foundation", "dep:winit",
+    "dep:objc2-foundation", "dep:winit", "dep:tempfile",
 ]
 serial = ["dep:serialport"]
 
@@ -36,6 +36,7 @@ rfd = { version = "0.18.0", optional = true }
 serde = { version = "1.0.230", features = ["derive", "rc"] }
 serde_json = "1.0.157"
 serialport = { version = "4.10.1", optional = true }
+tempfile = { version = "3.27", optional = true }
 url = "2.5"
 usvg = "0.51.0"
 

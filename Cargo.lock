@@ -3604,6 +3604,7 @@ dependencies = [
  "serde",
  "serde_json",
  "serialport",
+ "tempfile",
  "tokio",
  "url",
  "usvg",
