@@ -327,7 +327,7 @@ mod tests {
 
     use eframe::egui::{Pos2, Rect, Vec2};
 
-    use super::{CacheKey, FULL_UV, Raster, clip_samples};
+    use super::{CacheKey, FULL_UV, REFERENCE_SPEED_MM_S, Raster, clip_samples};
     use crate::app::material_preview::{MATERIALS, is_wood};
     use crate::gcode::{self, JobOptions, Seg};
     use crate::geom::{Affine, P};

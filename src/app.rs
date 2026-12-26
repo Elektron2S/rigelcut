@@ -5676,7 +5676,9 @@ mod tests {
         app.create_shape(P::new(20.0, 20.0), P::new(50.0, 50.0), false);
         let output = app.project.objects[0].id;
         let reference_layer = app.project.layers[0].id + 1;
-        app.project.layers.push(Layer { id: reference_layer, output: false, ..Default::default() });
+        let mut layer = Layer::with_mode(reference_layer, [0, 0, 0], LayerMode::Line);
+        layer.output = false;
+        app.project.layers.push(layer);
         app.create_shape(P::new(30.0, 30.0), P::new(60.0, 60.0), false);
         app.project.objects[1].layer = reference_layer;
         let reference = app.project.objects[1].id;
