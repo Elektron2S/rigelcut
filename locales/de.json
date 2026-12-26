@@ -2,6 +2,7 @@
   "code": "de",
   "name": "Deutsch",
   "strings": {
+    "preflight.off": "Vorabprüfung: Aus",
     "preflight.overlay": "Vorabprüfung",
     "preflight.estimate": "Geschätzte Laserzeit: {time}",
     "preflight.ready": "Bereit",

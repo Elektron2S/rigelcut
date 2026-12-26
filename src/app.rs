@@ -310,6 +310,7 @@ pub struct App {
     preview: Option<Preview>,
     show_preview: bool,
     show_preflight: bool,
+    preflight_expanded: bool,
     preflight: Option<(PreflightKey, PreflightReport)>,
     preview_t: f32,
     cur_layer: Option<u32>,
@@ -480,6 +481,7 @@ impl App {
             preview: None,
             show_preview: false,
             show_preflight: true,
+            preflight_expanded: false,
             preflight: None,
             preview_t: 1.0,
             cur_layer: None,
@@ -3401,9 +3403,7 @@ impl App {
             painter.line_segment([s - Vec2::new(0.0, 11.0), s + Vec2::new(0.0, 11.0)], Stroke::new(1.0, c));
         }
 
-        if self.show_preflight {
-            self.draw_preflight(ui, &painter, rect, placement);
-        }
+        self.draw_preflight(ui, &painter, rect, placement);
 
         if matches!(self.tool, Tool::Rect | Tool::Ellipse) && resp.hovered() {
             ctx.set_cursor_icon(egui::CursorIcon::Crosshair);
@@ -3417,15 +3417,20 @@ impl App {
             bed_and_travel: [settings.bed_width, settings.bed_height, settings.travel_speed].map(f64::to_bits),
             placement,
         };
-        if self.preflight.as_ref().is_none_or(|(cached, _)| *cached != key) {
+        if self.show_preflight && self.preflight.as_ref().is_none_or(|(cached, _)| *cached != key) {
             let shift = placement.map_or(P::default(), |p| {
                 let (x, y) = p.origin.jog_vector(p.offset.x + p.work_offset.x, p.offset.y + p.work_offset.y);
                 P::new(x, y)
             });
             self.preflight = Some((key, PreflightReport::analyze(&self.project, settings, shift)));
         }
-        let (_, report) = self.preflight.as_ref().expect("preflight was refreshed");
+        if let Some((_, report)) = self.preflight.as_ref().filter(|_| self.show_preflight) {
+            self.paint_preflight_warnings(painter, report);
+        }
+        self.preflight_hud(ui, painter, rect);
+    }
 
+    fn paint_preflight_warnings(&self, painter: &egui::Painter, report: &PreflightReport) {
         let red = Color32::from_rgb(220, 45, 45);
         let amber = Color32::from_rgb(240, 150, 20);
         let clip = painter.clip_rect().expand(2.0);
@@ -3456,55 +3461,121 @@ impl App {
             painter.circle_stroke(points[points.len() - 1], 4.5, stroke);
             painter.add(Shape::line(points, stroke));
         }
+    }
 
-        let time = report.seconds.map_or_else(|| "--".into(), |s| format!("~{}", gcode::fmt_duration(s)));
-        let duration = i18n::tf("preflight.estimate", &[("time", &time)]);
-        let bounds_count = report.out_of_bounds.len();
-        let open_count = report.open_cut_paths.len();
-        let mut select = None;
-        let mut hud_rect = rect.shrink(8.0);
-        hud_rect.min.y = hud_rect.max.y - ui.text_style_height(&egui::TextStyle::Small) - 16.0;
-        let mut hud = ui.new_child(egui::UiBuilder::new()
-            .id_salt("preflight_hud")
-            .max_rect(hud_rect)
-            .layout(egui::Layout::right_to_left(egui::Align::Center)));
-        hud.set_clip_rect(painter.clip_rect());
-        egui::Frame::new()
-            .inner_margin(5)
-            .corner_radius(12)
-            .fill(ui.visuals().window_fill())
-            .stroke(ui.visuals().window_stroke)
-            .show(&mut hud, |ui| {
-                let badge = |ui: &mut egui::Ui, label: String, color: Color32, tooltip: Option<&str>| {
-                    let label = RichText::new(label).small();
-                    let fill = color.gamma_multiply(if ui.visuals().dark_mode { 0.3 } else { 0.2 });
-                    if let Some(tooltip) = tooltip {
-                        ui.add(egui::Button::new(label).small().fill(fill).corner_radius(8))
-                            .on_hover_text(i18n::t(tooltip)).clicked()
-                    } else {
-                        egui::Frame::new().fill(fill).inner_margin(egui::Margin::symmetric(4, 1))
-                            .corner_radius(8).show(ui, |ui| ui.label(label));
-                        false
-                    }
-                };
-                if bounds_count == 0 && open_count == 0 {
-                    badge(ui, i18n::t("preflight.ready"), Color32::from_rgb(55, 175, 85), None);
-                }
-                if open_count > 0 && badge(ui, i18n::tf("preflight.open_paths", &[("count", &open_count.to_string())]),
-                    amber, Some("preflight.select_open_paths"))
-                {
-                    select = Some(report.open_cut_paths.iter().map(|issue| issue.object_id).collect());
-                }
-                if bounds_count > 0 && badge(ui, i18n::tf("preflight.out_of_bounds", &[("count", &bounds_count.to_string())]),
-                    red, Some("preflight.select_out_of_bounds"))
-                {
-                    select = Some(report.out_of_bounds.iter().map(|issue| issue.object_id).collect());
-                }
-                ui.label(RichText::new(duration).small());
-            });
-        if let Some(selection) = select {
-            self.sel = selection;
+    fn preflight_hud(&mut self, ui: &mut egui::Ui, painter: &egui::Painter, canvas: Rect) {
+        let report = self.preflight.as_ref().filter(|_| self.show_preflight).map(|(_, report)| report);
+        let red = Color32::from_rgb(220, 45, 45);
+        let yellow = Color32::from_rgb(240, 180, 20);
+        let green = Color32::from_rgb(55, 175, 85);
+        let glow = report.and_then(|report| {
+            if !report.out_of_bounds.is_empty() {
+                Some(red)
+            } else if !report.open_cut_paths.is_empty() {
+                Some(yellow)
+            } else {
+                None
+            }
+        });
+        let time = report.and_then(|r| r.seconds).map_or_else(|| "--".into(), |s| format!("~{}", gcode::fmt_duration(s)));
+        let summary = if self.show_preflight { time.clone() } else { i18n::t("preflight.off") };
+        let color = if self.show_preflight { ui.visuals().text_color() } else { ui.visuals().weak_text_color() };
+        let font = egui::TextStyle::Small.resolve(ui.style());
+        let galley = painter.layout_no_wrap(summary.clone(), font.clone(), color);
+        let row_height = ui.spacing().interact_size.y.max(galley.size().y + 6.0);
+        let anchor = canvas.right_bottom() - Vec2::splat(11.0);
+        let compact = Rect::from_min_max(
+            anchor - Vec2::new(galley.size().x + 37.0, row_height),
+            anchor,
+        );
+        let id = ui.make_persistent_id("preflight_hud");
+        let previous = ui.data(|data| data.get_temp::<Rect>(id)).filter(|r| r.right_bottom() == anchor);
+        let hovered = ui.rect_contains_pointer(compact) || previous.is_some_and(|r| ui.rect_contains_pointer(r));
+        let expanded = self.preflight_expanded || hovered;
+        let hit = if expanded { compact.union(previous.unwrap_or(compact)) } else { compact };
+        let header = ui.interact(hit.intersect(canvas), id, Sense::click());
+        header.widget_info(|| egui::WidgetInfo::selected(egui::Role::Button, ui.is_enabled(), self.preflight_expanded, &summary));
+        if header.clicked() {
+            self.preflight_expanded = !self.preflight_expanded;
         }
+
+        let galley = if expanded && report.is_some() {
+            painter.layout_no_wrap(i18n::tf("preflight.estimate", &[("time", &time)]), font, color)
+        } else {
+            galley
+        };
+        let summary_rect = Rect::from_min_max(
+            Pos2::new(compact.left().min(anchor.x - galley.size().x - 37.0), compact.top()),
+            compact.max,
+        );
+        let bg = painter.add(Shape::Noop);
+        let mut panel = summary_rect;
+        let mut make_row = |id, rect| {
+            let mut row = ui.new_child(egui::UiBuilder::new().id_salt(id).max_rect(rect)
+                .layout(egui::Layout::right_to_left(egui::Align::Center)));
+            row.set_clip_rect(painter.clip_rect());
+            row
+        };
+        if expanded {
+            let left = (canvas.left() + 8.0).min(summary_rect.left());
+            let header_rect = Rect::from_min_max(Pos2::new(left, compact.top()), summary_rect.left_bottom());
+            let mut row = make_row("preflight_header", header_rect);
+            let toggle = row.checkbox(&mut self.show_preflight, RichText::new(i18n::t("preflight.overlay")).small());
+            panel = panel.union(toggle.rect.expand2(Vec2::new(6.0, 0.0)));
+            if let Some(report) = report {
+                let details = Rect::from_min_max(
+                    Pos2::new(left, compact.top() - row_height - 3.0),
+                    Pos2::new(compact.right() - 7.0, compact.top() - 3.0),
+                );
+                let mut row = make_row("preflight_details", details);
+                let badge = |ui: &mut egui::Ui, label: &str, count: usize, color: Color32, tooltip| {
+                    let label = RichText::new(i18n::tf(label, &[("count", &count.to_string())])).small();
+                    let fill = color.gamma_multiply(if ui.visuals().dark_mode { 0.3 } else { 0.2 });
+                    ui.add(egui::Button::new(label).small().fill(fill).corner_radius(8))
+                        .on_hover_text(i18n::t(tooltip))
+                };
+                if report.out_of_bounds.is_empty() && report.open_cut_paths.is_empty() {
+                    row.label(RichText::new(i18n::t("preflight.ready")).small());
+                }
+                if !report.open_cut_paths.is_empty()
+                    && badge(&mut row, "preflight.open_paths", report.open_cut_paths.len(), yellow, "preflight.select_open_paths").clicked()
+                {
+                    self.sel = report.open_cut_paths.iter().map(|issue| issue.object_id).collect();
+                }
+                if !report.out_of_bounds.is_empty()
+                    && badge(&mut row, "preflight.out_of_bounds", report.out_of_bounds.len(), red, "preflight.select_out_of_bounds").clicked()
+                {
+                    self.sel = report.out_of_bounds.iter().map(|issue| issue.object_id).collect();
+                }
+                panel = panel.union(row.min_rect().expand2(Vec2::new(6.0, 3.0)));
+            }
+        }
+        ui.data_mut(|data| data.insert_temp(id, panel));
+
+        let visuals = ui.visuals();
+        let fill = if header.contains_pointer() { visuals.widgets.hovered.weak_bg_fill } else { visuals.window_fill() };
+        let border = glow.map_or(visuals.window_stroke, |color| Stroke::new(1.0, color));
+        let mut background = Vec::new();
+        if let Some(color) = glow {
+            for (radius, opacity) in [(7.0, 0.07), (5.0, 0.12), (3.0, 0.22)] {
+                background.push(Shape::rect_filled(panel.expand(radius), 12.0 + radius, color.gamma_multiply(opacity)));
+            }
+        }
+        background.push(Shape::rect_filled(panel, 12.0, fill));
+        background.push(Shape::rect_stroke(panel, 12.0, border, StrokeKind::Inside));
+        painter.set(bg, Shape::Vec(background));
+
+        if report.is_some() {
+            painter.circle_filled(Pos2::new(summary_rect.left() + 9.0, compact.center().y), 3.0, glow.unwrap_or(green));
+        }
+        let text_pos = Pos2::new(summary_rect.left() + 17.0, compact.center().y - galley.size().y / 2.0);
+        painter.galley(text_pos, galley, color);
+        let arrow = Pos2::new(compact.right() - 10.0, compact.center().y);
+        let dir = if expanded { 1.0 } else { -1.0 };
+        painter.add(Shape::line(
+            vec![arrow + Vec2::new(-3.0, -2.0 * dir), arrow + Vec2::new(0.0, dir), arrow + Vec2::new(3.0, -2.0 * dir)],
+            Stroke::new(1.0, color),
+        ));
     }
 
     fn sel_transforms(&self) -> Vec<(u64, Affine)> {
@@ -5754,13 +5825,40 @@ mod tests {
         let bounds = i18n::tf("preflight.out_of_bounds", &[("count", "1")]);
         let open = i18n::tf("preflight.open_paths", &[("count", "1")]);
         let toggle = i18n::t("preflight.overlay");
+        let off = i18n::t("preflight.off");
+        let glow = |output: &egui::FullOutput, color: Color32| output.shapes.iter().any(|clipped| {
+            matches!(&clipped.shape, Shape::Vec(shapes) if shapes.iter().any(|shape| {
+                matches!(shape, Shape::Rect(rect) if rect.fill == color.gamma_multiply(0.12))
+            }))
+        });
+        let red = Color32::from_rgb(220, 45, 45);
+        let yellow = Color32::from_rgb(240, 180, 20);
+        let away = [egui::Event::PointerMoved(Pos2::new(600.0, 300.0))];
         let shown = frame(&mut app, vec![]);
         assert!(app.show_preflight);
+        assert!(!app.preflight_expanded);
+        assert!(glow(&shown, red) && !glow(&shown, yellow));
         assert!(shown.shapes.iter().any(|s| matches!(&s.shape, Shape::LineSegment { stroke, .. } if stroke.color == Color32::from_rgb(220, 45, 45))));
         assert_eq!(shown.shapes.iter().filter(|s| matches!(&s.shape, Shape::Circle(circle) if circle.stroke.color == Color32::from_rgb(240, 150, 20))).count(), 2);
-        let bounds_pos = text_pos(&shown, &bounds).expect("out-of-bounds badge is drawn");
-        let open_pos = text_pos(&shown, &open).expect("open-path badge is drawn");
-        assert!(bounds_pos.x > 1300.0 && bounds_pos.y > 440.0);
+        assert!(text_pos(&shown, &bounds).is_none() && text_pos(&shown, &open).is_none());
+        let compact_pos = shown.shapes.iter().find_map(|clipped| match &clipped.shape {
+            Shape::Text(text) if text.galley.text().starts_with('~') => Some(text.visual_bounding_rect().center()),
+            _ => None,
+        }).expect("compact burn time is drawn");
+        assert!(compact_pos.x > 1500.0 && compact_pos.y > 440.0);
+
+        let hovered = frame(&mut app, vec![egui::Event::PointerMoved(compact_pos)]);
+        let open_pos = text_pos(&hovered, &open).expect("hover expands the open-path badge");
+        let held = frame(&mut app, vec![egui::Event::PointerMoved(open_pos)]);
+        assert!(text_pos(&held, &bounds).is_some(), "hover stays expanded over the details");
+        assert!(text_pos(&frame(&mut app, away.to_vec()), &bounds).is_none());
+        frame(&mut app, vec![egui::Event::PointerMoved(compact_pos)]).drop_without_applying_deltas();
+        click(&mut app, compact_pos);
+        assert!(app.preflight_expanded);
+        let pinned = frame(&mut app, away.to_vec());
+        let bounds_pos = text_pos(&pinned, &bounds).expect("out-of-bounds badge is drawn");
+        let open_pos = text_pos(&pinned, &open).expect("open-path badge is drawn");
+        assert!(bounds_pos.x > 1300.0 && bounds_pos.y > 410.0);
         click(&mut app, bounds_pos);
         assert_eq!(app.sel, [bounds_id].into_iter().collect());
         click(&mut app, open_pos);
@@ -5770,6 +5868,7 @@ mod tests {
         let wider_bed = frame(&mut app, vec![]);
         assert!(text_pos(&wider_bed, &bounds).is_none());
         assert!(text_pos(&wider_bed, &open).is_some());
+        assert!(glow(&wider_bed, yellow) && !glow(&wider_bed, red));
         app.settings.bed_width = 15.0;
         frame(&mut app, vec![]).drop_without_applying_deltas();
 
@@ -5777,13 +5876,39 @@ mod tests {
         assert!(!app.show_preflight);
         let hidden = frame(&mut app, vec![]);
         assert!(text_pos(&hidden, &bounds).is_none() && text_pos(&hidden, &open).is_none());
+        assert!(text_pos(&hidden, &off).is_some());
+        assert!(!glow(&hidden, red) && !glow(&hidden, yellow));
         assert!(!hidden.shapes.iter().any(|s| matches!(&s.shape, Shape::LineSegment { stroke, .. } if stroke.color == Color32::from_rgb(220, 45, 45))));
         assert!(!hidden.shapes.iter().any(|s| matches!(&s.shape, Shape::Circle(circle) if circle.stroke.color == Color32::from_rgb(240, 150, 20))));
+
+        let inline_toggle = |output: &egui::FullOutput| {
+            output.shapes.iter().find_map(|clipped| match &clipped.shape {
+                Shape::Text(text) if text.galley.text() == toggle && text.pos.y > 440.0 => {
+                    Some(text.visual_bounding_rect().center())
+                }
+                _ => None,
+            }).expect("inline toggle is drawn")
+        };
+        click(&mut app, inline_toggle(&hidden));
+        assert!(app.show_preflight);
+        let reenabled = frame(&mut app, vec![]);
+        click(&mut app, inline_toggle(&reenabled));
+        assert!(!app.show_preflight);
+        let disabled = frame(&mut app, vec![]);
+        click(&mut app, text_pos(&disabled, &off).unwrap());
+        assert!(!app.preflight_expanded);
+        let collapsed_off = frame(&mut app, away.to_vec());
+        let off_pos = text_pos(&collapsed_off, &off).expect("the disabled pill remains available");
+        let hover_off = frame(&mut app, vec![egui::Event::PointerMoved(off_pos)]);
+        inline_toggle(&hover_off);
 
         app.project.layers[0].output = false;
         app.changed();
         click(&mut app, text_pos(&hidden, &toggle).unwrap());
         let ready = frame(&mut app, vec![]);
+        assert!(!glow(&ready, red) && !glow(&ready, yellow));
+        let ready_pos = text_pos(&ready, "--").expect("empty compact burn time is drawn");
+        let ready = frame(&mut app, vec![egui::Event::PointerMoved(ready_pos)]);
         assert!(text_pos(&ready, &i18n::t("preflight.ready")).is_some());
         assert!(text_pos(&ready, &i18n::tf("preflight.estimate", &[("time", "--")])).is_some());
     }

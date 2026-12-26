@@ -2,6 +2,7 @@
   "code": "en",
   "name": "English",
   "strings": {
+    "preflight.off": "Preflight: Off",
     "preflight.overlay": "Preflight",
     "preflight.estimate": "Est. burn: {time}",
     "preflight.ready": "Ready",

@@ -2,6 +2,7 @@
   "code": "hi",
   "name": "हिन्दी",
   "strings": {
+    "preflight.off": "पूर्व-जाँच: बंद",
     "preflight.overlay": "पूर्व-जाँच",
     "preflight.estimate": "अनुमानित लेज़र समय: {time}",
     "preflight.ready": "तैयार",

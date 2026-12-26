@@ -2,6 +2,7 @@
   "code": "pt",
   "name": "Português",
   "strings": {
+    "preflight.off": "Verificação prévia: desativada",
     "preflight.overlay": "Verificação prévia",
     "preflight.estimate": "Queima est.: {time}",
     "preflight.ready": "Pronto",

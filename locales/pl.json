@@ -2,6 +2,7 @@
   "code": "pl",
   "name": "Polski",
   "strings": {
+    "preflight.off": "Kontrola wstępna: wył.",
     "preflight.overlay": "Kontrola wstępna",
     "preflight.estimate": "Szac. czas pracy: {time}",
     "preflight.ready": "Gotowe",

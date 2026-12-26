@@ -2,6 +2,7 @@
   "code": "vi",
   "name": "Tiếng Việt",
   "strings": {
+    "preflight.off": "Kiểm tra trước: tắt",
     "preflight.overlay": "Kiểm tra trước",
     "preflight.estimate": "Thời gian khắc/cắt ước tính: {time}",
     "preflight.ready": "Sẵn sàng",

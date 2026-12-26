@@ -2,6 +2,7 @@
   "code": "nl",
   "name": "Nederlands",
   "strings": {
+    "preflight.off": "Voorcontrole: uit",
     "preflight.overlay": "Voorcontrole",
     "preflight.estimate": "Geschatte lasertijd: {time}",
     "preflight.ready": "Gereed",

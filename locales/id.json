@@ -2,6 +2,7 @@
   "code": "id",
   "name": "Bahasa Indonesia",
   "strings": {
+    "preflight.off": "Pemeriksaan awal: nonaktif",
     "preflight.overlay": "Pemeriksaan awal",
     "preflight.estimate": "Perkiraan waktu laser: {time}",
     "preflight.ready": "Siap",

@@ -2,6 +2,7 @@
   "code": "zh",
   "name": "中文 (简体)",
   "strings": {
+    "preflight.off": "作业预检：关闭",
     "preflight.overlay": "作业预检",
     "preflight.estimate": "预计加工时间：{time}",
     "preflight.ready": "就绪",

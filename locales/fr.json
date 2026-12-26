@@ -2,6 +2,7 @@
   "code": "fr",
   "name": "Français",
   "strings": {
+    "preflight.off": "Vérification préalable : désactivée",
     "preflight.overlay": "Vérification préalable",
     "preflight.estimate": "Temps laser estimé : {time}",
     "preflight.ready": "Prêt",

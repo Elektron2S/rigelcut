@@ -2,6 +2,7 @@
   "code": "ko",
   "name": "한국어",
   "strings": {
+    "preflight.off": "사전 점검: 꺼짐",
     "preflight.overlay": "사전 점검",
     "preflight.estimate": "예상 가공 시간: {time}",
     "preflight.ready": "준비됨",

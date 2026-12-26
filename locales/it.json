@@ -2,6 +2,7 @@
   "code": "it",
   "name": "Italiano",
   "strings": {
+    "preflight.off": "Controllo preliminare: disattivato",
     "preflight.overlay": "Controllo preliminare",
     "preflight.estimate": "Tempo laser stimato: {time}",
     "preflight.ready": "Pronto",

@@ -2,6 +2,7 @@
   "code": "th",
   "name": "ไทย",
   "strings": {
+    "preflight.off": "ตรวจสอบก่อนเริ่ม: ปิด",
     "preflight.overlay": "ตรวจสอบก่อนเริ่ม",
     "preflight.estimate": "เวลาใช้เลเซอร์โดยประมาณ: {time}",
     "preflight.ready": "พร้อม",

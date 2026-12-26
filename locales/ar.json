@@ -2,6 +2,7 @@
   "code": "ar",
   "name": "العربية",
   "strings": {
+    "preflight.off": "فحص ما قبل التشغيل: متوقف",
     "preflight.overlay": "فحص ما قبل التشغيل",
     "preflight.estimate": "وقت الليزر التقريبي: {time}",
     "preflight.ready": "جاهز",

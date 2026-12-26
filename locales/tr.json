@@ -2,6 +2,7 @@
   "code": "tr",
   "name": "Türkçe",
   "strings": {
+    "preflight.off": "Ön kontrol: kapalı",
     "preflight.overlay": "Ön kontrol",
     "preflight.estimate": "Tahmini lazer süresi: {time}",
     "preflight.ready": "Hazır",
