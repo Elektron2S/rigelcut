@@ -8,6 +8,7 @@ use eframe::egui::{
 use super::{c32, App, LayerEditTracker, Tool, MAX_RATE};
 use crate::geom::{Affine, BBox};
 use crate::i18n;
+use crate::icons::{self, Icon, IconButton};
 use crate::model::{LayerMode, PALETTE};
 
 #[derive(Default)]
@@ -125,7 +126,8 @@ impl App {
         let hc = ui
             .add(egui::DragValue::new(&mut h).speed(0.1).range(0.01..=10000.0).max_decimals(3).suffix(" mm"))
             .changed();
-        ui.checkbox(&mut self.lock_ratio, "🔒").on_hover_text(i18n::t("toolbar.lock_ratio"));
+        icons::toggle(ui, &mut self.lock_ratio, IconButton::icon(Icon::Lock, i18n::t("toolbar.lock_ratio")))
+            .on_hover_text(i18n::t("toolbar.lock_ratio"));
         if include_rotate {
             ui.separator();
             ui.add(egui::DragValue::new(&mut self.rotate_deg).speed(1.0).range(-360.0..=360.0).suffix("°"));
