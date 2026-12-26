@@ -44,6 +44,9 @@ impl PreflightReport {
                 continue;
             };
             for object in objects {
+                if (layer.mode == LayerMode::Image) != matches!(object.kind, ObjKind::Image(_)) {
+                    continue;
+                }
                 let bbox = object.output_bbox();
                 if bbox.is_empty() {
                     continue;
@@ -375,6 +378,38 @@ mod tests {
         let report = PreflightReport::analyze(&project, &Settings::default(), P::default());
         assert!(report.out_of_bounds.is_empty());
         assert_eq!(report.seconds, Some(50.0));
+    }
+
+    #[test]
+    fn incompatible_objects_do_not_warn_or_add_burn_time() {
+        let project = Project {
+            layers: vec![
+                Layer::with_mode(1, [0, 0, 0], LayerMode::Line),
+                Layer::with_mode(2, [0, 0, 0], LayerMode::Image),
+            ],
+            objects: vec![
+                Object {
+                    id: 1,
+                    layer: 1,
+                    transform: Affine::translate(-20.0, 0.0),
+                    kind: ObjKind::Image(Arc::new(RasterImage::new(1, 1, vec![0]))),
+                    nonzero_fill: false,
+                    link_base: None,
+                },
+                vector(
+                    2,
+                    2,
+                    Affine::translate(-20.0, 0.0),
+                    &[(0.0, 0.0), (5.0, 0.0)],
+                    false,
+                ),
+            ],
+            ..Project::default()
+        };
+        let report = PreflightReport::analyze(&project, &Settings::default(), P::default());
+        assert!(report.out_of_bounds.is_empty());
+        assert!(report.open_cut_paths.is_empty());
+        assert_eq!(report.seconds, None);
     }
 
     #[test]
