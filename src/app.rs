@@ -2211,6 +2211,10 @@ impl App {
                     self.load_presets();
                     ui.close();
                 }
+                if ui.button(i18n::t("menu.materials.starter")).clicked() {
+                    self.presets.open_starter();
+                    ui.close();
+                }
                 ui.separator();
                 if ui.button(i18n::t("menu.materials.manage")).clicked() {
                     self.presets.open_manager();
