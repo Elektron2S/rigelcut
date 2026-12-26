@@ -6,7 +6,7 @@
 use eframe::egui::{self, RichText};
 
 use crate::i18n;
-use crate::materials::{ImportPlan, MaterialStore, Preset};
+use crate::materials::{ImportPlan, LaserPower, MaterialStore, Preset};
 use crate::model::LayerMode;
 
 /// What the caller should show in the status bar.
@@ -41,6 +41,7 @@ pub struct PresetsUi {
     pending: Option<PendingImport>,
     pub store: MaterialStore,
     save: Option<SaveDialog>,
+    starter: Option<LaserPower>,
     manage_open: bool,
     /// (preset being renamed, edit buffer)
     renaming: Option<(String, String)>,
@@ -51,7 +52,7 @@ pub struct PresetsUi {
 
 impl PresetsUi {
     pub fn new(store: MaterialStore) -> Self {
-        PresetsUi { store, pending: None, save: None, manage_open: false, renaming: None, confirm_delete: None, test_cell: (1, 1) }
+        PresetsUi { store, pending: None, save: None, starter: None, manage_open: false, renaming: None, confirm_delete: None, test_cell: (1, 1) }
     }
 
     /// Open the name prompt for saving `preset` (its name is the suggestion).
@@ -65,6 +66,7 @@ impl PresetsUi {
     pub fn apply_combo(&mut self, ui: &mut egui::Ui, mode: LayerMode) -> Option<Preset> {
         let mut picked = None;
         let mut manage = false;
+        let mut starter = false;
         egui::ComboBox::from_id_salt("apply_preset").selected_text(i18n::t("presets.apply")).width(130.0).show_ui(ui, |ui| {
             ui.set_min_width(260.0);
             let list = self.store.ordered_for(mode);
@@ -83,6 +85,9 @@ impl PresetsUi {
                 }
             }
             ui.separator();
+            if ui.selectable_label(false, i18n::t("menu.materials.starter")).clicked() {
+                starter = true;
+            }
             if ui.selectable_label(false, i18n::t("presets.manage")).clicked() {
                 manage = true;
             }
@@ -90,12 +95,19 @@ impl PresetsUi {
         if manage {
             self.manage_open = true;
         }
+        if starter {
+            self.open_starter();
+        }
         picked
     }
 
     /// Open the "Manage presets" window.
     pub fn open_manager(&mut self) {
         self.manage_open = true;
+    }
+
+    pub fn open_starter(&mut self) {
+        self.starter = Some(LaserPower::Diode5W);
     }
 
     /// Merge presets read from `source` into the library. Without conflicts
@@ -198,7 +210,7 @@ impl PresetsUi {
         }
     }
 
-    /// Draw the save prompt and manager windows if open.
+    /// Draw the material library windows if open.
     pub fn windows(&mut self, ctx: &egui::Context) -> Option<Notice> {
         let mut notice = None;
         if self.save.is_some() {
@@ -209,8 +221,51 @@ impl PresetsUi {
         }
         if self.pending.is_some() {
             notice = self.import_window(ctx).or(notice);
+        } else if self.starter.is_some() {
+            notice = self.starter_window(ctx).or(notice);
         }
         notice
+    }
+
+    fn starter_window(&mut self, ctx: &egui::Context) -> Option<Notice> {
+        let laser = self.starter.as_mut()?;
+        let mut load = None;
+        let mut cancel = false;
+        let modal = egui::Modal::new(egui::Id::unique("starter_presets")).show(ctx, |ui| {
+            ui.set_width(460.0);
+            ui.heading(i18n::t("presets.starter.title"));
+            ui.horizontal_wrapped(|ui| {
+                ui.label(i18n::t("presets.starter.power"));
+                for &power in LaserPower::ALL {
+                    ui.selectable_value(laser, power, i18n::t(power.label_key()));
+                }
+            });
+            ui.label(i18n::t("presets.starter.note"));
+            ui.separator();
+            let presets = laser.starter_presets();
+            egui::ScrollArea::vertical().max_height(300.0).auto_shrink([false, true]).show(ui, |ui| {
+                for p in &presets {
+                    ui.label(&p.name);
+                    ui.weak(summary(p));
+                }
+            });
+            ui.separator();
+            ui.horizontal(|ui| {
+                if ui.button(RichText::new(i18n::t("presets.starter.load")).strong()).clicked() {
+                    let source = i18n::tf("presets.starter.source", &[("laser", &i18n::t(laser.label_key()))]);
+                    load = Some((presets, source));
+                }
+                cancel = ui.button(i18n::t("dialog.cancel")).clicked();
+            });
+        });
+        if let Some((presets, source)) = load {
+            self.starter = None;
+            return self.import(presets, &source);
+        }
+        if cancel || modal.should_close() {
+            self.starter = None;
+        }
+        None
     }
 
     fn save_window(&mut self, ctx: &egui::Context) -> Option<Notice> {
@@ -291,6 +346,9 @@ impl PresetsUi {
             }
             if self.store.presets.is_empty() {
                 ui.label(i18n::t("presets.empty"));
+            }
+            if ui.button(i18n::t("menu.materials.starter")).clicked() {
+                self.open_starter();
             }
             egui::ScrollArea::vertical().max_height(360.0).show(ui, |ui| {
                 egui::Grid::new("presets_grid").striped(true).num_columns(3).show(ui, |ui| {
