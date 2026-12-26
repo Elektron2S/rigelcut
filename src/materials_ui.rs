@@ -234,13 +234,11 @@ impl PresetsUi {
         let modal = egui::Modal::new(egui::Id::unique("starter_presets")).show(ctx, |ui| {
             ui.set_width(460.0);
             ui.heading(i18n::t("presets.starter.title"));
-            ui.horizontal(|ui| {
+            ui.horizontal_wrapped(|ui| {
                 ui.label(i18n::t("presets.starter.power"));
-                egui::ComboBox::from_id_salt("starter_laser_power").selected_text(i18n::t(laser.label_key())).show_ui(ui, |ui| {
-                    for &power in LaserPower::ALL {
-                        ui.selectable_value(laser, power, i18n::t(power.label_key()));
-                    }
-                });
+                for &power in LaserPower::ALL {
+                    ui.selectable_value(laser, power, i18n::t(power.label_key()));
+                }
             });
             ui.label(i18n::t("presets.starter.note"));
             ui.separator();
