@@ -1920,10 +1920,19 @@ impl App {
 
     // ------------------------------------------------------------ hit testing
 
+    fn material_preview_active(&self) -> bool {
+        self.show_preview && self.settings.preview_material != PreviewMaterial::Flat
+    }
+
+    fn shows_object_outline(&self, id: u64) -> bool {
+        !self.material_preview_active() || self.sel.contains(&id)
+    }
+
     fn hit(&self, p: P) -> Option<u64> {
         let tol = 6.0 / self.zoom as f64;
         for o in self.project.objects.iter().rev() {
-            if !self.project.layer(o.layer).is_some_and(|l| l.visible) {
+            let Some(layer) = self.project.layer(o.layer) else { continue };
+            if !layer.visible || (!layer.output && !self.shows_object_outline(o.id)) {
                 continue;
             }
             let bb = o.bbox();
@@ -1937,7 +1946,7 @@ impl App {
                     }
                 }
                 ObjKind::Vector(_) => {
-                    let filled = self.project.layer(o.layer).is_some_and(|l| l.mode == LayerMode::Fill);
+                    let filled = layer.mode == LayerMode::Fill;
                     for path in o.world_paths() {
                         if path.pts.windows(2).any(|w| dist_point_segment(p, w[0], w[1]) < tol) {
                             return Some(o.id);
@@ -3214,7 +3223,7 @@ impl App {
         } else {
             None
         };
-        let physical = self.show_preview && material != PreviewMaterial::Flat;
+        let physical = self.material_preview_active();
         let backing = if dark { SLATE } else { PAPER };
         let (minor, major) = if let Some(surface) = surface {
             let shadow = bed.translate(Vec2::new(1.5, 3.5));
@@ -3303,7 +3312,7 @@ impl App {
             let color = c32(layer.color);
             let fill_mode = layer.mode == LayerMode::Fill;
             let selected = self.sel.contains(id);
-            if physical && !selected {
+            if !self.shows_object_outline(*id) {
                 continue;
             }
             if *is_img {
@@ -5652,6 +5661,29 @@ mod tests {
         app.zoom = 20.0;
         app.origin = Pos2::new(100.0, 400.0);
         canvas_frame(app, vec![]);
+    }
+
+    #[test]
+    fn material_preview_hit_skips_hidden_reference_over_output() {
+        let mut app = headless_app();
+        app.create_shape(P::new(20.0, 20.0), P::new(50.0, 50.0), false);
+        let output = app.project.objects[0].id;
+        let reference_layer = app.project.layers[0].id + 1;
+        app.project.layers.push(Layer { id: reference_layer, output: false, ..Default::default() });
+        app.create_shape(P::new(30.0, 30.0), P::new(60.0, 60.0), false);
+        app.project.objects[1].layer = reference_layer;
+        let reference = app.project.objects[1].id;
+        let overlap = P::new(40.0, 40.0);
+        app.sel.clear();
+        assert_eq!(app.hit(overlap), Some(reference));
+        app.show_preview = true;
+        assert_eq!(app.hit(overlap), Some(output));
+        assert_eq!(app.hit(P::new(59.0, 59.0)), None);
+        app.sel.insert(reference);
+        assert_eq!(app.hit(overlap), Some(reference));
+        app.sel.clear();
+        app.settings.preview_material = PreviewMaterial::Flat;
+        assert_eq!(app.hit(overlap), Some(reference));
     }
 
     fn canvas_button(app: &mut App, pos: Pos2, pressed: bool) {
