@@ -34,6 +34,7 @@ mod about_ui;
 mod align_ui;
 mod arrange_ui;
 mod fill_ui;
+mod nest_ui;
 mod history_file;
 mod lang_ui;
 mod layers_ui;
@@ -347,6 +348,7 @@ pub struct App {
     align: Option<align_ui::AlignState>,
     arrange: arrange_ui::ArrangeState,
     fill: fill_ui::FillState,
+    nest: nest_ui::AutoNestState,
     history: History,
     /// Where the job history is written (None disables logging).
     job_log_path: Option<PathBuf>,
@@ -528,6 +530,7 @@ impl App {
             align: None,
             arrange: Default::default(),
             fill: Default::default(),
+            nest: Default::default(),
             presets: PresetsUi::new(materials),
             resume: Default::default(),
         }
@@ -2216,6 +2219,10 @@ impl App {
                 ui.separator();
                 if ui.button(i18n::t("menu.arrange.fill_svg")).clicked() {
                     self.open_fill();
+                }
+                if ui.button(i18n::t("menu.arrange.auto_nest")).clicked() {
+                    self.open_auto_nest();
+                    ui.close();
                 }
                 ui.separator();
                 self.align_menu(ui);
@@ -4001,6 +4008,7 @@ impl App {
         self.partgen_window(ctx, below_menu);
         self.array_window(ctx, below_menu);
         self.fill_window(ctx, below_menu);
+        self.auto_nest_window(ctx, below_menu);
         if self.history.open {
             self.history_window(ctx, below_menu);
         }
