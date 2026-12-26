@@ -10,6 +10,7 @@ use std::time::{Instant, UNIX_EPOCH};
 use eframe::egui::{
     self, Align2, Color32, FontId, Key, Modifiers, Pos2, Rect, RichText, Sense, Shape, Stroke, StrokeKind, Vec2,
 };
+use rigelcut::preflight::PreflightReport;
 
 use crate::device::{self, DevCmd, DevEvent, LogKind};
 use crate::discover::{self, Found};
@@ -301,6 +302,8 @@ pub struct App {
     preview_rev: u64,
     preview: Option<Preview>,
     show_preview: bool,
+    show_preflight: bool,
+    preflight: Option<((u64, [u64; 3]), PreflightReport)>,
     preview_t: f32,
     cur_layer: Option<u32>,
     project_path: Option<PathBuf>,
@@ -469,6 +472,8 @@ impl App {
             preview_rev: 0,
             preview: None,
             show_preview: false,
+            show_preflight: true,
+            preflight: None,
             preview_t: 1.0,
             cur_layer: None,
             project_path: None,
@@ -2234,6 +2239,7 @@ impl App {
                     self.fitted = false;
                 }
                 ui.checkbox(&mut self.show_preview, i18n::t("menu.view.preview_toolpaths"));
+                ui.checkbox(&mut self.show_preflight, i18n::t("preflight.overlay"));
             });
             ui.menu_button(i18n::t("menu.help"), |ui| {
                 if let Some(lang) = self.lang_ui.menu(ui) {
@@ -2291,6 +2297,7 @@ impl App {
             self.arrange_toolbar(ui);
             ui.separator();
             ui.toggle_value(&mut self.show_preview, i18n::t("toolbar.preview"));
+            ui.toggle_value(&mut self.show_preflight, i18n::t("preflight.overlay"));
             if ui.button(i18n::t("toolbar.fit")).on_hover_text(i18n::t("menu.view.zoom_bed")).clicked() {
                 self.fitted = false;
             }
@@ -3383,8 +3390,101 @@ impl App {
             painter.line_segment([s - Vec2::new(0.0, 11.0), s + Vec2::new(0.0, 11.0)], Stroke::new(1.0, c));
         }
 
+        if self.show_preflight {
+            self.draw_preflight(ui, &painter, rect);
+        }
+
         if matches!(self.tool, Tool::Rect | Tool::Ellipse) && resp.hovered() {
             ctx.set_cursor_icon(egui::CursorIcon::Crosshair);
+        }
+    }
+
+    fn draw_preflight(&mut self, ui: &mut egui::Ui, painter: &egui::Painter, rect: Rect) {
+        let settings = &self.settings;
+        let key = (self.doc_rev, [settings.bed_width, settings.bed_height, settings.travel_speed].map(f64::to_bits));
+        if self.preflight.as_ref().is_none_or(|(cached, _)| *cached != key) {
+            self.preflight = Some((key, PreflightReport::analyze(&self.project, settings)));
+        }
+        let (_, report) = self.preflight.as_ref().expect("preflight was refreshed");
+
+        let red = Color32::from_rgb(220, 45, 45);
+        let amber = Color32::from_rgb(240, 150, 20);
+        let clip = painter.clip_rect().expand(2.0);
+        for issue in &report.out_of_bounds {
+            let bounds = Rect::from_two_pos(self.to_screen(issue.bbox.min), self.to_screen(issue.bbox.max)).expand(2.0);
+            if !clip.intersects(bounds) {
+                continue;
+            }
+            painter.rect_filled(bounds.intersect(clip), 0.0, red.gamma_multiply(0.13));
+            // Clip each real edge before dashing; a far-away endpoint must not generate off-screen dashes.
+            for y in [bounds.min.y, bounds.max.y] {
+                if (clip.min.y..=clip.max.y).contains(&y) {
+                    let points = [Pos2::new(bounds.min.x.max(clip.min.x), y), Pos2::new(bounds.max.x.min(clip.max.x), y)];
+                    painter.extend(Shape::dashed_line(&points, Stroke::new(1.5, red), 6.0, 4.0));
+                }
+            }
+            for x in [bounds.min.x, bounds.max.x] {
+                if (clip.min.x..=clip.max.x).contains(&x) {
+                    let points = [Pos2::new(x, bounds.min.y.max(clip.min.y)), Pos2::new(x, bounds.max.y.min(clip.max.y))];
+                    painter.extend(Shape::dashed_line(&points, Stroke::new(1.5, red), 6.0, 4.0));
+                }
+            }
+        }
+        for issue in &report.open_cut_paths {
+            let points: Vec<_> = issue.points.iter().map(|&p| self.to_screen(p)).collect();
+            let stroke = Stroke::new(2.5, amber);
+            painter.circle_stroke(points[0], 4.5, stroke);
+            painter.circle_stroke(points[points.len() - 1], 4.5, stroke);
+            painter.add(Shape::line(points, stroke));
+        }
+
+        let time = report.seconds.map_or_else(|| "--".into(), |s| format!("~{}", gcode::fmt_duration(s)));
+        let duration = i18n::tf("preflight.estimate", &[("time", &time)]);
+        let bounds_count = report.out_of_bounds.len();
+        let open_count = report.open_cut_paths.len();
+        let mut select = None;
+        let mut hud_rect = rect.shrink(8.0);
+        hud_rect.min.y = hud_rect.max.y - ui.text_style_height(&egui::TextStyle::Small) - 16.0;
+        let mut hud = ui.new_child(egui::UiBuilder::new()
+            .id_salt("preflight_hud")
+            .max_rect(hud_rect)
+            .layout(egui::Layout::right_to_left(egui::Align::Center)));
+        hud.set_clip_rect(painter.clip_rect());
+        egui::Frame::new()
+            .inner_margin(5)
+            .corner_radius(12)
+            .fill(ui.visuals().window_fill())
+            .stroke(ui.visuals().window_stroke)
+            .show(&mut hud, |ui| {
+                let badge = |ui: &mut egui::Ui, label: String, color: Color32, tooltip: Option<&str>| {
+                    let label = RichText::new(label).small();
+                    let fill = color.gamma_multiply(if ui.visuals().dark_mode { 0.3 } else { 0.2 });
+                    if let Some(tooltip) = tooltip {
+                        ui.add(egui::Button::new(label).small().fill(fill).corner_radius(8))
+                            .on_hover_text(i18n::t(tooltip)).clicked()
+                    } else {
+                        egui::Frame::new().fill(fill).inner_margin(egui::Margin::symmetric(4, 1))
+                            .corner_radius(8).show(ui, |ui| ui.label(label));
+                        false
+                    }
+                };
+                if bounds_count == 0 && open_count == 0 {
+                    badge(ui, i18n::t("preflight.ready"), Color32::from_rgb(55, 175, 85), None);
+                }
+                if open_count > 0 && badge(ui, i18n::tf("preflight.open_paths", &[("count", &open_count.to_string())]),
+                    amber, Some("preflight.select_open_paths"))
+                {
+                    select = Some(report.open_cut_paths.iter().map(|issue| issue.object_id).collect());
+                }
+                if bounds_count > 0 && badge(ui, i18n::tf("preflight.out_of_bounds", &[("count", &bounds_count.to_string())]),
+                    red, Some("preflight.select_out_of_bounds"))
+                {
+                    select = Some(report.out_of_bounds.iter().map(|issue| issue.object_id).collect());
+                }
+                ui.label(RichText::new(duration).small());
+            });
+        if let Some(selection) = select {
+            self.sel = selection;
         }
     }
 
@@ -5560,6 +5660,92 @@ mod tests {
             events,
             ..Default::default()
         }, |ui| app.canvas(ui))
+    }
+
+    #[test]
+    fn canvas_preflight_draws_warnings_selects_objects_and_toggles_from_toolbar() {
+        let mut app = headless_app();
+        app.settings.bed_width = 15.0;
+        app.project.layers.push(Layer::with_mode(1, [0, 0, 0], LayerMode::Line));
+        app.cur_layer = Some(1);
+        app.create_shape(P::new(14.0, 5.0), P::new(17.0, 8.0), false);
+        let bounds_id = app.project.objects[0].id;
+        let open_id = app.project.alloc_id();
+        app.project.objects.push(Object {
+            id: open_id,
+            layer: 1,
+            transform: Affine::IDENTITY,
+            kind: ObjKind::Vector(vec![PathData { pts: vec![P::new(2.0, 2.0), P::new(5.0, 5.0)], closed: false }]),
+            nonzero_fill: false,
+            link_base: None,
+        });
+        app.sel.clear();
+        app.zoom = 20.0;
+        app.origin = Pos2::new(100.0, 400.0);
+        app.fitted = true;
+
+        let frame = |app: &mut App, events| {
+            let ctx = app.egui_ctx.clone();
+            let mut output = ctx.run_ui(egui::RawInput {
+                screen_rect: Some(Rect::from_min_size(Pos2::ZERO, Vec2::new(1600.0, 480.0))),
+                events,
+                ..Default::default()
+            }, |ui| {
+                app.toolbar(ui);
+                app.canvas(ui);
+            });
+            output.textures_delta.clear();
+            output
+        };
+        let text_pos = |output: &egui::FullOutput, label: &str| {
+            output.shapes.iter().find_map(|clipped| match &clipped.shape {
+                Shape::Text(text) if text.galley.text() == label => Some(text.visual_bounding_rect().center()),
+                _ => None,
+            })
+        };
+        let click = |app: &mut App, pos| {
+            for pressed in [true, false] {
+                frame(app, vec![
+                    egui::Event::PointerMoved(pos),
+                    egui::Event::PointerButton { pos, button: egui::PointerButton::Primary, pressed, modifiers: Modifiers::NONE },
+                ]).drop_without_applying_deltas();
+            }
+        };
+        let bounds = i18n::tf("preflight.out_of_bounds", &[("count", "1")]);
+        let open = i18n::tf("preflight.open_paths", &[("count", "1")]);
+        let toggle = i18n::t("preflight.overlay");
+        let shown = frame(&mut app, vec![]);
+        assert!(app.show_preflight);
+        assert!(shown.shapes.iter().any(|s| matches!(&s.shape, Shape::LineSegment { stroke, .. } if stroke.color == Color32::from_rgb(220, 45, 45))));
+        assert_eq!(shown.shapes.iter().filter(|s| matches!(&s.shape, Shape::Circle(circle) if circle.stroke.color == Color32::from_rgb(240, 150, 20))).count(), 2);
+        let bounds_pos = text_pos(&shown, &bounds).expect("out-of-bounds badge is drawn");
+        let open_pos = text_pos(&shown, &open).expect("open-path badge is drawn");
+        assert!(bounds_pos.x > 1300.0 && bounds_pos.y > 440.0);
+        click(&mut app, bounds_pos);
+        assert_eq!(app.sel, [bounds_id].into_iter().collect());
+        click(&mut app, open_pos);
+        assert_eq!(app.sel, [open_id].into_iter().collect());
+
+        app.settings.bed_width = 20.0;
+        let wider_bed = frame(&mut app, vec![]);
+        assert!(text_pos(&wider_bed, &bounds).is_none());
+        assert!(text_pos(&wider_bed, &open).is_some());
+        app.settings.bed_width = 15.0;
+        frame(&mut app, vec![]).drop_without_applying_deltas();
+
+        click(&mut app, text_pos(&shown, &toggle).expect("toolbar preflight toggle is drawn"));
+        assert!(!app.show_preflight);
+        let hidden = frame(&mut app, vec![]);
+        assert!(text_pos(&hidden, &bounds).is_none() && text_pos(&hidden, &open).is_none());
+        assert!(!hidden.shapes.iter().any(|s| matches!(&s.shape, Shape::LineSegment { stroke, .. } if stroke.color == Color32::from_rgb(220, 45, 45))));
+        assert!(!hidden.shapes.iter().any(|s| matches!(&s.shape, Shape::Circle(circle) if circle.stroke.color == Color32::from_rgb(240, 150, 20))));
+
+        app.project.layers[0].output = false;
+        app.changed();
+        click(&mut app, text_pos(&hidden, &toggle).unwrap());
+        let ready = frame(&mut app, vec![]);
+        assert!(text_pos(&ready, &i18n::t("preflight.ready")).is_some());
+        assert!(text_pos(&ready, &i18n::tf("preflight.estimate", &[("time", "--")])).is_some());
     }
 
     fn canvas_frame_with_modifiers(app: &mut App, mut events: Vec<egui::Event>, modifiers: Modifiers) {

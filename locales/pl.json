@@ -2,6 +2,13 @@
   "code": "pl",
   "name": "Polski",
   "strings": {
+    "preflight.overlay": "Kontrola wstępna",
+    "preflight.estimate": "Szac. czas pracy: {time}",
+    "preflight.ready": "Gotowe",
+    "preflight.out_of_bounds": "Poza obszarem: {count}",
+    "preflight.open_paths": "Otwarte cięcia: {count}",
+    "preflight.select_out_of_bounds": "Zaznacz obiekty poza obszarem roboczym",
+    "preflight.select_open_paths": "Zaznacz obiekty z otwartymi ścieżkami cięcia",
     "app.tagline": "OPROGRAMOWANIE DO GRAWEROWANIA LASEROWEGO\nZgodne z FluidNC i GRBL",
     "app.description": "Oprogramowanie do grawerowania laserowego zgodne z FluidNC i GRBL",
     "menu.file": "Plik",

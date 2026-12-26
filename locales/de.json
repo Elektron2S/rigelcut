@@ -2,6 +2,13 @@
   "code": "de",
   "name": "Deutsch",
   "strings": {
+    "preflight.overlay": "Vorabprüfung",
+    "preflight.estimate": "Geschätzte Laserzeit: {time}",
+    "preflight.ready": "Bereit",
+    "preflight.out_of_bounds": "Außerhalb: {count}",
+    "preflight.open_paths": "Offene Schnitte: {count}",
+    "preflight.select_out_of_bounds": "Objekte außerhalb der Arbeitsfläche auswählen",
+    "preflight.select_open_paths": "Objekte mit offenen Schnittpfaden auswählen",
     "app.tagline": "LASERGRAVUR-SOFTWARE\nKompatibel mit FluidNC und GRBL",
     "app.description": "Lasergravursoftware für FluidNC und GRBL",
     "menu.file": "Datei",

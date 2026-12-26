@@ -2,6 +2,13 @@
   "code": "pt",
   "name": "Português",
   "strings": {
+    "preflight.overlay": "Verificação prévia",
+    "preflight.estimate": "Queima est.: {time}",
+    "preflight.ready": "Pronto",
+    "preflight.out_of_bounds": "Fora da área: {count}",
+    "preflight.open_paths": "Cortes abertos: {count}",
+    "preflight.select_out_of_bounds": "Selecionar objetos fora da área de trabalho",
+    "preflight.select_open_paths": "Selecionar objetos com caminhos de corte abertos",
     "app.tagline": "SOFTWARE DE GRAVAÇÃO A LASER\nCompatível com FluidNC e GRBL",
     "app.description": "Software de gravação a laser compatível com FluidNC e GRBL",
     "menu.file": "Arquivo",

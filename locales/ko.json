@@ -2,6 +2,13 @@
   "code": "ko",
   "name": "한국어",
   "strings": {
+    "preflight.overlay": "사전 점검",
+    "preflight.estimate": "예상 가공 시간: {time}",
+    "preflight.ready": "준비됨",
+    "preflight.out_of_bounds": "작업 영역 밖: {count}",
+    "preflight.open_paths": "열린 절단 경로: {count}",
+    "preflight.select_out_of_bounds": "작업 영역 밖의 객체 선택",
+    "preflight.select_open_paths": "열린 절단 경로가 있는 객체 선택",
     "app.tagline": "레이저 조각 소프트웨어\nFluidNC 및 GRBL 지원",
     "app.description": "FluidNC 및 GRBL을 지원하는 레이저 조각 소프트웨어",
     "menu.file": "파일",

@@ -2,6 +2,13 @@
   "code": "id",
   "name": "Bahasa Indonesia",
   "strings": {
+    "preflight.overlay": "Pemeriksaan awal",
+    "preflight.estimate": "Perkiraan waktu laser: {time}",
+    "preflight.ready": "Siap",
+    "preflight.out_of_bounds": "Di luar area: {count}",
+    "preflight.open_paths": "Potongan terbuka: {count}",
+    "preflight.select_out_of_bounds": "Pilih objek di luar area kerja",
+    "preflight.select_open_paths": "Pilih objek dengan jalur potong terbuka",
     "app.tagline": "PERANGKAT LUNAK UKIR LASER\nKompatibel dengan FluidNC dan GRBL",
     "app.description": "Perangkat lunak ukir laser yang kompatibel dengan FluidNC dan GRBL",
     "menu.file": "Berkas",

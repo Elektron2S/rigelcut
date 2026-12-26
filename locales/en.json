@@ -2,6 +2,13 @@
   "code": "en",
   "name": "English",
   "strings": {
+    "preflight.overlay": "Preflight",
+    "preflight.estimate": "Est. burn: {time}",
+    "preflight.ready": "Ready",
+    "preflight.out_of_bounds": "Out of bounds: {count}",
+    "preflight.open_paths": "Open cuts: {count}",
+    "preflight.select_out_of_bounds": "Select objects outside the bed",
+    "preflight.select_open_paths": "Select objects with open cut paths",
     "app.tagline": "LASER ENGRAVING SOFTWARE\nCompatible with FluidNC and GRBL",
     "app.description": "Laser engraving software compatible with FluidNC and GRBL",
     "menu.file": "File",
