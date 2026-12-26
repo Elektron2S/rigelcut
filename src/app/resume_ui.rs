@@ -211,7 +211,7 @@ impl App {
         let Some(o) = self.resume.offer.take() else { return };
         let lines: Vec<String> = rp.gcode.lines().map(str::to_string).collect();
         let stats = gcode::interpret(&rp.gcode, &self.settings, MAX_RATE, ACCEL).1;
-        self.machine.begin_job(JobRun::new("Job", stats.lines, stats.seconds, Some(self.job_log_start(stats.seconds))));
+        self.machine.begin_job(JobRun::new("Job", stats.lines, stats.seconds, Some(self.job_log_start(stats.seconds, false))));
         self.resume.source = Some(Source { orig: Some((o.program, rp.from, rp.preamble)), run: rp.gcode, sd: false });
         self.push_log(crate::device::LogKind::Info, i18n::tf("resume.resuming", &[("line", &(rp.from + 1).to_string())]));
         let _ = self.dev.send(DevCmd::StartJob { name: "job (resumed)".into(), lines });
