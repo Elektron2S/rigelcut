@@ -135,6 +135,7 @@
     "laser.playback_travel": "Przejazd",
     "laser.playback_loading": "Przygotowywanie podglądu…",
     "laser.playback_empty": "Brak ścieżek narzędzia do podglądu",
+    "laser.playback_live": "Postęp zadania na żywo",
     "move.step": "Krok",
     "move.speed": "Prędkość",
     "move.go_origin_tip": "Przejdź do zera roboczego (G0 X0 Y0). Jeśli nie ustawiono innego zera, jest to narożnik odpowiadający zeru maszyny.",

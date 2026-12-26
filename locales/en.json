@@ -135,6 +135,7 @@
     "laser.playback_travel": "Travel",
     "laser.playback_loading": "Preparing preview…",
     "laser.playback_empty": "No toolpaths to preview",
+    "laser.playback_live": "Live job progress",
     "move.step": "Step",
     "move.speed": "Speed",
     "move.go_origin_tip": "Go to work origin (G0 X0 Y0) – the machine origin corner unless you set another origin",

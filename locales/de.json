@@ -135,6 +135,7 @@
     "laser.playback_travel": "Leerfahrt",
     "laser.playback_loading": "Vorschau wird vorbereitet…",
     "laser.playback_empty": "Keine Werkzeugpfade zur Vorschau",
+    "laser.playback_live": "Live-Auftragsfortschritt",
     "move.step": "Schritt",
     "move.speed": "Geschwindigkeit",
     "move.go_origin_tip": "Zum Werkstücknullpunkt fahren (G0 X0 Y0) – zur Nullpunktecke der Maschine, sofern kein anderer Nullpunkt gesetzt ist",

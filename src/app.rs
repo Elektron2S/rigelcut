@@ -144,6 +144,11 @@ struct Preview {
     texture: Option<PreviewTexture>,
 }
 
+struct LivePreview {
+    path: Preview,
+    sd: bool,
+}
+
 struct PreviewTexture {
     handle: egui::TextureHandle,
     key: preview_raster::CacheKey,
@@ -249,6 +254,7 @@ struct PendingStart {
     placement: JobPlacement,
     gcode: String,
     stats: Stats,
+    segs: Vec<Seg>,
     warnings: Vec<String>,
     /// Pre-start checklist items and their tick state (reset for every job).
     checklist: Vec<ChecklistEntry>,
@@ -301,6 +307,7 @@ pub struct App {
     saved_doc_rev: u64,
     preview_rev: u64,
     preview: Option<Preview>,
+    live_preview: Option<LivePreview>,
     show_preview: bool,
     preview_t: f32,
     preview_playing: bool,
@@ -472,6 +479,7 @@ impl App {
             saved_doc_rev: 1,
             preview_rev: 0,
             preview: None,
+            live_preview: None,
             show_preview: false,
             preview_t: 1.0,
             preview_playing: false,
@@ -1165,7 +1173,8 @@ impl App {
             return false;
         }
         let ctx = self.egui_ctx.clone();
-        let task = GenTask::spawn(self.rev, project, self.settings.clone(), opts, LIMITS, false, move || ctx.request_repaint());
+        let keep_segs = matches!(purpose, JobPurpose::Motion { action: MotionAction::Start, .. });
+        let task = GenTask::spawn(self.rev, project, self.settings.clone(), opts, LIMITS, keep_segs, move || ctx.request_repaint());
         self.job_gen = Some(JobGen { task, purpose });
         true
     }
@@ -1558,7 +1567,7 @@ impl App {
     }
 
     fn confirm_start(&mut self, out: GenOutput, placement: JobPlacement, warning: Option<&str>) {
-        let GenOutput { gcode: g, stats, notices, .. } = out;
+        let GenOutput { gcode: g, stats, notices, segs } = out;
         let mut warnings = Vec::new();
         if let Some(warning) = warning {
             warnings.push(warning.into());
@@ -1566,7 +1575,7 @@ impl App {
         warnings.extend(notices.iter().map(|notice| i18n::core(&notice.to_string())));
         let checklist = self.machine.start_checklist(&self.settings.checklist, self.project.air_assist_layer().as_deref());
         let ticks = vec![false; checklist.len()];
-        self.pending_start = Some(PendingStart { rev: self.rev, placement, gcode: g, stats, warnings, checklist, ticks });
+        self.pending_start = Some(PendingStart { rev: self.rev, placement, gcode: g, stats, segs, warnings, checklist, ticks });
     }
 
     fn over_wifi(&self) -> bool {
@@ -1587,14 +1596,16 @@ impl App {
             return;
         }
         let sd = self.over_wifi() && self.settings.sd_upload;
+        let (seconds, commands) = (p.stats.seconds, p.stats.lines);
+        self.begin_live_preview(p.segs, p.stats, sd);
         self.resume.started(&p.gcode, sd);
         if sd {
-            self.machine.begin_sd_job(JobRun::new("SD job", 1000, p.stats.seconds, Some(self.job_log_start(p.stats.seconds))));
+            self.machine.begin_sd_job(JobRun::new("SD job", 1000, seconds, Some(self.job_log_start(seconds))));
             let _ = self.dev.send(DevCmd::UploadAndRun { name: "rigelcut.gcode".into(), gcode: p.gcode, http_port: self.settings.http_port });
             return;
         }
         let lines: Vec<String> = p.gcode.lines().map(str::to_string).collect();
-        self.machine.begin_job(JobRun::new("Job", p.stats.lines, p.stats.seconds, Some(self.job_log_start(p.stats.seconds))));
+        self.machine.begin_job(JobRun::new("Job", commands, seconds, Some(self.job_log_start(seconds))));
         let _ = self.dev.send(DevCmd::StartJob { name: "job".into(), lines });
     }
 
@@ -1729,6 +1740,7 @@ impl App {
                 }
             }
             MachineEffect::Disconnected { error, aborted_job } => {
+                self.live_preview = None;
                 self.cancel_frame_preflight();
                 self.pending_start = None;
                 self.log_job(aborted_job, "disconnected".into());
@@ -1753,6 +1765,7 @@ impl App {
                 self.push_log(k, line)
             }
             MachineEffect::JobFinished(done) => {
+                self.live_preview = None;
                 self.resume.finished(&done.name, done.ok, done.acked, &done.raw_msg, done.last_pos);
                 self.log_job(done.job, done.log_result);
                 let message = if done.ok {
@@ -1766,6 +1779,7 @@ impl App {
                 if done.ok { self.info(message) } else { self.error(message) }
             }
             MachineEffect::WorkerStopped { message, aborted_job } => {
+                self.live_preview = None;
                 self.cancel_frame_preflight();
                 self.log_job(aborted_job, "disconnected".into());
                 self.pending_start = None;
@@ -1789,7 +1803,7 @@ impl App {
         if !self.show_preview {
             return;
         }
-        if matches!(self.drag, Drag::None)
+        if self.live_preview.is_none() && matches!(self.drag, Drag::None)
             && (self.preview_rev != self.rev || self.preview.is_none())
             && self.preview_task.as_ref().is_none_or(|t| t.rev != self.rev)
         {
@@ -1805,9 +1819,10 @@ impl App {
                 move || c.request_repaint(),
             ));
         }
-        let t = self.preview_t;
+        let t_end = self.preview_seconds();
         let (bw, bh, smax) = (self.settings.bed_width, self.settings.bed_height, self.settings.s_max.max(1));
-        let Some(pv) = self.preview.as_mut() else { return };
+        let pv = if let Some(live) = &mut self.live_preview { Some(&mut live.path) } else { self.preview.as_mut() };
+        let Some(pv) = pv else { return };
         let visible = bed.intersect(viewport);
         if !visible.is_positive() {
             return;
@@ -1815,7 +1830,6 @@ impl App {
         let to_uv = egui::emath::RectTransform::from_to(bed, preview_raster::FULL_UV);
         let visible_uv = to_uv.transform_rect(visible);
         let raster = preview_raster::Raster::new(bw, bh, visible_uv);
-        let t_end = pv.stats.seconds * f64::from(t);
         let completed = pv.segs.partition_point(|s| s.t_end <= t_end);
         if pv.texture.as_ref().is_none_or(|tex| !tex.key.covers(&raster, self.zoom, completed, smax)) {
             let key = preview_raster::CacheKey::padded(bw, bh, visible_uv, self.zoom, completed, smax);
@@ -2776,7 +2790,7 @@ impl App {
             }
         });
         if self.show_preview
-            && let Some(p) = &self.preview
+            && let Some(p) = self.displayed_preview()
         {
             let mut stats = i18n::tf(
                 "laser.preview_stats",
@@ -3293,12 +3307,12 @@ impl App {
         // preview overlay
         if self.show_preview {
             self.ensure_preview(&ctx, bed, painter.clip_rect().expand(1.0 / ctx.pixels_per_point()));
-            if let Some(p) = &self.preview {
+            if let Some(p) = self.displayed_preview() {
                 if let Some(t) = &p.texture {
                     let from_uv = egui::emath::RectTransform::from_to(preview_raster::FULL_UV, bed);
                     painter.image(t.handle.id(), from_uv.transform_rect(t.key.raster.window.uv()), preview_raster::FULL_UV, Color32::WHITE);
                 }
-                let t_end = p.stats.seconds * self.preview_t as f64;
+                let t_end = self.preview_seconds();
                 let prefix = &p.segs[..p.segs.partition_point(|s| s.t_end <= t_end)];
                 // Long travel moves only: per-row raster/fill hops would bury the burn preview.
                 let min_len = 4.0 / self.zoom as f64 + 3.0;
@@ -3306,7 +3320,7 @@ impl App {
                 for s in prefix.iter().filter(|s| s.s.is_none() && s.a.dist(s.b) > min_len).take(5000) {
                     painter.line_segment([self.to_screen(s.a), self.to_screen(s.b)], rapid_stroke);
                 }
-                if let Some(head) = playback_ui::sample_playback_head(&p.segs, t_end) {
+                if self.live_preview.is_none() && let Some(head) = playback_ui::sample_playback_head(&p.segs, t_end) {
                     let active = &p.segs[head.seg_idx];
                     playback_ui::draw_playback_head(&painter, self.to_screen(active.a), self.to_screen(head.pos),
                         &head, self.settings.s_max, dark);
@@ -5598,7 +5612,7 @@ mod tests {
         app.show_preview = true;
         app.preview_rev = app.rev;
         app.preview = Some(Preview {
-            segs: vec![Seg { a: P::new(0.0, 0.0), b: P::new(30.0, 30.0), s: Some(500), rapid: false, t_end: 100.0 }],
+            segs: vec![Seg { a: P::new(0.0, 0.0), b: P::new(30.0, 30.0), s: Some(500), rapid: false, command: 1, t_end: 100.0 }],
             stats: Stats { seconds: 100.0, ..Default::default() },
             texture: None,
         });
@@ -5746,6 +5760,83 @@ mod tests {
         assert_eq!(app.preview_t, paused_at, "resuming must not use the idle time");
         frame(&mut app, 3.02, Some(false));
         assert!((app.preview_t - paused_at - 0.01).abs() < 1e-6);
+    }
+
+    #[test]
+    fn canvas_timeline_follows_job_progress_and_unlocks_when_stopped() {
+        let mut app = playback_app();
+        let ctx = app.egui_ctx.clone();
+        let (segs, stats) = gcode::interpret(
+            "G21\nG90\nG0 X10\nM4 S500\n; comment\nG1 X100 F60\nM5\n",
+            &app.settings, MAX_RATE, ACCEL,
+        );
+        let total = stats.lines;
+        let first_move_end = segs[0].t_end;
+        let duration = stats.seconds;
+        app.preview_t = 0.25;
+        app.preview_playing = true;
+        app.show_preview = false;
+        app.machine.begin_job(JobRun::new("Job", total, duration, None));
+        app.begin_live_preview(segs, stats, false);
+        assert!(!app.show_preview, "opening the preview remains opt-in");
+        assert!(!app.preview_playing);
+        assert_eq!(app.preview_seconds(), 0.0);
+        app.show_preview = true;
+
+        let event = |app: &mut App, ev| {
+            let effect = app.machine.apply_event(ev);
+            app.apply_machine_effect(effect);
+        };
+        event(&mut app, DevEvent::Progress { done: 4, total });
+        event(&mut app, DevEvent::Status(device::Status { state: "Hold:0".into(), ..Default::default() }));
+        assert_eq!(app.preview_seconds(), first_move_end, "a non-motion command does not move the timeline");
+        assert_eq!(app.displayed_preview().unwrap().segs.len(), 2, "use the submitted job, not the editable design");
+        canvas_frame(&mut app, vec![]);
+        let output = render_canvas(&mut app, vec![]);
+        let play = canvas_text_position(&output, &i18n::t("laser.playback_play"));
+        let readout = format!("{} / {}", gcode::fmt_duration(first_move_end), gcode::fmt_duration(duration));
+        let scrub = canvas_text_position(&output, &readout) - Vec2::new(150.0, 0.0);
+        canvas_text_position(&output, &i18n::t("laser.playback_live"));
+        output.drop_without_applying_deltas();
+        for pos in [play, scrub] {
+            canvas_button(&mut app, pos, true);
+            canvas_button(&mut app, pos, false);
+        }
+        let space = |pressed| egui::Event::Key {
+            key: Key::Space, physical_key: None, pressed, repeat: false, modifiers: Modifiers::NONE,
+        };
+        let shortcut = |app: &mut App, pressed| {
+            ctx.run_ui(egui::RawInput { events: vec![space(pressed)], ..Default::default() }, |ui| {
+                app.playback_shortcut(ui.ctx());
+            }).drop_without_applying_deltas();
+        };
+        shortcut(&mut app, true);
+        assert!(!app.preview_playing);
+        assert_eq!(app.preview_t, 0.25);
+        assert_eq!(app.preview_seconds(), first_move_end);
+        event(&mut app, DevEvent::Progress { done: 5, total });
+        assert_eq!(app.preview_seconds(), duration);
+
+        event(&mut app, DevEvent::JobFinished { ok: false, msg: "Job stopped".into() });
+        assert_eq!(app.preview_seconds(), 25.0, "restore the manual preview position");
+        shortcut(&mut app, false);
+        shortcut(&mut app, true);
+        assert!(app.preview_playing);
+    }
+
+    #[test]
+    fn canvas_timeline_uses_controller_progress_for_sd_jobs() {
+        let mut app = playback_app();
+        let (segs, stats) = gcode::interpret("G1 X20 F60", &app.settings, MAX_RATE, ACCEL);
+        let duration = stats.seconds;
+        app.machine.begin_sd_job(JobRun::new("SD job", 1000, duration, None));
+        app.begin_live_preview(segs, stats, true);
+        assert_eq!(app.preview_seconds(), 0.0);
+        app.machine.apply_event(DevEvent::Progress { done: 250, total: 1000 });
+        assert_eq!(app.preview_seconds(), duration * 0.25);
+        let effect = app.machine.apply_event(DevEvent::Disconnected(None));
+        app.apply_machine_effect(effect);
+        assert!(app.live_preview.is_none());
     }
 
     fn canvas_button_with_modifiers(app: &mut App, pos: Pos2, pressed: bool, modifiers: Modifiers) {

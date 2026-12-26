@@ -135,6 +135,7 @@
     "laser.playback_travel": "Deslocamento",
     "laser.playback_loading": "A preparar pré-visualização…",
     "laser.playback_empty": "Sem percursos de ferramenta para pré-visualizar",
+    "laser.playback_live": "Progresso da tarefa em tempo real",
     "move.step": "Passo",
     "move.speed": "Velocidade",
     "move.go_origin_tip": "Ir para a origem de trabalho (G0 X0 Y0) – o canto de origem da máquina, salvo se outra origem foi definida",

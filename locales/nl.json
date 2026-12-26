@@ -135,6 +135,7 @@
     "laser.playback_travel": "Verplaatsen",
     "laser.playback_loading": "Voorbeeld voorbereiden…",
     "laser.playback_empty": "Geen gereedschapspaden om te tonen",
+    "laser.playback_live": "Live taakvoortgang",
     "move.step": "Stap",
     "move.speed": "Snelheid",
     "move.go_origin_tip": "Naar het werknulpunt gaan (G0 X0 Y0). Zonder een ingesteld werknulpunt is dit de hoek van het machinenulpunt.",

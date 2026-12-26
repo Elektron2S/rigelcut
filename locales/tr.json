@@ -135,6 +135,7 @@
     "laser.playback_travel": "Boşta hareket",
     "laser.playback_loading": "Önizleme hazırlanıyor…",
     "laser.playback_empty": "Önizlenecek takım yolu yok",
+    "laser.playback_live": "Canlı iş ilerlemesi",
     "move.step": "Adım",
     "move.speed": "Hız",
     "move.go_origin_tip": "İş sıfırına git (G0 X0 Y0). Başka bir sıfır noktası ayarlanmadıysa bu, makine sıfırının bulunduğu köşedir.",

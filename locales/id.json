@@ -135,6 +135,7 @@
     "laser.playback_travel": "Pergerakan",
     "laser.playback_loading": "Menyiapkan pratinjau…",
     "laser.playback_empty": "Tidak ada jalur alat untuk dipratinjau",
+    "laser.playback_live": "Progres pekerjaan langsung",
     "move.step": "Langkah",
     "move.speed": "Kecepatan",
     "move.go_origin_tip": "Pindah ke titik nol kerja (G0 X0 Y0) – sudut titik nol mesin kecuali titik nol lainnya sudah ditetapkan",

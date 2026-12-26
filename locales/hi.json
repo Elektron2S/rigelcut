@@ -135,6 +135,7 @@
     "laser.playback_travel": "बिना जलाए चलना",
     "laser.playback_loading": "पूर्वावलोकन तैयार हो रहा है…",
     "laser.playback_empty": "पूर्वावलोकन के लिए कोई टूलपाथ नहीं है",
+    "laser.playback_live": "काम की लाइव प्रगति",
     "move.step": "चरण",
     "move.speed": "गति",
     "move.go_origin_tip": "कार्य के शून्य बिंदु पर जाएँ (G0 X0 Y0)। कोई दूसरा शून्य बिंदु न हो, तो यह मशीन का शून्य वाला कोना है।",

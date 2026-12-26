@@ -135,6 +135,7 @@
     "laser.playback_travel": "Spostamento",
     "laser.playback_loading": "Preparazione dell’anteprima…",
     "laser.playback_empty": "Nessun percorso utensile da visualizzare",
+    "laser.playback_live": "Avanzamento in tempo reale",
     "move.step": "Passo",
     "move.speed": "Velocità",
     "move.go_origin_tip": "Vai all'origine di lavoro (G0 X0 Y0) – l'angolo origine macchina se non hai impostato un'altra origine",

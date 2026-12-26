@@ -135,6 +135,7 @@
     "laser.playback_travel": "空移",
     "laser.playback_loading": "正在准备预览…",
     "laser.playback_empty": "没有可预览的刀路",
+    "laser.playback_live": "实时作业进度",
     "move.step": "步距",
     "move.speed": "速度",
     "move.go_origin_tip": "移动到工作原点 (G0 X0 Y0) – 未设置其他原点时为设备原点",

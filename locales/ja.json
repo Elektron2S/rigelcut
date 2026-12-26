@@ -135,6 +135,7 @@
     "laser.playback_travel": "移動中",
     "laser.playback_loading": "プレビューを準備中…",
     "laser.playback_empty": "プレビューするツールパスがありません",
+    "laser.playback_live": "ジョブの進行状況（ライブ）",
     "move.step": "移動量",
     "move.speed": "速度",
     "move.go_origin_tip": "作業原点 (G0 X0 Y0) へ移動 – 別原点を未設定の場合はマシン原点",

@@ -135,6 +135,7 @@
     "laser.playback_travel": "Di chuyển",
     "laser.playback_loading": "Đang chuẩn bị bản xem trước…",
     "laser.playback_empty": "Không có đường chạy dao để xem trước",
+    "laser.playback_live": "Tiến độ công việc trực tiếp",
     "move.step": "Bước",
     "move.speed": "Tốc độ",
     "move.go_origin_tip": "Về gốc làm việc (G0 X0 Y0). Nếu chưa đặt gốc khác, đây là góc chứa gốc máy.",

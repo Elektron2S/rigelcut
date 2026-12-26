@@ -237,13 +237,15 @@ mod tests {
         ];
         let segments: Vec<_> = lines
             .iter()
-            .map(|&(a, b, s, t_end)| {
+            .enumerate()
+            .map(|(i, &(a, b, s, t_end))| {
                 let bed = |[x, y]: [f64; 2]| P::new(x / 8.0, 5.0 - y / 8.0);
                 Seg {
                     a: bed(a),
                     b: bed(b),
                     s,
                     rapid: s.is_none(),
+                    command: i + 1,
                     t_end,
                 }
             })

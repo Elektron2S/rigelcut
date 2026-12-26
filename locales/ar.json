@@ -135,6 +135,7 @@
     "laser.playback_travel": "انتقال",
     "laser.playback_loading": "جارٍ إعداد المعاينة…",
     "laser.playback_empty": "لا توجد مسارات للمعاينة",
+    "laser.playback_live": "تقدّم المهمة المباشر",
     "move.step": "الخطوة",
     "move.speed": "السرعة",
     "move.go_origin_tip": "الانتقال إلى أصل العمل (G0 X0 Y0) – زاوية أصل الآلة ما لم تحدد أصلاً آخر",

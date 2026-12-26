@@ -1,10 +1,10 @@
 use eframe::egui::{self, Align2, Color32, Key, Modifiers, Pos2, Rect, Stroke, Vec2};
 
-use crate::gcode::{self, Seg};
+use crate::gcode::{self, Seg, Stats};
 use crate::geom::P;
 use crate::i18n;
 
-use super::{App, Preview};
+use super::{App, LivePreview, Preview};
 
 const SPEEDS: [u32; 6] = [1, 2, 5, 10, 25, 50];
 
@@ -62,6 +62,43 @@ pub(super) fn advance_playback(
 }
 
 impl App {
+    pub(super) fn begin_live_preview(&mut self, segs: Vec<Seg>, stats: Stats, sd: bool) {
+        self.preview_playing = false;
+        self.preview_task = None;
+        self.live_preview = Some(LivePreview {
+            path: Preview {
+                segs,
+                stats,
+                texture: None,
+            },
+            sd,
+        });
+    }
+
+    pub(super) fn displayed_preview(&self) -> Option<&Preview> {
+        self.live_preview
+            .as_ref()
+            .map(|live| &live.path)
+            .or(self.preview.as_ref())
+    }
+
+    pub(super) fn preview_seconds(&self) -> f64 {
+        if let Some(live) = &self.live_preview {
+            let Some(job) = self.machine.job() else {
+                return 0.0;
+            };
+            if live.sd {
+                return live.path.stats.seconds * f64::from(job.fraction().clamp(0.0, 1.0));
+            }
+            let segs = &live.path.segs;
+            let completed = segs.partition_point(|seg| seg.command <= job.done);
+            return segs[..completed].last().map_or(0.0, |seg| seg.t_end);
+        }
+        self.preview
+            .as_ref()
+            .map_or(0.0, |p| p.stats.seconds * f64::from(self.preview_t))
+    }
+
     fn ready_playback(&self) -> Option<&Preview> {
         self.preview.as_ref().filter(|p| {
             self.preview_rev == self.rev
@@ -89,6 +126,7 @@ impl App {
 
     pub(super) fn playback_shortcut(&mut self, ctx: &egui::Context) {
         if !self.show_preview
+            || self.live_preview.is_some()
             || self.ready_playback().is_none()
             || self.pending_unsaved.is_some()
             || ctx.egui_wants_keyboard_input()
@@ -128,8 +166,18 @@ impl App {
             self.preview_playing = false;
             return;
         }
-        let duration = self.ready_playback().map(|p| p.stats.seconds);
-        if self.preview_playing && self.preview_started_frame != Some(ctx.cumulative_frame_nr()) {
+        let live = self.live_preview.is_some();
+        let manual_duration = self.ready_playback().map(|p| p.stats.seconds);
+        let duration = if live {
+            self.displayed_preview().map(|p| p.stats.seconds)
+        } else {
+            manual_duration
+        };
+        if live {
+            self.preview_playing = false;
+        } else if self.preview_playing
+            && self.preview_started_frame != Some(ctx.cumulative_frame_nr())
+        {
             let dt = ctx.input(|input| input.unstable_dt.min(0.1));
             (self.preview_t, self.preview_playing) = advance_playback(
                 self.preview_t,
@@ -158,7 +206,7 @@ impl App {
                         ui.horizontal_wrapped(|ui| {
                             if ui
                                 .add_enabled(
-                                    duration.is_some(),
+                                    !live && manual_duration.is_some(),
                                     egui::Button::new(i18n::t("laser.playback_rewind")),
                                 )
                                 .clicked()
@@ -172,25 +220,30 @@ impl App {
                                 i18n::t("laser.playback_play")
                             };
                             if ui
-                                .add_enabled(duration.is_some(), egui::Button::new(label))
+                                .add_enabled(
+                                    !live && manual_duration.is_some(),
+                                    egui::Button::new(label),
+                                )
                                 .clicked()
                             {
                                 self.toggle_playback();
                             }
-                            egui::ComboBox::from_id_salt("speed")
-                                .width(48.0)
-                                .selected_text(format!("{}x", self.preview_speed))
-                                .show_ui(ui, |ui| {
-                                    for speed in SPEEDS {
-                                        ui.selectable_value(
-                                            &mut self.preview_speed,
-                                            speed,
-                                            format!("{speed}x"),
-                                        );
-                                    }
-                                })
-                                .response
-                                .on_hover_text(i18n::t("laser.playback_speed"));
+                            ui.add_enabled_ui(!live, |ui| {
+                                egui::ComboBox::from_id_salt("speed")
+                                    .width(48.0)
+                                    .selected_text(format!("{}x", self.preview_speed))
+                                    .show_ui(ui, |ui| {
+                                        for speed in SPEEDS {
+                                            ui.selectable_value(
+                                                &mut self.preview_speed,
+                                                speed,
+                                                format!("{speed}x"),
+                                            );
+                                        }
+                                    })
+                                    .response
+                                    .on_hover_text(i18n::t("laser.playback_speed"))
+                            });
                             ui.with_layout(
                                 egui::Layout::right_to_left(egui::Align::Center),
                                 |ui| {
@@ -201,12 +254,21 @@ impl App {
                             );
                         });
                         ui.add_space(3.0);
+                        let live_elapsed = self.preview_seconds();
                         ui.horizontal_wrapped(|ui| {
                             ui.spacing_mut().slider_width = (width - 145.0).max(24.0);
+                            let mut live_t = duration
+                                .filter(|total| *total > 0.0)
+                                .map_or(0.0, |total| (live_elapsed / total).clamp(0.0, 1.0) as f32);
+                            let progress = if live {
+                                &mut live_t
+                            } else {
+                                &mut self.preview_t
+                            };
                             let scrub = ui
                                 .add_enabled(
-                                    duration.is_some(),
-                                    egui::Slider::new(&mut self.preview_t, 0.0..=1.0)
+                                    !live && manual_duration.is_some(),
+                                    egui::Slider::new(progress, 0.0..=1.0)
                                         .trailing_fill(true)
                                         .show_value(false),
                                 )
@@ -215,7 +277,11 @@ impl App {
                                 self.preview_playing = false;
                             }
                             if let Some(total) = duration {
-                                let elapsed = total * f64::from(self.preview_t);
+                                let elapsed = if live {
+                                    live_elapsed
+                                } else {
+                                    total * f64::from(self.preview_t)
+                                };
                                 ui.label(format!(
                                     "{} / {}",
                                     gcode::fmt_duration(elapsed),
@@ -227,7 +293,9 @@ impl App {
                                 ui.weak(i18n::t("laser.playback_empty"));
                             }
                         });
-                        if let Some(head) = duration.and_then(|total| {
+                        if live {
+                            ui.label(egui::RichText::new(i18n::t("laser.playback_live")).strong());
+                        } else if let Some(head) = duration.and_then(|total| {
                             self.ready_playback().and_then(|p| {
                                 sample_playback_head(&p.segs, total * f64::from(self.preview_t))
                             })
@@ -300,6 +368,7 @@ mod tests {
             t_end,
             s,
             rapid: false,
+            command: 1,
         }
     }
 
