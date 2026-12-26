@@ -270,7 +270,7 @@ impl LanguageUi {
             ui.label(egui::RichText::new(i18n::t("menu.help.language_builtin")).weak().small());
             for lang in Language::BUILTIN {
                 let label = if lang == active {
-                    format!("✓ {}", lang.native_name())
+                    format!("● {}", lang.native_name())
                 } else {
                     format!("   {}", lang.native_name())
                 };
@@ -308,11 +308,11 @@ impl LanguageUi {
                 let label = if !font_ok {
                     format!("   {}", lang.english_name())
                 } else if lang == active {
-                    format!("✓ {}", lang.native_name())
+                    format!("● {}", lang.native_name())
                 } else if installed {
                     format!("   {} ({installed_tag})", lang.native_name())
                 } else {
-                    format!("⬇ {}", lang.native_name())
+                    format!("↓ {}", lang.native_name())
                 };
                 let tip = if !font_ok {
                     i18n::tf("lang.no_font", &[("language", lang.native_name())])

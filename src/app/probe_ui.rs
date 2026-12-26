@@ -16,11 +16,12 @@
 use std::sync::mpsc::Sender;
 use std::time::Instant;
 
-use eframe::egui::{self, Color32, RichText};
+use eframe::egui::{self, Rect, RichText};
 
 use super::{short_port, App};
 use crate::device::{DevCmd, LogKind};
 use crate::i18n;
+use crate::uiutil::{self, Tone, BLUE};
 use crate::machine::{self, MachineConfig, Probe, Proposal, Source, Step};
 use crate::model::Settings;
 
@@ -165,7 +166,7 @@ impl App {
         }
     }
 
-    pub(super) fn setup_window(&mut self, ctx: &egui::Context) {
+    pub(super) fn setup_window(&mut self, ctx: &egui::Context, below_menu: Rect) {
         let connected = self.connected();
         let settings_load_failed = self.settings_load_failed;
         let state = self.machine.state_str().map(str::to_string);
@@ -180,6 +181,7 @@ impl App {
             .collapsible(false)
             .resizable(false)
             .anchor(egui::Align2::CENTER_CENTER, [0.0, 0.0])
+            .constrain_to(below_menu)
             .show(ctx, |ui| {
                 ui.heading(i18n::t("probe.heading"));
                 let sp = short_port(&st.port);
@@ -202,13 +204,13 @@ impl App {
                     }
                     ConfigRead::Done => {
                         let (src, color) = match st.cfg.as_ref().map(|c| c.source) {
-                            Some(Source::Grbl) => (i18n::t("probe.source_grbl"), Color32::from_rgb(0, 150, 0)),
-                            _ => (i18n::t("probe.source_config"), Color32::from_rgb(0, 150, 0)),
+                            Some(Source::Grbl) => (i18n::t("probe.source_grbl"), uiutil::tone(ui.visuals(), Tone::Success)),
+                            _ => (i18n::t("probe.source_config"), uiutil::tone(ui.visuals(), Tone::Success)),
                         };
                         ui.label(RichText::new(i18n::tf("probe.read_ok", &[("source", &src)])).color(color));
                     }
                     ConfigRead::Failed(why) => {
-                        ui.label(RichText::new(i18n::tf("probe.read_failed", &[("reason", why)])).color(Color32::from_rgb(220, 120, 0)));
+                        ui.label(RichText::new(i18n::tf("probe.read_failed", &[("reason", why)])).color(uiutil::tone(ui.visuals(), Tone::Warning)));
                         if connected && ui.button(i18n::t("probe.retry")).clicked() {
                             st.read = ConfigRead::Waiting(Instant::now());
                         }
@@ -262,13 +264,13 @@ impl App {
                 ui.checkbox(&mut st.dont_ask, i18n::t("probe.dont_ask")).on_hover_text(i18n::t("probe.dont_ask_tip"));
                 if settings_load_failed {
                     ui.colored_label(
-                        Color32::from_rgb(220, 120, 0),
+                        uiutil::tone(ui.visuals(), Tone::Warning),
                         i18n::t("probe.settings_load_failed"),
                     );
                 }
                 ui.horizontal(|ui| {
                     let label = if st.any_ticked() { i18n::t("probe.apply_ticked") } else { i18n::t("probe.save") };
-                    if ui.add_enabled(st.can_apply(), egui::Button::new(RichText::new(label).strong())).clicked() {
+                    if ui.add_enabled(st.can_apply(), uiutil::primary_button(label, BLUE)).clicked() {
                         apply = true;
                     }
                     if ui.button(i18n::t("probe.skip")).on_hover_text(i18n::t("probe.skip_tip")).clicked() {
@@ -316,7 +318,7 @@ impl App {
 
 /// Warnings and the extra parameters the controller reported (shown, not saved).
 fn controller_notes(ui: &mut egui::Ui, c: &MachineConfig) {
-    let warn = Color32::from_rgb(220, 120, 0);
+    let warn = uiutil::tone(ui.visuals(), Tone::Warning);
     match c.source {
         Source::FluidNc => {
             if !c.has_laser {

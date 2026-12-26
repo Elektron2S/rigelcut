@@ -13,13 +13,15 @@
 
 use std::sync::Arc;
 
-use eframe::egui::{self, Color32, RichText};
+use eframe::egui::{self, RichText};
 
 use super::{App, ACCEL, MAX_RATE};
 use crate::device::DevCmd;
 use crate::gcode;
 use crate::geom::P;
 use crate::i18n;
+use crate::icons::{Icon, IconButton};
+use crate::uiutil::{self, Tone};
 use crate::machine_state::JobRun;
 use crate::resume::{Program, ResumeProgram};
 
@@ -138,7 +140,7 @@ impl App {
             ui.horizontal(|ui| {
                 ui.radio_value(&mut d.by_layer, false, i18n::t("resume.from_line"));
                 ui.add_enabled(!d.by_layer, egui::DragValue::new(&mut d.line).range(1..=p.len().max(1)));
-                if ui.add_enabled(!d.by_layer && d.line != d.suggested, egui::Button::new("↺").small()).on_hover_text(i18n::tf("resume.suggested", &[("line", &d.suggested.to_string())])).clicked() {
+                if ui.add_enabled(!d.by_layer && d.line != d.suggested, IconButton::icon(Icon::RotateCcw)).on_hover_text(i18n::tf("resume.suggested", &[("line", &d.suggested.to_string())])).clicked() {
                     d.line = d.suggested;
                 }
             });
@@ -173,21 +175,21 @@ impl App {
                     ui.weak(i18n::t("resume.m5_note"));
                 }
                 Err(e) => {
-                    ui.label(RichText::new(format!("⚠ {}", i18n::core(e))).color(Color32::from_rgb(220, 120, 0)));
+                    ui.label(RichText::new(format!("▲ {}", i18n::core(e))).color(uiutil::tone(ui.visuals(), Tone::Warning)));
                 }
             }
             ui.label(
                 RichText::new(i18n::t("resume.workpiece"))
-                    .color(Color32::from_rgb(220, 120, 0)),
+                    .color(uiutil::tone(ui.visuals(), Tone::Warning)),
             );
             if alarm {
-                ui.label(RichText::new(i18n::t("resume.alarm")).color(Color32::from_rgb(220, 120, 0)));
+                ui.label(RichText::new(i18n::t("resume.alarm")).color(uiutil::tone(ui.visuals(), Tone::Warning)));
             }
             ui.label(RichText::new(i18n::t("resume.checks")).strong());
             let ok = r.is_ok() && can_start;
             let mut resume = false;
             ui.horizontal(|ui| {
-                let b = ui.add_enabled(ok, egui::Button::new(RichText::new(i18n::t("resume.resume")).strong()));
+                let b = ui.add_enabled(ok, uiutil::primary_button(i18n::t("resume.resume"), uiutil::GO_FILL));
                 let b = if can_start { b } else { b.on_disabled_hover_text(i18n::t("resume.wait")) };
                 resume = b.clicked();
                 if ui.button(i18n::t("dialog.cancel")).clicked() {
