@@ -252,6 +252,8 @@ pub fn paint(painter: &Painter, rect: Rect, color: Color32, icon: Icon) {
 pub struct IconButton {
     icon: Icon,
     label: String,
+    /// What screen readers call a button that has no visible label.
+    name: String,
     selected: Option<bool>,
     fill: Option<Color32>,
     color: Option<Color32>,
@@ -259,11 +261,12 @@ pub struct IconButton {
 
 impl IconButton {
     pub fn new(icon: Icon, label: impl Into<String>) -> Self {
-        Self { icon, label: label.into(), selected: None, fill: None, color: None }
+        Self { icon, label: label.into(), name: String::new(), selected: None, fill: None, color: None }
     }
 
-    pub fn icon(icon: Icon) -> Self {
-        Self::new(icon, String::new())
+    /// An icon-only button, announced as `name`.
+    pub fn icon(icon: Icon, name: impl Into<String>) -> Self {
+        Self { name: name.into(), ..Self::new(icon, String::new()) }
     }
 
     pub fn selected(mut self, selected: bool) -> Self {
@@ -306,13 +309,20 @@ impl egui::Widget for IconButton {
             let color = self.color.unwrap_or(visuals.fg_stroke.color);
             paint(ui.painter(), rect, color, self.icon);
         }
+        if !self.name.is_empty() {
+            let enabled = ui.is_enabled();
+            shown.response.widget_info(|| match self.selected {
+                Some(selected) => egui::WidgetInfo::selected(egui::Role::Button, enabled, selected, &self.name),
+                None => egui::WidgetInfo::labeled(egui::Role::Button, enabled, &self.name),
+            });
+        }
         shown.response
     }
 }
 
-/// A [`IconButton`] that flips `on` when clicked.
-pub fn toggle(ui: &mut Ui, on: &mut bool, icon: Icon, label: &str) -> Response {
-    let mut response = ui.add(IconButton::new(icon, label).selected(*on));
+/// Add `button` as a toggle that flips `on` when clicked.
+pub fn toggle(ui: &mut Ui, on: &mut bool, button: IconButton) -> Response {
+    let mut response = ui.add(button.selected(*on));
     if response.clicked() {
         *on = !*on;
         response.mark_changed();
@@ -345,13 +355,29 @@ mod tests {
     }
 
     #[test]
+    fn icon_only_buttons_are_named_for_screen_readers() {
+        let ctx = egui::Context::default();
+        ctx.enable_accesskit();
+        let mut on = true;
+        let mut out = ctx.run_ui(Default::default(), |ui| {
+            ui.add(IconButton::icon(Icon::Trash, "Delete"));
+            toggle(ui, &mut on, IconButton::icon(Icon::Lock, "Lock aspect ratio"));
+        });
+        out.textures_delta.clear();
+        let nodes = out.platform_output.accesskit_update.expect("accessibility tree").nodes;
+        for name in ["Delete", "Lock aspect ratio"] {
+            assert!(nodes.iter().any(|(_, node)| node.label() == Some(name)), "{name} is not announced");
+        }
+    }
+
+    #[test]
     fn toggle_flips_on_click() {
         let ctx = egui::Context::default();
         let mut on = false;
         let mut frame = |events: Vec<egui::Event>| {
             let mut centre = Pos2::ZERO;
             let input = egui::RawInput { events, ..Default::default() };
-            let mut out = ctx.run_ui(input, |ui| centre = toggle(ui, &mut on, Icon::Lock, "").rect.center());
+            let mut out = ctx.run_ui(input, |ui| centre = toggle(ui, &mut on, IconButton::icon(Icon::Lock, "Lock")).rect.center());
             out.textures_delta.clear();
             centre
         };

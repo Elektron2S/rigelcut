@@ -341,14 +341,14 @@ impl App {
 
     /// Toolbar controls: Array… and the snap-to-grid toggle.
     pub(super) fn arrange_toolbar(&mut self, ui: &mut egui::Ui) {
-        if ui.add_enabled(!self.sel.is_empty(), IconButton::icon(Icon::Array)).on_hover_text(i18n::t("arrange.toolbar_array_tip")).clicked() {
+        if ui.add_enabled(!self.sel.is_empty(), IconButton::icon(Icon::Array, i18n::t("arrange.toolbar_array_tip"))).on_hover_text(i18n::t("arrange.toolbar_array_tip")).clicked() {
             self.open_array();
         }
-        if ui.add(IconButton::icon(Icon::Fill)).on_hover_text(i18n::t("arrange.toolbar_fill_tip")).clicked() {
+        if ui.add(IconButton::icon(Icon::Fill, i18n::t("arrange.toolbar_fill_tip"))).on_hover_text(i18n::t("arrange.toolbar_fill_tip")).clicked() {
             self.open_fill();
         }
         let s = &mut self.settings;
-        icons::toggle(ui, &mut s.snap_grid, Icon::Magnet, "").on_hover_text(i18n::t("settings.snap_grid_tip"));
+        icons::toggle(ui, &mut s.snap_grid, IconButton::icon(Icon::Magnet, i18n::t("settings.snap_grid"))).on_hover_text(i18n::t("settings.snap_grid_tip"));
         if s.snap_grid {
             ui.add(egui::DragValue::new(&mut s.snap_size).speed(0.1).range(0.01..=100.0).max_decimals(2).suffix(" mm"))
                 .on_hover_text(i18n::t("settings.snap_size"));

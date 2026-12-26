@@ -2278,27 +2278,27 @@ impl App {
                 }
                 ui.separator();
                 let has = !self.sel.is_empty();
-                if ui.add_enabled(has, IconButton::icon(Icon::MirrorH)).on_hover_text(i18n::t("menu.arrange.mirror_h")).clicked() {
+                if ui.add_enabled(has, IconButton::icon(Icon::MirrorH, i18n::t("menu.arrange.mirror_h"))).on_hover_text(i18n::t("menu.arrange.mirror_h")).clicked() {
                     self.mirror(true);
                 }
-                if ui.add_enabled(has, IconButton::icon(Icon::MirrorV)).on_hover_text(i18n::t("menu.arrange.mirror_v")).clicked() {
+                if ui.add_enabled(has, IconButton::icon(Icon::MirrorV, i18n::t("menu.arrange.mirror_v"))).on_hover_text(i18n::t("menu.arrange.mirror_v")).clicked() {
                     self.mirror(false);
                 }
-                if ui.add_enabled(has, IconButton::icon(Icon::RotateCcw)).on_hover_text(i18n::t("menu.arrange.rotate_ccw")).clicked() {
+                if ui.add_enabled(has, IconButton::icon(Icon::RotateCcw, i18n::t("menu.arrange.rotate_ccw"))).on_hover_text(i18n::t("menu.arrange.rotate_ccw")).clicked() {
                     self.rotate(90.0);
                 }
-                if ui.add_enabled(has, IconButton::icon(Icon::RotateCw)).on_hover_text(i18n::t("menu.arrange.rotate_cw")).clicked() {
+                if ui.add_enabled(has, IconButton::icon(Icon::RotateCw, i18n::t("menu.arrange.rotate_cw"))).on_hover_text(i18n::t("menu.arrange.rotate_cw")).clicked() {
                     self.rotate(-90.0);
                 }
-                if ui.add_enabled(has, IconButton::icon(Icon::Center)).on_hover_text(i18n::t("menu.arrange.center_bed")).clicked() {
+                if ui.add_enabled(has, IconButton::icon(Icon::Center, i18n::t("menu.arrange.center_bed"))).on_hover_text(i18n::t("menu.arrange.center_bed")).clicked() {
                     self.center_on_bed();
                 }
-                if ui.add_enabled(has, IconButton::icon(Icon::Trash)).on_hover_text(i18n::t("toolbar.delete")).clicked() {
+                if ui.add_enabled(has, IconButton::icon(Icon::Trash, i18n::t("toolbar.delete"))).on_hover_text(i18n::t("toolbar.delete")).clicked() {
                     self.delete_selection();
                 }
                 self.arrange_toolbar(ui);
                 ui.separator();
-                icons::toggle(ui, &mut self.show_preview, Icon::Preview, &i18n::t("toolbar.preview"));
+                icons::toggle(ui, &mut self.show_preview, IconButton::new(Icon::Preview, i18n::t("toolbar.preview")));
                 if ui.add(IconButton::new(Icon::Fit, i18n::t("toolbar.fit"))).on_hover_text(i18n::t("menu.view.zoom_bed")).clicked() {
                     self.fitted = false;
                 }
@@ -2330,7 +2330,7 @@ impl App {
                 let wc = ui.add(egui::DragValue::new(&mut w).speed(0.1).range(0.01..=10000.0).max_decimals(3).suffix(" mm")).changed();
                 ui.label("H");
                 let hc = ui.add(egui::DragValue::new(&mut h).speed(0.1).range(0.01..=10000.0).max_decimals(3).suffix(" mm")).changed();
-                icons::toggle(ui, &mut self.lock_ratio, Icon::Lock, "").on_hover_text(i18n::t("toolbar.lock_ratio"));
+                icons::toggle(ui, &mut self.lock_ratio, IconButton::icon(Icon::Lock, i18n::t("toolbar.lock_ratio"))).on_hover_text(i18n::t("toolbar.lock_ratio"));
                 ui.separator();
                 ui.add(egui::DragValue::new(&mut self.rotate_deg).speed(1.0).range(-360.0..=360.0).suffix("°"));
                 if ui.button(i18n::t("toolbar.rotate")).clicked() {
@@ -2584,7 +2584,7 @@ impl App {
                 });
             }
             let scanning = self.port_scan.is_scanning();
-            if ui.add_enabled(!scanning, IconButton::icon(Icon::RotateCw)).on_hover_text(i18n::t("laser.rescan_ports")).clicked() {
+            if ui.add_enabled(!scanning, IconButton::icon(Icon::RotateCw, i18n::t("laser.rescan_ports"))).on_hover_text(i18n::t("laser.rescan_ports")).clicked() {
                 self.port_scan.start(ui.ctx());
             }
             if scanning {
@@ -2815,13 +2815,25 @@ impl App {
         let mo = self.settings.machine_origin;
         ui.add_enabled_ui(ok, |ui| {
             egui::Grid::new("jog").show(ui, |ui| {
-                let b = |ui: &mut egui::Ui, angle: i16| ui.add_sized([44.0, 36.0], IconButton::icon(Icon::Arrow(angle))).clicked();
+                let b = |ui: &mut egui::Ui, angle: i16| {
+                    let name = match angle {
+                        0 => "move.jog_right",
+                        45 => "move.jog_up_right",
+                        90 => "move.jog_up",
+                        135 => "move.jog_up_left",
+                        180 => "move.jog_left",
+                        225 => "move.jog_down_left",
+                        270 => "move.jog_down",
+                        _ => "move.jog_down_right",
+                    };
+                    ui.add_sized([44.0, 36.0], IconButton::icon(Icon::Arrow(angle), i18n::t(name))).clicked()
+                };
                 if b(ui, 135) { jog = Some(mo.jog_vector(-step, step)); }
                 if b(ui, 90) { jog = Some(mo.jog_vector(0.0, step)); }
                 if b(ui, 45) { jog = Some(mo.jog_vector(step, step)); }
                 ui.end_row();
                 if b(ui, 180) { jog = Some(mo.jog_vector(-step, 0.0)); }
-                if ui.add_sized([44.0, 36.0], IconButton::icon(Icon::Home)).on_hover_text(i18n::t("move.go_origin_tip")).clicked() {
+                if ui.add_sized([44.0, 36.0], IconButton::icon(Icon::Home, i18n::t("move.go_origin_tip"))).on_hover_text(i18n::t("move.go_origin_tip")).clicked() {
                     self.send("G0 X0 Y0");
                 }
                 if b(ui, 0) { jog = Some(mo.jog_vector(step, 0.0)); }
@@ -4040,13 +4052,13 @@ impl App {
                         for (i, t) in c.custom.iter_mut().enumerate() {
                             ui.horizontal(|ui| {
                                 ui.add(egui::TextEdit::singleline(t).desired_width(200.0));
-                                if ui.add_enabled(i > 0, IconButton::icon(Icon::ChevronUp)).clicked() {
+                                if ui.add_enabled(i > 0, IconButton::icon(Icon::ChevronUp, i18n::t("settings.checklist.move_up"))).clicked() {
                                     swap = Some((i - 1, i));
                                 }
-                                if ui.add_enabled(i + 1 < n, IconButton::icon(Icon::ChevronDown)).clicked() {
+                                if ui.add_enabled(i + 1 < n, IconButton::icon(Icon::ChevronDown, i18n::t("settings.checklist.move_down"))).clicked() {
                                     swap = Some((i, i + 1));
                                 }
-                                if ui.add(IconButton::icon(Icon::Trash)).clicked() {
+                                if ui.add(IconButton::icon(Icon::Trash, i18n::t("toolbar.delete"))).clicked() {
                                     del = Some(i);
                                 }
                             });

@@ -140,7 +140,7 @@ impl App {
             ui.horizontal(|ui| {
                 ui.radio_value(&mut d.by_layer, false, i18n::t("resume.from_line"));
                 ui.add_enabled(!d.by_layer, egui::DragValue::new(&mut d.line).range(1..=p.len().max(1)));
-                if ui.add_enabled(!d.by_layer && d.line != d.suggested, IconButton::icon(Icon::RotateCcw)).on_hover_text(i18n::tf("resume.suggested", &[("line", &d.suggested.to_string())])).clicked() {
+                if ui.add_enabled(!d.by_layer && d.line != d.suggested, IconButton::icon(Icon::RotateCcw, i18n::tf("resume.suggested", &[("line", &d.suggested.to_string())]))).on_hover_text(i18n::tf("resume.suggested", &[("line", &d.suggested.to_string())])).clicked() {
                     d.line = d.suggested;
                 }
             });
