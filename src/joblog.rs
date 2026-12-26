@@ -179,9 +179,25 @@ pub fn settings_text(r: &JobRecord) -> String {
 }
 
 pub fn matches_filter(r: &JobRecord, f: &str) -> bool {
+    matches_filter_with(r, f, i18n::core)
+}
+
+fn matches_filter_with(r: &JobRecord, f: &str, translate: impl Fn(&str) -> String) -> bool {
     let f = f.trim().to_lowercase();
     f.is_empty()
-        || format!("{} {} {} {} {} {}", r.start, r.file, r.connection, r.result, i18n::core(&r.result), layers_text(r)).to_lowercase().contains(&f)
+        || format!(
+            "{} {} {} {} {} {} {} {}",
+            r.start,
+            r.file,
+            translate(&r.file),
+            r.connection,
+            translate(&r.connection),
+            r.result,
+            translate(&r.result),
+            layers_text(r)
+        )
+        .to_lowercase()
+        .contains(&f)
 }
 
 #[cfg(test)]
@@ -204,6 +220,25 @@ mod tests {
             layers: vec![LayerSummary { name: "Cut".into(), mode: "Line".into(), speed: 600.0, power: 80.0, passes: 2 }],
         };
         st.finish(UNIX_EPOCH + Duration::from_secs(1_700_000_075), result.into())
+    }
+
+    #[test]
+    fn filter_matches_stored_and_translated_values() {
+        let mut r = rec("completed");
+        r.file = "(unsaved)".into();
+        let translate = |s: &str| {
+            match s {
+                "(unsaved)" => "(não salvo)",
+                "Simulator" => "Simulador",
+                "completed" => "concluído",
+                other => other,
+            }
+            .to_string()
+        };
+        for f in ["(unsaved)", "NÃO SALVO", "simulator", "simulador", "completed", "concluído"] {
+            assert!(matches_filter_with(&r, f, translate), "{f}");
+        }
+        assert!(!matches_filter_with(&r, "stopped", translate));
     }
 
     #[test]
