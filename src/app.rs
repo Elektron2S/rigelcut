@@ -5942,6 +5942,15 @@ mod tests {
     }
 
     #[test]
+    fn canvas_locked_corner_scale_ignores_a_guide_on_the_axis_not_driving_it() {
+        let mut app = two_shapes();
+        app.lock_ratio = true;
+        // x asks for 6×; y, near the other rectangle's bottom edge, only for 1.64×
+        canvas_drag(&mut app, P::new(5.0, 7.0), P::new(20.0, 10.2), Modifiers::NONE);
+        assert_box(app.sel_bbox(), 2.0, 2.0, 20.0, 32.0);
+    }
+
+    #[test]
     fn canvas_shape_drag_changes_revision_only_if_it_creates_a_shape() {
         let mut app = headless_app();
         app.tool = Tool::Rect;

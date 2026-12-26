@@ -95,7 +95,19 @@ impl App {
                 let shift_to = |v: f64, axis: usize| {
                     (smart && active[axis]).then(|| arrange::snap_shift(&[v], targets, axis == 0, threshold)).flatten()
                 };
-                let (dx, dy) = (shift_to(w.x, 0), shift_to(w.y, 1));
+                let (mut dx, mut dy) = (shift_to(w.x, 0), shift_to(w.y, 1));
+                let locked = self.lock_ratio != modifiers.shift;
+                if locked {
+                    // Only the axis driving the resize may snap.
+                    let reach = |v: f64, a: f64, s: f64, on: bool| if on { ((v - a) / s).abs() } else { 0.0 };
+                    let x = reach(p.x, anchor.x, span.0, active[0]);
+                    let y = reach(p.y, anchor.y, span.1, active[1]);
+                    if x > y {
+                        dy = None;
+                    } else if y > x {
+                        dx = None;
+                    }
+                }
                 if let Some(d) = dx {
                     p.x = w.x + d;
                 }
@@ -105,7 +117,7 @@ impl App {
                 *snapped = [dx.map(|_| p.x), dy.map(|_| p.y)];
                 let fx = active[0].then_some((p.x - anchor.x) / span.0);
                 let fy = active[1].then_some((p.y - anchor.y) / span.1);
-                let (sx, sy) = if self.lock_ratio != modifiers.shift {
+                let (sx, sy) = if locked {
                     // A snapped axis decides the common factor, so it stays on its guide.
                     let lead = match (dx, dy) {
                         (Some(a), Some(b)) => if a.abs() <= b.abs() { fx } else { fy },
