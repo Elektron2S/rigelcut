@@ -36,6 +36,7 @@ mod fill_ui;
 mod history_file;
 mod lang_ui;
 mod layers_ui;
+mod partgen_ui;
 mod preview_raster;
 mod probe_ui;
 mod resume_ui;
@@ -222,6 +223,7 @@ enum JobPurpose {
     Export(PathBuf),
     /// Time estimate message after adding a material test.
     TestEstimate,
+    PartEstimate,
 }
 
 impl JobPurpose {
@@ -230,7 +232,7 @@ impl JobPurpose {
             JobPurpose::Motion { action: MotionAction::Start, .. } => "task.job",
             JobPurpose::Motion { action: MotionAction::Frame, .. } => "task.frame",
             JobPurpose::Export(_) => "task.export",
-            JobPurpose::TestEstimate => "task.estimate",
+            JobPurpose::TestEstimate | JobPurpose::PartEstimate => "task.estimate",
         }
     }
 }
@@ -339,6 +341,7 @@ pub struct App {
     test_clear: bool,
     /// Move a new test to a free spot when its position is already taken.
     test_autoplace: bool,
+    partgen: partgen_ui::PartGenState,
     setup: Option<probe_ui::Setup>,
     align: Option<align_ui::AlignState>,
     arrange: arrange_ui::ArrangeState,
@@ -517,6 +520,7 @@ impl App {
             test: TestParams::defaults(TestKind::Engrave),
             test_clear: false,
             test_autoplace: true,
+            partgen: Default::default(),
             setup: None,
             align: None,
             arrange: Default::default(),
@@ -1190,7 +1194,7 @@ impl App {
         if let Some(jg) = &self.job_gen {
             let rev = match jg.purpose {
                 JobPurpose::Export(_) => jg.task.rev,
-                JobPurpose::Motion { .. } | JobPurpose::TestEstimate => self.rev,
+                JobPurpose::Motion { .. } | JobPurpose::TestEstimate | JobPurpose::PartEstimate => self.rev,
             };
             let r = jg.task.poll(rev);
             if !matches!(r, Poll::Pending) {
@@ -1224,7 +1228,7 @@ impl App {
                     }
                     JobPurpose::Motion { action: MotionAction::Frame, .. } =>
                         self.error(i18n::t("msg.changed_frame")),
-                    JobPurpose::Export(_) | JobPurpose::TestEstimate => {}
+                    JobPurpose::Export(_) | JobPurpose::TestEstimate | JobPurpose::PartEstimate => {}
                 }
                 return;
             }
@@ -1244,6 +1248,9 @@ impl App {
             },
             JobPurpose::TestEstimate => {
                 self.info(i18n::tf("msg.test_added", &[("duration", &gcode::fmt_duration(out.stats.seconds))]))
+            }
+            JobPurpose::PartEstimate => {
+                self.info(i18n::tf("partgen.added", &[("duration", &gcode::fmt_duration(out.stats.seconds))]))
             }
         }
     }
@@ -2220,6 +2227,10 @@ impl App {
             ui.menu_button(i18n::t("menu.tools"), |ui| {
                 if ui.button(i18n::t("menu.tools.material_test")).clicked() {
                     self.show_test = true;
+                }
+                if ui.button(i18n::t("menu.tools.part_generators")).clicked() {
+                    self.open_partgen();
+                    ui.close();
                 }
                 if ui.button(i18n::t("align.menu")).clicked() {
                     self.open_alignment();
@@ -3946,6 +3957,7 @@ impl App {
         if self.show_test {
             self.test_window(ctx, below_menu);
         }
+        self.partgen_window(ctx, below_menu);
         self.array_window(ctx);
         self.fill_window(ctx);
         if self.history.open {
@@ -4511,7 +4523,7 @@ mod tests {
         assert!(unsaved_designs_dir().ends_with("rigelcut/designs"));
     }
 
-    fn headless_app() -> App {
+    pub(super) fn headless_app() -> App {
         let (dev, _) = std::sync::mpsc::channel();
         let (_, events) = std::sync::mpsc::channel();
         App::with_device(

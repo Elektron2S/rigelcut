@@ -711,14 +711,17 @@ impl Occupancy {
 /// rectangle drawn for the sheet does not make its inside count as taken.
 /// None when the bed has no room left.
 pub fn find_free_origin(project: &Project, t: &TestParams, bed: (f64, f64)) -> Option<P> {
-    let (w, h) = t.footprint();
+    find_free_rect_origin(project, t.origin, t.footprint(), bed)
+}
+
+pub(crate) fn find_free_rect_origin(project: &Project, origin: P, (w, h): (f64, f64), bed: (f64, f64)) -> Option<P> {
     if w > bed.0 || h > bed.1 {
         return None;
     }
     let occ = Occupancy::build(project, bed);
     let fits = |x: f64, y: f64| x >= 0.0 && y >= 0.0 && x + w <= bed.0 + 1e-9 && y + h <= bed.1 + 1e-9 && occ.is_free(x, y, w, h, PLACE_CLEARANCE);
-    if fits(t.origin.x, t.origin.y) {
-        return Some(t.origin);
+    if fits(origin.x, origin.y) {
+        return Some(origin);
     }
     let mut best: Option<(f64, P)> = None;
     let (xmax, ymax) = (bed.0 - w, bed.1 - h);
@@ -727,7 +730,7 @@ pub fn find_free_origin(project: &Project, t: &TestParams, bed: (f64, f64)) -> O
         let y = iy as f64 * occ.res;
         for ix in 0..=steps(xmax) {
             let x = ix as f64 * occ.res;
-            let d = (x - t.origin.x).hypot(y - t.origin.y);
+            let d = (x - origin.x).hypot(y - origin.y);
             if best.is_some_and(|(bd, _)| d >= bd) {
                 continue;
             }
