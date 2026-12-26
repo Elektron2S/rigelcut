@@ -317,6 +317,7 @@ pub fn add_part(
 struct Geometry {
     fill: Vec<Outline>,
     cut: Vec<Outline>,
+    max_fill_interval: Option<f64>,
 }
 
 struct Outline {
@@ -341,6 +342,12 @@ impl Geometry {
             }
             let name = translated(layer_name, if mode == LayerMode::Fill { "Part engraving" } else { "Part cut" });
             let layer = project.add_named_layer(&name, color, mode);
+            if mode == LayerMode::Fill
+                && let Some(interval) = self.max_fill_interval
+                && let Some(layer) = project.layer_mut(layer)
+            {
+                layer.interval = layer.interval.min(interval);
+            }
             for outline in outlines {
                 let id = project.alloc_id();
                 project.objects.push(Object {
@@ -859,6 +866,20 @@ mod tests {
                 near(b.height(), p.footprint().1);
             }
         }
+    }
+
+    #[test]
+    fn small_qr_fill_interval_resolves_each_module_row() {
+        let mut p = PartParams::defaults(PartKind::QrBarcode);
+        p.code.size_mm = 1.0;
+        p.code.include_text = false;
+        let mut project = Project::default();
+        generate(&mut project, &p, BED, TOL).unwrap();
+        let engraving = &project.objects[0];
+        let module_height = engraving.world_paths()[0].pts[2].y - engraving.world_paths()[0].pts[0].y;
+        let layer = project.layers.iter().find(|layer| layer.id == engraving.layer).unwrap();
+        assert_eq!(layer.mode, LayerMode::Fill);
+        assert!(layer.interval >= 0.01 && layer.interval < module_height);
     }
 
     #[test]

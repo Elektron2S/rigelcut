@@ -29,6 +29,7 @@ impl CodeGenParams {
             CodeKind::Qr => {
                 let qr = qr_matrix(&self.text)?;
                 let m = self.size_mm / (qr.size + 2 * QR_QUIET) as f64;
+                g.max_fill_interval = Some((m / 3.0).max(0.01));
                 qr.dark
                     .chunks_exact(qr.size)
                     .enumerate()
