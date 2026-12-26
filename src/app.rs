@@ -4554,6 +4554,46 @@ mod tests {
     }
 
     #[test]
+    fn machine_setup_buttons_are_reachable_on_short_windows() {
+        let mut app = headless_app();
+        app.open_setup(true);
+        let ctx = egui::Context::default();
+        uiutil::apply_brand_theme(&ctx);
+        let screen = Rect::from_min_size(Pos2::ZERO, egui::vec2(800.0, 300.0));
+        let below_menu = Rect::from_min_max(Pos2::new(0.0, 80.0), screen.max);
+        let mut frame = |events| {
+            let input = egui::RawInput { screen_rect: Some(screen), events, ..Default::default() };
+            let mut out = ctx.run_ui(input, |ui| app.setup_window(ui.ctx(), below_menu));
+            out.textures_delta.clear();
+            out
+        };
+        for _ in 0..3 {
+            frame(Vec::new());
+        }
+        let centre = ctx.memory(|m| m.area_rect(egui::Id::unique("machine_setup"))).unwrap().center();
+        frame(vec![egui::Event::PointerMoved(centre)]);
+        for _ in 0..20 {
+            frame(vec![egui::Event::MouseWheel {
+                unit: egui::MouseWheelUnit::Point,
+                delta: egui::vec2(0.0, -200.0),
+                phase: egui::TouchPhase::Move,
+                source: egui::MouseWheelSource::Wheel,
+                modifiers: egui::Modifiers::NONE,
+            }]);
+        }
+        let out = frame(Vec::new());
+        let skip = out
+            .shapes
+            .iter()
+            .find_map(|c| match &c.shape {
+                Shape::Text(t) if t.galley.text() == "Skip" => Some((c.clip_rect, t.visual_bounding_rect())),
+                _ => None,
+            })
+            .expect("Skip button drawn");
+        assert!(below_menu.contains_rect(skip.1) && skip.0.contains_rect(skip.1), "{skip:?}");
+    }
+
+    #[test]
     fn weld_preserves_nonzero_svg_fill() {
         for (inner, expected) in [
             ("M10 10 H20 V20 H10 Z", 400.0),

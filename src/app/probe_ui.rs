@@ -183,99 +183,102 @@ impl App {
             .anchor(egui::Align2::CENTER_CENTER, [0.0, 0.0])
             .constrain_to(below_menu)
             .show(ctx, |ui| {
-                ui.heading(i18n::t("probe.heading"));
-                let sp = short_port(&st.port);
-                if st.manual {
-                    ui.label(i18n::tf("probe.reading_port", &[("port", &sp)]));
-                } else {
-                    ui.label(i18n::tf("probe.first_connection", &[("port", &sp)]));
-                }
-                if let Some(c) = &st.cfg {
-                    let name = [c.name.as_deref(), c.board.as_deref(), c.firmware.as_deref()].into_iter().flatten().collect::<Vec<_>>().join(" — ");
-                    if !name.is_empty() {
-                        ui.label(RichText::new(name).strong());
-                    }
-                }
-                ui.add_space(4.0);
-                ui.horizontal(|ui| match &st.read {
-                    ConfigRead::Waiting(_) | ConfigRead::Reading { .. } => {
-                        ui.spinner();
-                        ui.label(i18n::t("probe.asking"));
-                    }
-                    ConfigRead::Done => {
-                        let (src, color) = match st.cfg.as_ref().map(|c| c.source) {
-                            Some(Source::Grbl) => (i18n::t("probe.source_grbl"), uiutil::tone(ui.visuals(), Tone::Success)),
-                            _ => (i18n::t("probe.source_config"), uiutil::tone(ui.visuals(), Tone::Success)),
-                        };
-                        ui.label(RichText::new(i18n::tf("probe.read_ok", &[("source", &src)])).color(color));
-                    }
-                    ConfigRead::Failed(why) => {
-                        ui.label(RichText::new(i18n::tf("probe.read_failed", &[("reason", why)])).color(uiutil::tone(ui.visuals(), Tone::Warning)));
-                        if connected && ui.button(i18n::t("probe.retry")).clicked() {
-                            st.read = ConfigRead::Waiting(Instant::now());
-                        }
-                    }
-                });
-                if matches!(st.read, ConfigRead::Done) {
-                    ui.add_space(4.0);
-                    let source = st.cfg.as_ref().map(|c| c.source).unwrap_or_default();
-                    if st.props.is_empty() {
-                        ui.label(i18n::t("probe.no_changes"));
+                // leaves room for the title bar and frame, so Apply / Skip can always be scrolled to
+                egui::ScrollArea::vertical().max_height((below_menu.height() - 70.0).max(60.0)).show(ui, |ui| {
+                    ui.heading(i18n::t("probe.heading"));
+                    let sp = short_port(&st.port);
+                    if st.manual {
+                        ui.label(i18n::tf("probe.reading_port", &[("port", &sp)]));
                     } else {
-                        egui::Grid::new("probe_props").num_columns(4).striped(true).spacing([14.0, 4.0]).show(ui, |ui| {
-                            ui.strong(i18n::t("probe.col_apply"));
-                            ui.strong(i18n::t("probe.col_setting"));
-                            ui.strong(i18n::t("probe.col_current"));
-                            ui.strong(i18n::t("probe.col_detected"));
-                            ui.end_row();
-                            for p in &mut st.props {
-                                let differs = p.differs();
-                                ui.add_enabled(differs, egui::Checkbox::without_text(&mut p.accept));
-                                ui.label(i18n::core(p.param.label())).on_hover_text(i18n::tf("probe.from", &[("source", &i18n::core(p.param.source_hint(source)))]));
-                                ui.label(fmt_value(p.current, p.param.unit()));
-                                if differs {
-                                    ui.label(RichText::new(fmt_value(p.detected, p.param.unit())).strong());
-                                } else {
-                                    ui.weak(i18n::t("probe.same"));
-                                }
-                                ui.end_row();
-                            }
-                        });
+                        ui.label(i18n::tf("probe.first_connection", &[("port", &sp)]));
                     }
                     if let Some(c) = &st.cfg {
-                        controller_notes(ui, c);
+                        let name = [c.name.as_deref(), c.board.as_deref(), c.firmware.as_deref()].into_iter().flatten().collect::<Vec<_>>().join(" — ");
+                        if !name.is_empty() {
+                            ui.label(RichText::new(name).strong());
+                        }
                     }
-                }
-                ui.add_space(6.0);
-                egui::Grid::new("setup_grid").num_columns(2).show(ui, |ui| {
-                    ui.label(i18n::t("settings.frame_power"));
-                    ui.add(egui::Slider::new(&mut st.frame_power, 0.0..=10.0).suffix(" %")).on_hover_text(i18n::t("settings.frame_power_tip"));
-                    ui.end_row();
-                    ui.label(i18n::t("settings.return_to_origin"));
-                    ui.checkbox(&mut st.return_to_origin, "");
-                    ui.end_row();
-                });
-                ui.add_space(4.0);
-                ui.weak(i18n::t("probe.next_hint"));
-                ui.separator();
-                if st.any_ticked() {
-                    ui.checkbox(&mut st.confirmed, i18n::t("probe.confirm")).on_hover_text(i18n::t("probe.confirm_tip"));
-                }
-                ui.checkbox(&mut st.dont_ask, i18n::t("probe.dont_ask")).on_hover_text(i18n::t("probe.dont_ask_tip"));
-                if settings_load_failed {
-                    ui.colored_label(
-                        uiutil::tone(ui.visuals(), Tone::Warning),
-                        i18n::t("probe.settings_load_failed"),
-                    );
-                }
-                ui.horizontal(|ui| {
-                    let label = if st.any_ticked() { i18n::t("probe.apply_ticked") } else { i18n::t("probe.save") };
-                    if ui.add_enabled(st.can_apply(), uiutil::primary_button(label, BLUE)).clicked() {
-                        apply = true;
+                    ui.add_space(4.0);
+                    ui.horizontal(|ui| match &st.read {
+                        ConfigRead::Waiting(_) | ConfigRead::Reading { .. } => {
+                            ui.spinner();
+                            ui.label(i18n::t("probe.asking"));
+                        }
+                        ConfigRead::Done => {
+                            let (src, color) = match st.cfg.as_ref().map(|c| c.source) {
+                                Some(Source::Grbl) => (i18n::t("probe.source_grbl"), uiutil::tone(ui.visuals(), Tone::Success)),
+                                _ => (i18n::t("probe.source_config"), uiutil::tone(ui.visuals(), Tone::Success)),
+                            };
+                            ui.label(RichText::new(i18n::tf("probe.read_ok", &[("source", &src)])).color(color));
+                        }
+                        ConfigRead::Failed(why) => {
+                            ui.label(RichText::new(i18n::tf("probe.read_failed", &[("reason", why)])).color(uiutil::tone(ui.visuals(), Tone::Warning)));
+                            if connected && ui.button(i18n::t("probe.retry")).clicked() {
+                                st.read = ConfigRead::Waiting(Instant::now());
+                            }
+                        }
+                    });
+                    if matches!(st.read, ConfigRead::Done) {
+                        ui.add_space(4.0);
+                        let source = st.cfg.as_ref().map(|c| c.source).unwrap_or_default();
+                        if st.props.is_empty() {
+                            ui.label(i18n::t("probe.no_changes"));
+                        } else {
+                            egui::Grid::new("probe_props").num_columns(4).striped(true).spacing([14.0, 4.0]).show(ui, |ui| {
+                                ui.strong(i18n::t("probe.col_apply"));
+                                ui.strong(i18n::t("probe.col_setting"));
+                                ui.strong(i18n::t("probe.col_current"));
+                                ui.strong(i18n::t("probe.col_detected"));
+                                ui.end_row();
+                                for p in &mut st.props {
+                                    let differs = p.differs();
+                                    ui.add_enabled(differs, egui::Checkbox::without_text(&mut p.accept));
+                                    ui.label(i18n::core(p.param.label())).on_hover_text(i18n::tf("probe.from", &[("source", &i18n::core(p.param.source_hint(source)))]));
+                                    ui.label(fmt_value(p.current, p.param.unit()));
+                                    if differs {
+                                        ui.label(RichText::new(fmt_value(p.detected, p.param.unit())).strong());
+                                    } else {
+                                        ui.weak(i18n::t("probe.same"));
+                                    }
+                                    ui.end_row();
+                                }
+                            });
+                        }
+                        if let Some(c) = &st.cfg {
+                            controller_notes(ui, c);
+                        }
                     }
-                    if ui.button(i18n::t("probe.skip")).on_hover_text(i18n::t("probe.skip_tip")).clicked() {
-                        skip = true;
+                    ui.add_space(6.0);
+                    egui::Grid::new("setup_grid").num_columns(2).show(ui, |ui| {
+                        ui.label(i18n::t("settings.frame_power"));
+                        ui.add(egui::Slider::new(&mut st.frame_power, 0.0..=10.0).suffix(" %")).on_hover_text(i18n::t("settings.frame_power_tip"));
+                        ui.end_row();
+                        ui.label(i18n::t("settings.return_to_origin"));
+                        ui.checkbox(&mut st.return_to_origin, "");
+                        ui.end_row();
+                    });
+                    ui.add_space(4.0);
+                    ui.weak(i18n::t("probe.next_hint"));
+                    ui.separator();
+                    if st.any_ticked() {
+                        ui.checkbox(&mut st.confirmed, i18n::t("probe.confirm")).on_hover_text(i18n::t("probe.confirm_tip"));
                     }
+                    ui.checkbox(&mut st.dont_ask, i18n::t("probe.dont_ask")).on_hover_text(i18n::t("probe.dont_ask_tip"));
+                    if settings_load_failed {
+                        ui.colored_label(
+                            uiutil::tone(ui.visuals(), Tone::Warning),
+                            i18n::t("probe.settings_load_failed"),
+                        );
+                    }
+                    ui.horizontal(|ui| {
+                        let label = if st.any_ticked() { i18n::t("probe.apply_ticked") } else { i18n::t("probe.save") };
+                        if ui.add_enabled(st.can_apply(), uiutil::primary_button(label, BLUE)).clicked() {
+                            apply = true;
+                        }
+                        if ui.button(i18n::t("probe.skip")).on_hover_text(i18n::t("probe.skip_tip")).clicked() {
+                            skip = true;
+                        }
+                    });
                 });
             });
         if apply || skip {
