@@ -38,6 +38,7 @@ const POS_WINDOW: usize = 128;
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 pub struct JobCheckpoint {
     pub version: u32,
+    #[serde(default, skip_serializing)]
     pub gcode: String,
     pub last_acked_line: Option<usize>,
     pub acked_count: usize,
@@ -50,12 +51,24 @@ pub struct JobCheckpoint {
 }
 
 impl JobCheckpoint {
-    pub const VERSION: u32 = 1;
+    pub const VERSION: u32 = 2;
 
     pub fn default_path() -> Option<PathBuf> {
         crate::model::config_path("resume_checkpoint.json")
     }
 
+    fn gcode_path(path: &Path) -> PathBuf {
+        path.with_extension("gcode")
+    }
+
+    /// Install the program before publishing progress for a new stream.
+    pub fn save_gcode_to(&self, path: &Path) -> io::Result<()> {
+        // Never pair stale progress with a different program, even if interrupted here.
+        Self::remove_if_exists(path)?;
+        crate::model::write_atomic(&Self::gcode_path(path), self.gcode.as_bytes())
+    }
+
+    /// Publish progress for the previously saved program.
     pub fn save_to(&self, path: &Path) -> io::Result<()> {
         let json = serde_json::to_vec(self).map_err(|e| io::Error::new(io::ErrorKind::InvalidData, e))?;
         crate::model::write_atomic(path, &json)
@@ -67,9 +80,19 @@ impl JobCheckpoint {
             Err(e) if e.kind() == io::ErrorKind::NotFound => return Ok(None),
             Err(e) => return Err(e),
         };
-        let checkpoint: Self = serde_json::from_slice(&json).map_err(|e| io::Error::new(io::ErrorKind::InvalidData, e))?;
-        if checkpoint.version != Self::VERSION {
-            return Err(io::Error::new(io::ErrorKind::InvalidData, "unsupported resume checkpoint version"));
+        let mut checkpoint: Self = serde_json::from_slice(&json).map_err(|e| io::Error::new(io::ErrorKind::InvalidData, e))?;
+        match checkpoint.version {
+            1 => {}
+            Self::VERSION => {
+                checkpoint.gcode = std::fs::read_to_string(Self::gcode_path(path)).map_err(|err| {
+                    if err.kind() == io::ErrorKind::NotFound {
+                        io::Error::new(io::ErrorKind::InvalidData, "missing resume checkpoint G-code")
+                    } else {
+                        err
+                    }
+                })?;
+            }
+            _ => return Err(io::Error::new(io::ErrorKind::InvalidData, "unsupported resume checkpoint version")),
         }
         let len = checkpoint.gcode.lines().count();
         if checkpoint.floor >= len.max(1)
@@ -81,6 +104,11 @@ impl JobCheckpoint {
     }
 
     pub fn clear_at(path: &Path) -> io::Result<()> {
+        Self::remove_if_exists(path)?;
+        Self::remove_if_exists(&Self::gcode_path(path))
+    }
+
+    fn remove_if_exists(path: &Path) -> io::Result<()> {
         match std::fs::remove_file(path) {
             Err(e) if e.kind() == io::ErrorKind::NotFound => Ok(()),
             result => result,
@@ -350,12 +378,31 @@ mod tests {
             reason: None,
             updated_at_secs: 10,
         };
+        checkpoint.save_gcode_to(&path).unwrap();
+        assert_eq!(JobCheckpoint::load_from(&path).unwrap(), None);
         checkpoint.save_to(&path).unwrap();
         assert_eq!(JobCheckpoint::load_from(&path).unwrap(), Some(checkpoint.clone()));
         checkpoint.reason = Some("Disconnected".into());
         checkpoint.save_to(&path).unwrap();
         assert_eq!(JobCheckpoint::load_from(&path).unwrap(), Some(checkpoint.clone()));
-        assert_eq!(std::fs::read_dir(&dir).unwrap().count(), 1);
+        let metadata: serde_json::Value = serde_json::from_slice(&std::fs::read(&path).unwrap()).unwrap();
+        assert!(metadata.get("gcode").is_none());
+        let gcode_path = JobCheckpoint::gcode_path(&path);
+        assert_eq!(std::fs::read_to_string(&gcode_path).unwrap(), checkpoint.gcode);
+        assert_eq!(std::fs::read_dir(&dir).unwrap().count(), 2);
+
+        std::fs::remove_file(&gcode_path).unwrap();
+        assert_eq!(JobCheckpoint::load_from(&path).unwrap_err().kind(), io::ErrorKind::InvalidData);
+        checkpoint.save_gcode_to(&path).unwrap();
+        assert_eq!(JobCheckpoint::load_from(&path).unwrap(), None);
+
+        let mut legacy = metadata;
+        legacy["version"] = 1.into();
+        legacy["gcode"] = checkpoint.gcode.clone().into();
+        std::fs::write(&path, serde_json::to_vec(&legacy).unwrap()).unwrap();
+        let mut legacy_checkpoint = checkpoint.clone();
+        legacy_checkpoint.version = 1;
+        assert_eq!(JobCheckpoint::load_from(&path).unwrap(), Some(legacy_checkpoint));
 
         std::fs::write(&path, b"{").unwrap();
         assert_eq!(JobCheckpoint::load_from(&path).unwrap_err().kind(), io::ErrorKind::InvalidData);

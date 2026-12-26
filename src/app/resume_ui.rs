@@ -27,6 +27,7 @@ use crate::resume::{JobCheckpoint, Program, ResumeProgram};
 /// The job currently streaming.
 struct Source {
     checkpoint: JobCheckpoint,
+    gcode_saved: bool,
     program: Box<Program>,
     resumed: Option<(Program, ResumeProgram)>,
     last_saved: Option<(Instant, usize)>,
@@ -86,6 +87,7 @@ impl ResumeUi {
                 reason: None,
                 updated_at_secs: 0,
             },
+            gcode_saved: false,
             program,
             resumed: resumed.map(|run| (Program::new(&run.gcode), run)),
             last_saved: None,
@@ -131,7 +133,14 @@ impl ResumeUi {
         }
         let cp = &mut src.checkpoint;
         cp.updated_at_secs = SystemTime::now().duration_since(UNIX_EPOCH).unwrap_or_default().as_secs();
-        match cp.save_to(path) {
+        let save = (|| {
+            if !src.gcode_saved {
+                cp.save_gcode_to(path)?;
+                src.gcode_saved = true;
+            }
+            cp.save_to(path)
+        })();
+        match save {
             Ok(()) => src.dirty = false,
             Err(err) => eprintln!("{}: {err}", path.display()),
         }
@@ -415,6 +424,10 @@ mod tests {
         assert_eq!(initial.gcode, GCODE);
         assert_eq!(initial.last_acked_line, None);
         assert_eq!(initial.wpos, None);
+        let gcode_path = path.with_extension("gcode");
+        std::fs::File::options().write(true).open(&gcode_path).unwrap()
+            .set_modified(UNIX_EPOCH + Duration::from_secs(1_000_000_000)).unwrap();
+        let original_mtime = std::fs::metadata(&gcode_path).unwrap().modified().unwrap();
 
         let src = app.resume.source.as_mut().unwrap();
         src.last_saved = Some((Instant::now() - Duration::from_millis(500), 0));
@@ -430,11 +443,13 @@ mod tests {
         assert_eq!(held.wpos, Some([2.5, 3.25]));
         assert_eq!(held.mpos, Some([5.5, 7.25, 0.0]));
         assert_eq!(held.reason, None);
+        assert_eq!(std::fs::metadata(&gcode_path).unwrap().modified().unwrap(), original_mtime);
         assert!(app.resume.dialog.is_none());
 
         events.send(DevEvent::JobFinished { ok: true, msg: "Job complete".into() }).unwrap();
         app.poll_device();
         assert_eq!(JobCheckpoint::load_from(&path).unwrap(), None);
+        assert!(!gcode_path.exists());
         assert!(!app.resume.available());
         assert!(!app.resume.pending_reconnect_resume);
         std::fs::remove_dir(path.parent().unwrap()).unwrap();
