@@ -564,6 +564,7 @@
     "layer.max_power": "Max. Leistung",
     "layer.min_power": "Min. Leistung",
     "layer.passes": "Durchgänge",
+    "layer.advanced": "Erweitert",
     "layer.air_assist": "Luftunterstützung",
     "layer.kerf": "Schnittfugenversatz",
     "layer.kerf_tip": "Schnittfugenkompensation. Positive Werte verschieben Außenkonturen nach außen und Löcher nach innen, damit Teile maßhaltig werden (halbe gemessene Schnittbreite verwenden); negative Werte bewirken das Gegenteil. Offene Pfade bleiben unverändert. Mit der Vorschau den kompensierten Pfad ansehen.",

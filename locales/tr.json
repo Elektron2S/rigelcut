@@ -564,6 +564,7 @@
     "layer.max_power": "Maks. güç",
     "layer.min_power": "Min. güç",
     "layer.passes": "Geçiş",
+    "layer.advanced": "Gelişmiş",
     "layer.air_assist": "Hava desteği",
     "layer.kerf": "Kerf telafisi",
     "layer.kerf_tip": "Kesim genişliği telafisi. Pozitif değer dış konturları dışa, delikleri içe kaydırır; parçalar ölçüsünde çıkar (ölçülen kesim genişliğinin yarısını kullanın); negatif değer tersini yapar. Açık yollar değişmez. Telafili yolu görmek için Önizleme'yi açın.",

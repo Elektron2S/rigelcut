@@ -564,6 +564,7 @@
     "layer.max_power": "Potência máx.",
     "layer.min_power": "Potência mín.",
     "layer.passes": "Passadas",
+    "layer.advanced": "Avançado",
     "layer.air_assist": "Assistência de ar",
     "layer.kerf": "Compensação de kerf",
     "layer.kerf_tip": "Compensação da largura do corte. Valores positivos movem os contornos externos para fora e os furos para dentro, para as peças saírem na medida (use metade da largura de corte medida); negativos fazem o inverso. Caminhos abertos não mudam. Ative a Prévia para ver o caminho compensado.",

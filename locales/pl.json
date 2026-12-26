@@ -564,6 +564,7 @@
     "layer.max_power": "Maks. moc",
     "layer.min_power": "Min. moc",
     "layer.passes": "Przejścia",
+    "layer.advanced": "Zaawansowane",
     "layer.air_assist": "Nadmuch",
     "layer.kerf": "Kompensacja szczeliny",
     "layer.kerf_tip": "Kompensacja szerokości cięcia. Wartość dodatnia przesuwa kontury zewnętrzne na zewnątrz, a otwory do środka, aby części miały właściwy wymiar (użyj połowy zmierzonej szerokości cięcia); ujemna działa odwrotnie. Otwarte ścieżki się nie zmieniają. Włącz Podgląd, aby zobaczyć ścieżkę po kompensacji.",

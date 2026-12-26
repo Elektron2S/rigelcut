@@ -564,6 +564,7 @@
     "layer.max_power": "Potenza max",
     "layer.min_power": "Potenza min",
     "layer.passes": "Passate",
+    "layer.advanced": "Avanzate",
     "layer.air_assist": "Aria assistita",
     "layer.kerf": "Compensazione kerf",
     "layer.kerf_tip": "Compensazione del solco di taglio. Un valore positivo sposta i contorni esterni verso fuori e i fori verso dentro, così i pezzi risultano a misura (usa metà della larghezza di taglio misurata); un valore negativo fa il contrario. I tracciati aperti non cambiano. Attiva l'Anteprima per vedere il percorso compensato.",
