@@ -5,6 +5,7 @@ use crate::gcode::Seg;
 use crate::model::PreviewMaterial;
 
 pub(super) const FULL_UV: Rect = Rect::from_min_max(Pos2::ZERO, Pos2::new(1.0, 1.0));
+const REFERENCE_SPEED_MM_S: f64 = 60.0;
 
 #[derive(Clone, Copy, PartialEq, Eq)]
 pub(super) struct PixelWindow {
@@ -134,10 +135,12 @@ impl Raster {
         let bleed = isize::from(!classic);
         let x_bounds = [left - bleed, left + w as isize + bleed];
         let y_bounds = [top - bleed, top + h as isize + bleed];
+        let mut previous_end = 0.0;
         for s in segments {
             if s.t_end > t_end + 1e-9 {
                 break;
             }
+            let duration = (s.t_end - std::mem::replace(&mut previous_end, s.t_end)).max(0.0);
             let Some(pw) = s.s.filter(|&pw| pw > 0) else {
                 continue;
             };
@@ -154,8 +157,8 @@ impl Raster {
             let dose = if classic {
                 a
             } else {
-                // Distribute motion exposure by sample spacing and pixel area at this zoom.
-                a * (dx.hypot(dy) / n as f64) as f32 * (self.ppm as f32 / 6.0).clamp(0.25, 1.0)
+                let exposure = duration * REFERENCE_SPEED_MM_S * self.ppm / n as f64;
+                a * exposure as f32 * (self.ppm as f32 / 6.0).clamp(0.25, 1.0)
             };
             for i in first..=last {
                 let f = i as f64 / n as f64;
@@ -377,8 +380,8 @@ mod tests {
         let segments = [
             line(None, 0.1),
             line(Some(0), 0.2),
-            line(Some(600), 1.0),
-            line(Some(600), 2.0),
+            line(Some(600), 0.2 + 0.625 / REFERENCE_SPEED_MM_S),
+            line(Some(600), 0.2 + 1.25 / REFERENCE_SPEED_MM_S),
         ];
         let center = 4 * 8 + 4;
         let above = center - 8;
@@ -387,8 +390,8 @@ mod tests {
             let raster = Raster::new(1.0, 1.0, FULL_UV, material, 8.0);
             let empty = raster.image(&raster.burn(&segments, 0.2, 1000));
             assert!(empty.pixels().iter().all(|p| p.a() == 0));
-            let first = raster.burn(&segments, 1.0, 1000);
-            let second = raster.burn(&segments, 2.0, 1000);
+            let first = raster.burn(&segments, segments[2].t_end, 1000);
+            let second = raster.burn(&segments, segments[3].t_end, 1000);
             let first_mark = raster.image(&first).pixels()[center];
             let image = raster.image(&second);
             let second_mark = image.pixels()[center];
@@ -426,13 +429,46 @@ mod tests {
                     b: P::new(9.0, y),
                     s: Some(420),
                     rapid: false,
-                    t_end: row as f64,
+                    t_end: (row + 1) as f64 * (8.0 / REFERENCE_SPEED_MM_S),
                 }
             })
             .collect();
         let dose = raster.burn(&segments, 50.0, 1000);
         let interior: Vec<_> = (1..9).map(|y| dose[y * 20 + 10]).collect();
         assert!(interior.iter().all(|&d| (d - 0.7).abs() < 0.01));
+    }
+
+    #[test]
+    fn longer_exposure_darkens_the_same_constant_power_cut() {
+        let raster = Raster::new(10.0, 10.0, FULL_UV, PreviewMaterial::Birch, 6.0);
+        let a = P::new(1.0, 5.0);
+        let b = P::new(9.0, 5.0);
+        let travel = Seg {
+            a: P::new(0.0, 0.0),
+            b: a,
+            s: None,
+            rapid: true,
+            t_end: 2.0,
+        };
+        let burn = |speed| {
+            let cut = Seg {
+                a,
+                b,
+                s: Some(500),
+                rapid: false,
+                t_end: 2.0 + a.dist(b) / speed,
+            };
+            raster.burn(&[travel, cut], cut.t_end, 1000)
+        };
+        let fast = burn(60.0);
+        let slow = burn(30.0);
+        let center = 30 * 60 + 30;
+        assert!((fast[center] - 0.25).abs() < 1e-5);
+        assert!((slow[center] - 0.50).abs() < 1e-5);
+        assert!(
+            raster.image(&slow).pixels()[center].to_srgba_unmultiplied()[0]
+                < raster.image(&fast).pixels()[center].to_srgba_unmultiplied()[0]
+        );
     }
 
     #[test]
