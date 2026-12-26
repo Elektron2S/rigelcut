@@ -746,7 +746,8 @@ pub fn prepare_auto_nest(project: &Project, selected_ids: &[u64], bed: &BBox, op
         if !layer.output && !selected.contains(&o.id) {
             continue;
         }
-        let shape = object_shape(o, layer.mode, true);
+        let movable = selected.is_empty() || selected.contains(&o.id);
+        let shape = object_shape(o, layer.mode, movable);
         let kerf = if input.opts.use_layer_kerf && layer.mode == LayerMode::Line { layer.kerf_offset.max(0.0) } else { 0.0 };
         let lead_in = if layer.mode == LayerMode::Line && shape.paths.iter().any(|p| p.closed) {
             // A quarter-circle lead starts one radius away along each seam axis.
@@ -756,7 +757,7 @@ pub fn prepare_auto_nest(project: &Project, selected_ids: &[u64], bed: &BBox, op
             0.0
         };
         let kerf_expand = kerf + lead_in;
-        if selected.is_empty() || selected.contains(&o.id) {
+        if movable {
             let bbox = shape.bbox();
             input.items.push(AutoNestItem { ids: vec![o.id], shapes: vec![shape], bbox, kerf_expand });
         } else {
@@ -1135,6 +1136,21 @@ mod tests {
         assert_eq!(p.objects[0].transform, before[0]);
         assert_eq!(p.objects[1].transform, before[1]);
         assert!(p.objects[2].bbox().min.y - p.objects[1].bbox().max.y >= 2.5);
+    }
+
+    #[test]
+    fn auto_nest_does_not_pack_in_holes_of_unselected_cut_parts() {
+        let mut p = Project::default();
+        p.layers.push(Layer::with_mode(0, [0, 0, 0], LayerMode::Line));
+        add_rect(&mut p, 0, 0.0, 0.0, 40.0, 30.0);
+        let ObjKind::Vector(paths) = &mut p.objects[0].kind else { unreachable!() };
+        paths.push(PathData { pts: rect(5.0, 5.0, 30.0, 20.0), closed: true });
+        let small = add_rect(&mut p, 0, 50.0, 0.0, 6.0, 5.0);
+        let input = prepare_auto_nest(&p, &[small], &bed(40.0, 30.0), auto_opts());
+        assert_eq!(input.obstacles[0].rule, FillRule::Solid);
+        let result = auto_nest(&input);
+        assert_eq!(result.unplaced, 1);
+        assert!(result.placements.is_empty());
     }
 
     #[test]
