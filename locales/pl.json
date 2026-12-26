@@ -47,6 +47,9 @@
     "menu.view": "Widok",
     "menu.view.zoom_bed": "Pokaż cały stół roboczy",
     "menu.view.preview_toolpaths": "Podgląd ścieżek narzędzia",
+    "menu.view.canvas_focus": "Tryb skupienia na płótnie (Ctrl+\\)",
+    "menu.view.show_sidebar": "Pokaż panel boczny",
+    "menu.view.show_machine": "Pokaż sterowanie maszyną (Ctrl+Shift+M)",
     "menu.help": "Pomoc",
     "menu.help.language": "Język",
     "menu.help.language_builtin": "Wbudowane",
@@ -853,6 +856,20 @@
     "core.job.name_frame": "ramka",
     "core.job.name_resumed": "zadanie (wznowione)",
     "core.job.disconnected": "Rozłączono",
-    "file.untitled": "bez tytułu"
+    "file.untitled": "bez tytułu",
+    "chrome.focus": "Skupienie",
+    "chrome.focus_tip": "Przełącz minimalistyczny widok z naciskiem na płótno (Ctrl+\\)",
+    "chrome.exit_focus": "Wyjdź ze skupienia",
+    "chrome.panels": "Panele",
+    "chrome.show_panels_tip": "Pokaż Cięcia / Warstwy i sterowanie maszyną",
+    "chrome.hide_sidebar_tip": "Zwiń panel boczny",
+    "chrome.machine_section": "Maszyna",
+    "chrome.toggle_machine_tip": "Zwiń lub rozwiń sterowanie maszyną (Ctrl+Shift+M)",
+    "chrome.mixed_layers": "Różne warstwy",
+    "chrome.layer_color": "Warstwa i kolor",
+    "chrome.layer_settings_tip": "Zmień kolor, tryb, prędkość i moc warstwy dla zaznaczonego obiektu",
+    "chrome.open_layer_settings": "Pełne ustawienia warstwy…",
+    "chrome.duplicate": "Duplikuj (Ctrl+D)",
+    "chrome.weld": "Połącz"
   }
 }

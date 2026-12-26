@@ -47,6 +47,9 @@
     "menu.view": "มุมมอง",
     "menu.view.zoom_bed": "แสดงโต๊ะงานให้พอดีหน้าจอ",
     "menu.view.preview_toolpaths": "ดูตัวอย่างเส้นทางเดินหัวเลเซอร์",
+    "menu.view.canvas_focus": "โหมดโฟกัสพื้นที่วาด (Ctrl+\\)",
+    "menu.view.show_sidebar": "แสดงแถบด้านข้าง",
+    "menu.view.show_machine": "แสดงตัวควบคุมเครื่อง (Ctrl+Shift+M)",
     "menu.help": "วิธีใช้",
     "menu.help.language": "ภาษา",
     "menu.help.language_builtin": "มีในตัว",
@@ -853,6 +856,20 @@
     "core.job.name_frame": "กรอบ",
     "core.job.name_resumed": "งาน (ทำต่อ)",
     "core.job.disconnected": "ตัดการเชื่อมต่อแล้ว",
-    "file.untitled": "ไม่มีชื่อ"
+    "file.untitled": "ไม่มีชื่อ",
+    "chrome.focus": "โฟกัส",
+    "chrome.focus_tip": "สลับโหมดอินเทอร์เฟซแบบมินิมอลที่เน้นพื้นที่วาด (Ctrl+\\)",
+    "chrome.exit_focus": "ออกจากโฟกัส",
+    "chrome.panels": "แผงควบคุม",
+    "chrome.show_panels_tip": "แสดงการตัด / เลเยอร์ และตัวควบคุมเครื่อง",
+    "chrome.hide_sidebar_tip": "ย่อแถบด้านข้าง",
+    "chrome.machine_section": "เครื่อง",
+    "chrome.toggle_machine_tip": "ย่อหรือขยายตัวควบคุมเครื่อง (Ctrl+Shift+M)",
+    "chrome.mixed_layers": "หลายเลเยอร์",
+    "chrome.layer_color": "เลเยอร์และสี",
+    "chrome.layer_settings_tip": "เปลี่ยนสี โหมด ความเร็ว และกำลังของเลเยอร์สำหรับวัตถุที่เลือก",
+    "chrome.open_layer_settings": "การตั้งค่าเลเยอร์ทั้งหมด…",
+    "chrome.duplicate": "ทำซ้ำ (Ctrl+D)",
+    "chrome.weld": "เชื่อม"
   }
 }

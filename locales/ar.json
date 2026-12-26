@@ -47,6 +47,9 @@
     "menu.view": "عرض",
     "menu.view.zoom_bed": "ملاءمة السطح",
     "menu.view.preview_toolpaths": "معاينة المسارات",
+    "menu.view.canvas_focus": "وضع تركيز لوحة الرسم (Ctrl+\\)",
+    "menu.view.show_sidebar": "إظهار الشريط الجانبي",
+    "menu.view.show_machine": "إظهار عناصر تحكم الآلة (Ctrl+Shift+M)",
     "menu.help": "مساعدة",
     "menu.help.language": "اللغة",
     "menu.help.language_builtin": "مدمجة",
@@ -853,6 +856,20 @@
     "core.job.name_frame": "الإطار",
     "core.job.name_resumed": "المهمة (المستأنفة)",
     "core.job.disconnected": "غير متصل",
-    "file.untitled": "بدون عنوان"
+    "file.untitled": "بدون عنوان",
+    "chrome.focus": "تركيز",
+    "chrome.focus_tip": "تبديل الواجهة البسيطة التي تبرز لوحة الرسم (Ctrl+\\)",
+    "chrome.exit_focus": "إنهاء التركيز",
+    "chrome.panels": "اللوحات",
+    "chrome.show_panels_tip": "إظهار القص / الطبقات وعناصر تحكم الآلة",
+    "chrome.hide_sidebar_tip": "طيّ الشريط الجانبي",
+    "chrome.machine_section": "الآلة",
+    "chrome.toggle_machine_tip": "طيّ أو توسيع عناصر تحكم الآلة (Ctrl+Shift+M)",
+    "chrome.mixed_layers": "طبقات متعددة",
+    "chrome.layer_color": "الطبقة واللون",
+    "chrome.layer_settings_tip": "تغيير لون الطبقة والوضع والسرعة والطاقة للعنصر المحدد",
+    "chrome.open_layer_settings": "إعدادات الطبقة الكاملة…",
+    "chrome.duplicate": "تكرار (Ctrl+D)",
+    "chrome.weld": "دمج"
   }
 }

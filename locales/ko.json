@@ -47,6 +47,9 @@
     "menu.view": "보기",
     "menu.view.zoom_bed": "작업대에 화면 맞추기",
     "menu.view.preview_toolpaths": "가공 경로 미리보기",
+    "menu.view.canvas_focus": "캔버스 집중 모드 (Ctrl+\\)",
+    "menu.view.show_sidebar": "사이드바 표시",
+    "menu.view.show_machine": "기계 제어 표시 (Ctrl+Shift+M)",
     "menu.help": "도움말",
     "menu.help.language": "언어",
     "menu.help.language_builtin": "내장",
@@ -853,6 +856,20 @@
     "core.job.name_frame": "프레임",
     "core.job.name_resumed": "작업(재개)",
     "core.job.disconnected": "연결이 끊김",
-    "file.untitled": "제목 없음"
+    "file.untitled": "제목 없음",
+    "chrome.focus": "집중",
+    "chrome.focus_tip": "캔버스 중심 미니멀 UI 전환 (Ctrl+\\)",
+    "chrome.exit_focus": "집중 종료",
+    "chrome.panels": "패널",
+    "chrome.show_panels_tip": "컷 / 레이어 및 기계 제어 표시",
+    "chrome.hide_sidebar_tip": "사이드바 접기",
+    "chrome.machine_section": "기계",
+    "chrome.toggle_machine_tip": "기계 제어 접기 또는 펼치기 (Ctrl+Shift+M)",
+    "chrome.mixed_layers": "혼합 레이어",
+    "chrome.layer_color": "레이어 및 색상",
+    "chrome.layer_settings_tip": "선택한 객체의 레이어 색상, 모드, 속도 및 출력 변경",
+    "chrome.open_layer_settings": "전체 레이어 설정…",
+    "chrome.duplicate": "복제 (Ctrl+D)",
+    "chrome.weld": "병합"
   }
 }

@@ -47,6 +47,9 @@
     "menu.view": "Weergave",
     "menu.view.zoom_bed": "Werkbed in beeld brengen",
     "menu.view.preview_toolpaths": "Voorbeeld van de gereedschapsbanen weergeven",
+    "menu.view.canvas_focus": "Canvasfocus (Ctrl+\\)",
+    "menu.view.show_sidebar": "Zijbalk tonen",
+    "menu.view.show_machine": "Machinebediening tonen (Ctrl+Shift+M)",
     "menu.help": "Hulp",
     "menu.help.language": "Taal",
     "menu.help.language_builtin": "Ingebouwd",
@@ -853,6 +856,20 @@
     "core.job.name_frame": "kader",
     "core.job.name_resumed": "taak (hervat)",
     "core.job.disconnected": "Verbinding verbroken",
-    "file.untitled": "naamloos"
+    "file.untitled": "naamloos",
+    "chrome.focus": "Focus",
+    "chrome.focus_tip": "Schakel minimalistische interface met focus op het canvas (Ctrl+\\)",
+    "chrome.exit_focus": "Focus verlaten",
+    "chrome.panels": "Panelen",
+    "chrome.show_panels_tip": "Toon Snijden / Lagen en machinebediening",
+    "chrome.hide_sidebar_tip": "Zijbalk inklappen",
+    "chrome.machine_section": "Machine",
+    "chrome.toggle_machine_tip": "Machinebediening in- of uitklappen (Ctrl+Shift+M)",
+    "chrome.mixed_layers": "Gemengde lagen",
+    "chrome.layer_color": "Laag & kleur",
+    "chrome.layer_settings_tip": "Wijzig laagkleur, modus, snelheid en vermogen voor het geselecteerde object",
+    "chrome.open_layer_settings": "Alle laaginstellingen…",
+    "chrome.duplicate": "Dupliceren (Ctrl+D)",
+    "chrome.weld": "Samenvoegen"
   }
 }

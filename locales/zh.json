@@ -47,6 +47,9 @@
     "menu.view": "视图",
     "menu.view.zoom_bed": "适应工作台",
     "menu.view.preview_toolpaths": "预览路径",
+    "menu.view.canvas_focus": "画布专注模式 (Ctrl+\\)",
+    "menu.view.show_sidebar": "显示侧边栏",
+    "menu.view.show_machine": "显示设备控制 (Ctrl+Shift+M)",
     "menu.help": "帮助",
     "menu.help.language": "语言",
     "menu.help.language_builtin": "内置",
@@ -853,6 +856,20 @@
     "core.job.name_frame": "边框",
     "core.job.name_resumed": "作业（续作）",
     "core.job.disconnected": "未连接",
-    "file.untitled": "未命名"
+    "file.untitled": "未命名",
+    "chrome.focus": "专注",
+    "chrome.focus_tip": "切换画布优先的极简界面 (Ctrl+\\)",
+    "chrome.exit_focus": "退出专注",
+    "chrome.panels": "面板",
+    "chrome.show_panels_tip": "显示切割 / 图层与设备控制",
+    "chrome.hide_sidebar_tip": "折叠侧边栏",
+    "chrome.machine_section": "设备",
+    "chrome.toggle_machine_tip": "折叠或展开设备控制 (Ctrl+Shift+M)",
+    "chrome.mixed_layers": "多个图层",
+    "chrome.layer_color": "图层与颜色",
+    "chrome.layer_settings_tip": "更改所选对象的图层颜色、模式、速度和功率",
+    "chrome.open_layer_settings": "完整图层设置…",
+    "chrome.duplicate": "复制 (Ctrl+D)",
+    "chrome.weld": "合并"
   }
 }

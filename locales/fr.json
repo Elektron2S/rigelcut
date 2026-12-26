@@ -47,6 +47,9 @@
     "menu.view": "Affichage",
     "menu.view.zoom_bed": "Ajuster au plateau",
     "menu.view.preview_toolpaths": "Aperçu des trajectoires",
+    "menu.view.canvas_focus": "Mode focus canevas (Ctrl+\\)",
+    "menu.view.show_sidebar": "Afficher le panneau latéral",
+    "menu.view.show_machine": "Afficher les commandes machine (Ctrl+Shift+M)",
     "menu.help": "Aide",
     "menu.help.language": "Langue",
     "menu.help.language_builtin": "Intégré",
@@ -853,6 +856,20 @@
     "core.job.name_frame": "cadre",
     "core.job.name_resumed": "travail (repris)",
     "core.job.disconnected": "Déconnecté",
-    "file.untitled": "sans titre"
+    "file.untitled": "sans titre",
+    "chrome.focus": "Focus",
+    "chrome.focus_tip": "Basculer l'interface minimaliste centrée sur le canevas (Ctrl+\\)",
+    "chrome.exit_focus": "Quitter le focus",
+    "chrome.panels": "Panneaux",
+    "chrome.show_panels_tip": "Afficher Découpes / Calques et les commandes machine",
+    "chrome.hide_sidebar_tip": "Réduire le panneau latéral",
+    "chrome.machine_section": "Machine",
+    "chrome.toggle_machine_tip": "Réduire ou développer les commandes machine (Ctrl+Shift+M)",
+    "chrome.mixed_layers": "Calques multiples",
+    "chrome.layer_color": "Calque et couleur",
+    "chrome.layer_settings_tip": "Modifier la couleur, le mode, la vitesse et la puissance du calque sélectionné",
+    "chrome.open_layer_settings": "Tous les paramètres du calque…",
+    "chrome.duplicate": "Dupliquer (Ctrl+D)",
+    "chrome.weld": "Souder"
   }
 }

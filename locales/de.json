@@ -47,6 +47,9 @@
     "menu.view": "Ansicht",
     "menu.view.zoom_bed": "Arbeitsfläche einpassen",
     "menu.view.preview_toolpaths": "Werkzeugbahnen in der Vorschau anzeigen",
+    "menu.view.canvas_focus": "Zeichenflächen-Fokus (Ctrl+\\)",
+    "menu.view.show_sidebar": "Seitenleiste anzeigen",
+    "menu.view.show_machine": "Maschinensteuerung anzeigen (Ctrl+Shift+M)",
     "menu.help": "Hilfe",
     "menu.help.language": "Sprache",
     "menu.help.language_builtin": "Mitgeliefert",
@@ -853,6 +856,20 @@
     "core.job.name_frame": "Rahmen",
     "core.job.name_resumed": "Auftrag (fortgesetzt)",
     "core.job.disconnected": "Getrennt",
-    "file.untitled": "unbenannt"
+    "file.untitled": "unbenannt",
+    "chrome.focus": "Fokus",
+    "chrome.focus_tip": "Minimale Oberfläche mit Fokus auf die Zeichenfläche umschalten (Ctrl+\\)",
+    "chrome.exit_focus": "Fokus beenden",
+    "chrome.panels": "Panels",
+    "chrome.show_panels_tip": "Schnitte / Ebenen und Maschinensteuerung anzeigen",
+    "chrome.hide_sidebar_tip": "Seitenleiste einklappen",
+    "chrome.machine_section": "Maschine",
+    "chrome.toggle_machine_tip": "Maschinensteuerung ein- oder ausklappen (Ctrl+Shift+M)",
+    "chrome.mixed_layers": "Gemischte Ebenen",
+    "chrome.layer_color": "Ebene & Farbe",
+    "chrome.layer_settings_tip": "Ebenenfarbe, Modus, Geschwindigkeit und Leistung für das ausgewählte Objekt ändern",
+    "chrome.open_layer_settings": "Alle Ebeneneinstellungen…",
+    "chrome.duplicate": "Duplizieren (Ctrl+D)",
+    "chrome.weld": "Verschweißen"
   }
 }

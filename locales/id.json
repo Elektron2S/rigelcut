@@ -47,6 +47,9 @@
     "menu.view": "Tampilan",
     "menu.view.zoom_bed": "Paskan tampilan ke meja kerja",
     "menu.view.preview_toolpaths": "Pratinjau lintasan alat",
+    "menu.view.canvas_focus": "Fokus kanvas (Ctrl+\\)",
+    "menu.view.show_sidebar": "Tampilkan bilah samping",
+    "menu.view.show_machine": "Tampilkan kontrol mesin (Ctrl+Shift+M)",
     "menu.help": "Bantuan",
     "menu.help.language": "Bahasa",
     "menu.help.language_builtin": "Bawaan",
@@ -853,6 +856,20 @@
     "core.job.name_frame": "bingkai",
     "core.job.name_resumed": "pekerjaan (dilanjutkan)",
     "core.job.disconnected": "Terputus",
-    "file.untitled": "tanpa judul"
+    "file.untitled": "tanpa judul",
+    "chrome.focus": "Fokus",
+    "chrome.focus_tip": "Alihkan tampilan minimal berfokus kanvas (Ctrl+\\)",
+    "chrome.exit_focus": "Keluar fokus",
+    "chrome.panels": "Panel",
+    "chrome.show_panels_tip": "Tampilkan Potongan / Lapisan dan kontrol mesin",
+    "chrome.hide_sidebar_tip": "Ciutkan bilah samping",
+    "chrome.machine_section": "Mesin",
+    "chrome.toggle_machine_tip": "Ciutkan atau bentangkan kontrol mesin (Ctrl+Shift+M)",
+    "chrome.mixed_layers": "Lapisan campuran",
+    "chrome.layer_color": "Lapisan & warna",
+    "chrome.layer_settings_tip": "Ubah warna, mode, kecepatan, dan daya lapisan untuk objek terpilih",
+    "chrome.open_layer_settings": "Pengaturan lapisan lengkap…",
+    "chrome.duplicate": "Duplikat (Ctrl+D)",
+    "chrome.weld": "Gabung"
   }
 }

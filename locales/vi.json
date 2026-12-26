@@ -47,6 +47,9 @@
     "menu.view": "Xem",
     "menu.view.zoom_bed": "Vừa khung nhìn với bàn máy",
     "menu.view.preview_toolpaths": "Xem trước đường chạy laser",
+    "menu.view.canvas_focus": "Tập trung vùng vẽ (Ctrl+\\)",
+    "menu.view.show_sidebar": "Hiện thanh bên",
+    "menu.view.show_machine": "Hiện điều khiển máy (Ctrl+Shift+M)",
     "menu.help": "Trợ giúp",
     "menu.help.language": "Ngôn ngữ",
     "menu.help.language_builtin": "Tích hợp sẵn",
@@ -853,6 +856,20 @@
     "core.job.name_frame": "khung",
     "core.job.name_resumed": "công việc (tiếp tục)",
     "core.job.disconnected": "Đã ngắt kết nối",
-    "file.untitled": "chưa đặt tên"
+    "file.untitled": "chưa đặt tên",
+    "chrome.focus": "Tập trung",
+    "chrome.focus_tip": "Bật/tắt giao diện tối giản ưu tiên vùng vẽ (Ctrl+\\)",
+    "chrome.exit_focus": "Thoát tập trung",
+    "chrome.panels": "Bảng điều khiển",
+    "chrome.show_panels_tip": "Hiện Cắt / Lớp và điều khiển máy",
+    "chrome.hide_sidebar_tip": "Thu gọn thanh bên",
+    "chrome.machine_section": "Máy",
+    "chrome.toggle_machine_tip": "Thu gọn hoặc mở rộng điều khiển máy (Ctrl+Shift+M)",
+    "chrome.mixed_layers": "Nhiều lớp",
+    "chrome.layer_color": "Lớp & màu",
+    "chrome.layer_settings_tip": "Đổi màu, chế độ, tốc độ và công suất lớp cho đối tượng đang chọn",
+    "chrome.open_layer_settings": "Đầy đủ cài đặt lớp…",
+    "chrome.duplicate": "Nhân bản (Ctrl+D)",
+    "chrome.weld": "Hàn"
   }
 }

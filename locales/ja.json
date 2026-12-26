@@ -47,6 +47,9 @@
     "menu.view": "表示",
     "menu.view.zoom_bed": "ベッド全体を表示",
     "menu.view.preview_toolpaths": "ツールパスをプレビュー",
+    "menu.view.canvas_focus": "キャンバス集中モード (Ctrl+\\)",
+    "menu.view.show_sidebar": "サイドバーを表示",
+    "menu.view.show_machine": "マシン操作を表示 (Ctrl+Shift+M)",
     "menu.help": "ヘルプ",
     "menu.help.language": "言語",
     "menu.help.language_builtin": "標準搭載",
@@ -853,6 +856,20 @@
     "core.job.name_frame": "枠",
     "core.job.name_resumed": "ジョブ（再開）",
     "core.job.disconnected": "未接続",
-    "file.untitled": "無題"
+    "file.untitled": "無題",
+    "chrome.focus": "集中",
+    "chrome.focus_tip": "キャンバス優先のミニマル表示を切り替え (Ctrl+\\)",
+    "chrome.exit_focus": "集中モードを終了",
+    "chrome.panels": "パネル",
+    "chrome.show_panels_tip": "カット / レイヤーとマシン操作を表示",
+    "chrome.hide_sidebar_tip": "サイドバーを折りたたむ",
+    "chrome.machine_section": "マシン",
+    "chrome.toggle_machine_tip": "マシン操作の折りたたみ / 展開 (Ctrl+Shift+M)",
+    "chrome.mixed_layers": "複数レイヤー",
+    "chrome.layer_color": "レイヤーと色",
+    "chrome.layer_settings_tip": "選択中オブジェクトのレイヤー色・モード・速度・出力を変更",
+    "chrome.open_layer_settings": "レイヤーの詳細設定…",
+    "chrome.duplicate": "複製 (Ctrl+D)",
+    "chrome.weld": "結合"
   }
 }

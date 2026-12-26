@@ -47,6 +47,9 @@
     "menu.view": "Вид",
     "menu.view.zoom_bed": "Показать весь рабочий стол",
     "menu.view.preview_toolpaths": "Предпросмотр траекторий",
+    "menu.view.canvas_focus": "Фокус на холсте (Ctrl+\\)",
+    "menu.view.show_sidebar": "Показать боковую панель",
+    "menu.view.show_machine": "Показать управление станком (Ctrl+Shift+M)",
     "menu.help": "Помощь",
     "menu.help.language": "Язык",
     "menu.help.language_builtin": "Встроенные языки",
@@ -853,6 +856,20 @@
     "core.job.name_frame": "рамка",
     "core.job.name_resumed": "задание (возобновлённое)",
     "core.job.disconnected": "Отключено",
-    "file.untitled": "без названия"
+    "file.untitled": "без названия",
+    "chrome.focus": "Фокус",
+    "chrome.focus_tip": "Переключить минималистичный режим с акцентом на холст (Ctrl+\\)",
+    "chrome.exit_focus": "Выйти из фокуса",
+    "chrome.panels": "Панели",
+    "chrome.show_panels_tip": "Показать Резы / Слои и управление станком",
+    "chrome.hide_sidebar_tip": "Свернуть боковую панель",
+    "chrome.machine_section": "Станок",
+    "chrome.toggle_machine_tip": "Свернуть или развернуть управление станком (Ctrl+Shift+M)",
+    "chrome.mixed_layers": "Разные слои",
+    "chrome.layer_color": "Слой и цвет",
+    "chrome.layer_settings_tip": "Изменить цвет, режим, скорость и мощность слоя выбранного объекта",
+    "chrome.open_layer_settings": "Все настройки слоя…",
+    "chrome.duplicate": "Дублировать (Ctrl+D)",
+    "chrome.weld": "Объединить"
   }
 }
