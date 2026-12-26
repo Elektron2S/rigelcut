@@ -414,6 +414,7 @@ mod tests {
             placement: app.job_placement(BBox::empty()).unwrap(),
             gcode: GCODE.into(),
             stats: gcode::Stats { lines: 8, ..Default::default() },
+            segs: Vec::new(),
             warnings: Vec::new(),
             checklist: Vec::new(),
             ticks: Vec::new(),
