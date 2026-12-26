@@ -39,6 +39,7 @@ mod layers_ui;
 mod preview_raster;
 mod probe_ui;
 mod resume_ui;
+mod wizard_ui;
 
 const MAX_RATE: f64 = gcode::EST_MAX_RATE;
 const ACCEL: f64 = gcode::EST_ACCEL;
@@ -218,6 +219,7 @@ impl BoundsPreflight {
 enum JobPurpose {
     /// Start or frame a job after checking its bounds.
     Motion { action: MotionAction, placement: JobPlacement },
+    WizardMotion { action: MotionAction, placement: JobPlacement },
     /// Write the captured project's G-code to a file.
     Export(PathBuf),
     /// Time estimate message after adding a material test.
@@ -227,8 +229,8 @@ enum JobPurpose {
 impl JobPurpose {
     fn label(&self) -> &'static str {
         match self {
-            JobPurpose::Motion { action: MotionAction::Start, .. } => "task.job",
-            JobPurpose::Motion { action: MotionAction::Frame, .. } => "task.frame",
+            JobPurpose::Motion { action: MotionAction::Start, .. } | JobPurpose::WizardMotion { action: MotionAction::Start, .. } => "task.job",
+            JobPurpose::Motion { action: MotionAction::Frame, .. } | JobPurpose::WizardMotion { action: MotionAction::Frame, .. } => "task.frame",
             JobPurpose::Export(_) => "task.export",
             JobPurpose::TestEstimate => "task.estimate",
         }
@@ -340,6 +342,7 @@ pub struct App {
     /// Move a new test to a free spot when its position is already taken.
     test_autoplace: bool,
     setup: Option<probe_ui::Setup>,
+    wizard: Option<wizard_ui::Wizard>,
     align: Option<align_ui::AlignState>,
     arrange: arrange_ui::ArrangeState,
     fill: fill_ui::FillState,
@@ -399,10 +402,12 @@ impl App {
         let ipc_ctx = cc.egui_ctx.clone();
         let ipc_rx = ipc::listen(move || ipc_ctx.request_repaint());
         let (dev, events) = device::spawn(move || ctx.request_repaint());
-        let (settings, settings_error) = match Settings::load() {
-            Ok(s) => (s, None),
+        let (settings, first_run, settings_error) = match Settings::load_default_path() {
+            Ok(Some(s)) => (s, false, None),
+            Ok(None) => (Settings::default(), true, None),
             Err(e) => (
                 Settings::default(),
+                false,
                 Some(i18n::tf("core.settings.load_failed", &[("error", &format!("{e:#}"))])),
             ),
         };
@@ -416,7 +421,11 @@ impl App {
         app.settings_load_failed = settings_load_failed;
         app.ipc = ipc_rx;
         // Enumerating serial ports can take hundreds of ms on Windows: scan in the background.
-        app.port_scan.start(&cc.egui_ctx);
+        if first_run && !settings_load_failed {
+            app.open_wizard();
+        } else {
+            app.port_scan.start(&cc.egui_ctx);
+        }
         let startup_errors: Vec<String> = [settings_error, materials_warning].into_iter().flatten().collect();
         for w in &startup_errors {
             eprintln!("{w}");
@@ -518,6 +527,7 @@ impl App {
             test_clear: false,
             test_autoplace: true,
             setup: None,
+            wizard: None,
             align: None,
             arrange: Default::default(),
             fill: Default::default(),
@@ -1190,7 +1200,7 @@ impl App {
         if let Some(jg) = &self.job_gen {
             let rev = match jg.purpose {
                 JobPurpose::Export(_) => jg.task.rev,
-                JobPurpose::Motion { .. } | JobPurpose::TestEstimate => self.rev,
+                JobPurpose::Motion { .. } | JobPurpose::WizardMotion { .. } | JobPurpose::TestEstimate => self.rev,
             };
             let r = jg.task.poll(rev);
             if !matches!(r, Poll::Pending) {
@@ -1224,6 +1234,10 @@ impl App {
                     }
                     JobPurpose::Motion { action: MotionAction::Frame, .. } =>
                         self.error(i18n::t("msg.changed_frame")),
+                    JobPurpose::WizardMotion { action, .. } => self.error(i18n::t(match action {
+                        MotionAction::Start => "msg.changed_start",
+                        MotionAction::Frame => "msg.changed_frame",
+                    })),
                     JobPurpose::Export(_) | JobPurpose::TestEstimate => {}
                 }
                 return;
@@ -1231,7 +1245,8 @@ impl App {
             Poll::Pending => unreachable!(),
         };
         match purpose {
-            JobPurpose::Motion { action, placement } => self.finish_motion(action, placement, out),
+            JobPurpose::Motion { action, placement } => self.finish_motion(action, placement, out, false),
+            JobPurpose::WizardMotion { action, placement } => self.finish_motion(action, placement, out, true),
             JobPurpose::Export(path) => match std::fs::write(&path, out.gcode) {
                 Ok(()) => {
                     self.info(i18n::tf("msg.wrote", &[("path", &path.display().to_string())]));
@@ -1485,6 +1500,10 @@ impl App {
     }
 
     fn prepare_motion(&mut self, action: MotionAction) {
+        self.prepare_motion_for(action, false);
+    }
+
+    fn prepare_motion_for(&mut self, action: MotionAction, wizard: bool) {
         if !self.machine.can_start_job() {
             self.error(i18n::t(action.not_idle_key()));
             return;
@@ -1501,10 +1520,11 @@ impl App {
             self.error(i18n::t("msg.no_position"));
             return;
         };
-        self.spawn_job_gen(self.project.clone(), JobOptions { offset: placement.offset }, JobPurpose::Motion { action, placement });
+        let purpose = if wizard { JobPurpose::WizardMotion { action, placement } } else { JobPurpose::Motion { action, placement } };
+        self.spawn_job_gen(self.project.clone(), JobOptions { offset: placement.offset }, purpose);
     }
 
-    fn finish_motion(&mut self, action: MotionAction, placement: JobPlacement, out: GenOutput) {
+    fn finish_motion(&mut self, action: MotionAction, placement: JobPlacement, out: GenOutput, wizard: bool) {
         if !self.machine.can_start_job() {
             self.error(i18n::t(action.not_idle_key()));
             return;
@@ -1520,6 +1540,16 @@ impl App {
         let bed = self.bed_bbox();
         let warning = bounds.motion_warning(&bed);
         let warning = warning.as_deref();
+        if wizard {
+            if let Some(warning) = warning {
+                self.error(warning);
+                return;
+            }
+            if !bounds.frame_fits(&bed) {
+                self.error(i18n::t("msg.frame_outside"));
+                return;
+            }
+        }
         match action {
             MotionAction::Start => self.confirm_start(out, placement, warning),
             MotionAction::Frame if !bounds.frame_fits(&bed) => {
@@ -1530,14 +1560,14 @@ impl App {
                     self.push_log(LogKind::Error, warning.into());
                     self.error(warning);
                 }
-                self.send_frame(placement);
+                self.send_frame(placement, wizard);
             }
         }
     }
 
     fn cancel_frame_preflight(&mut self) {
         if let Some(jg) = &self.job_gen
-            && matches!(jg.purpose, JobPurpose::Motion { action: MotionAction::Frame, .. })
+            && matches!(jg.purpose, JobPurpose::Motion { action: MotionAction::Frame, .. } | JobPurpose::WizardMotion { .. })
         {
             jg.task.cancel();
         }
@@ -1602,11 +1632,13 @@ impl App {
         }
     }
 
-    fn send_frame(&mut self, placement: JobPlacement) {
+    fn send_frame(&mut self, placement: JobPlacement, laser_off: bool) {
         let opts = JobOptions { offset: placement.offset };
-        let g = match self.settings.frame_shape {
-            FrameShape::Box => gcode::frame(&placement.design, &self.settings, &opts),
-            FrameShape::Hull => gcode::frame_path(&gcode::frame_outline(&self.project, FrameShape::Hull), &self.settings, &opts),
+        let safe_settings = laser_off.then(|| Settings { frame_power: 0.0, ..self.settings.clone() });
+        let settings = safe_settings.as_ref().unwrap_or(&self.settings);
+        let g = match settings.frame_shape {
+            FrameShape::Box => gcode::frame(&placement.design, settings, &opts),
+            FrameShape::Hull => gcode::frame_path(&gcode::frame_outline(&self.project, FrameShape::Hull), settings, &opts),
         };
         self.start_frame(&g);
     }
@@ -1682,6 +1714,9 @@ impl App {
     /// Pick up a finished background port scan.
     fn poll_ports(&mut self) {
         if let Some(scanned) = self.port_scan.poll() {
+            if let Some(wizard) = &mut self.wizard {
+                wizard.ports_scanned(&scanned);
+            }
             self.ports = crate::portscan::merge_ports(scanned, &self.settings.wifi_hosts, &self.settings.port);
         }
     }
@@ -1715,7 +1750,9 @@ impl App {
             MachineEffect::Connecting { port } => self.push_log(LogKind::Info, i18n::tf("msg.connecting", &[("port", &port)])),
             MachineEffect::Connected { banner, port } => {
                 self.push_log(LogKind::Info, i18n::tf("msg.connected", &[("banner", &banner)]));
-                if port != device::SIMULATOR && self.settings.probe_new_machines && !self.settings.known_machines.contains(&port) {
+                if let Some(wizard) = &mut self.wizard {
+                    wizard.connected(&port, &self.settings);
+                } else if port != device::SIMULATOR && self.settings.probe_new_machines && !self.settings.known_machines.contains(&port) {
                     self.open_setup(false);
                 }
             }
@@ -1725,6 +1762,9 @@ impl App {
                 self.log_job(aborted_job, "disconnected".into());
                 if let Some(st) = &mut self.setup {
                     st.disconnected();
+                }
+                if let Some(wizard) = &mut self.wizard {
+                    wizard.disconnected();
                 }
                 match error {
                     Some(e) => {
@@ -1738,6 +1778,9 @@ impl App {
             MachineEffect::Rehandshaking => {
                 self.cancel_frame_preflight();
                 self.pending_start = None;
+                if let Some(wizard) = &mut self.wizard {
+                    wizard.disconnected();
+                }
             }
             MachineEffect::Log(k, line) => {
                 let line = if matches!(k, LogKind::Info | LogKind::Error) { i18n::core(&line) } else { line };
@@ -1760,6 +1803,9 @@ impl App {
                 self.cancel_frame_preflight();
                 self.log_job(aborted_job, "disconnected".into());
                 self.pending_start = None;
+                if let Some(wizard) = &mut self.wizard {
+                    wizard.disconnected();
+                }
                 let message = i18n::core(message);
                 self.push_log(LogKind::Error, message.clone());
                 self.error(message);
@@ -2135,8 +2181,12 @@ impl App {
                 if ui.button(i18n::t("menu.file.machine_settings")).clicked() {
                     self.show_settings = true;
                 }
-                if ui.add_enabled(self.connected() && self.setup.is_none(), egui::Button::new(i18n::t("menu.file.machine_setup"))).clicked() {
+                if ui.add_enabled(self.connected() && self.setup.is_none() && self.wizard.is_none(), egui::Button::new(i18n::t("menu.file.machine_setup"))).clicked() {
                     self.open_setup(true);
+                }
+                if ui.add_enabled(self.wizard.is_none() && self.setup.is_none(), egui::Button::new(i18n::t("wizard.title"))).clicked() {
+                    self.open_wizard();
+                    ui.close();
                 }
                 if ui.button(i18n::t("menu.file.quit")).clicked() {
                     self.request_quit(ui.ctx());
@@ -3940,6 +3990,7 @@ impl App {
 
     fn windows(&mut self, ctx: &egui::Context, below_menu: Rect) {
         self.alignment_window(ctx, below_menu);
+        self.wizard_window(ctx, below_menu);
         if self.setup.is_some() {
             self.setup_window(ctx);
         }
@@ -3963,7 +4014,7 @@ impl App {
             let mut probe = false;
             let mut save_clicked = false;
             let load_failed = self.settings_load_failed;
-            let can_probe = self.connected() && self.setup.is_none();
+            let can_probe = self.connected() && self.setup.is_none() && self.wizard.is_none();
             machine_settings_window(below_menu).open(&mut open).show(ctx, |ui| {
                 if load_failed {
                     ui.colored_label(
@@ -6000,6 +6051,43 @@ mod tests {
         app.start_job(pending);
         assert!(commands.try_recv().is_err(), "sent stale G-code after IPC changed the design");
         assert!(!app.busy());
+    }
+
+    #[test]
+    fn wizard_preflight_keeps_framing_laser_off_and_cut_behind_confirmation() {
+        let (mut app, commands) = prepared_start(StartFrom::Absolute);
+        app.pending_start = None;
+        app.settings.frame_power = 5.0;
+        app.prepare_motion_for(MotionAction::Start, true);
+        let generation = app.job_gen.take().unwrap();
+        let result = generation.task.wait(app.rev);
+        app.finish_job_gen(generation.purpose, result);
+        assert!(app.pending_start.take().is_some());
+        assert!(commands.try_recv().is_err());
+
+        app.prepare_motion_for(MotionAction::Frame, true);
+        let generation = app.job_gen.take().unwrap();
+        let result = generation.task.wait(app.rev);
+        app.finish_job_gen(generation.purpose, result);
+        let Ok(DevCmd::StartJob { lines, .. }) = commands.try_recv() else { panic!("expected frame command") };
+        assert!(lines.iter().any(|line| line == "M5"));
+        assert!(!lines.iter().any(|line| line.starts_with("M3") || line.starts_with("M4")));
+        assert_eq!(app.settings.frame_power, 5.0);
+    }
+
+    #[test]
+    fn wizard_preflight_rejects_test_motion_outside_the_bed() {
+        let (mut app, commands) = prepared_start(StartFrom::Absolute);
+        app.pending_start = None;
+        app.settings.bed_width = 3.0;
+        for action in [MotionAction::Start, MotionAction::Frame] {
+            app.prepare_motion_for(action, true);
+            let generation = app.job_gen.take().unwrap();
+            let result = generation.task.wait(app.rev);
+            app.finish_job_gen(generation.purpose, result);
+            assert!(app.pending_start.is_none());
+            assert!(commands.try_recv().is_err());
+        }
     }
 
     #[test]

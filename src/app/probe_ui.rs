@@ -68,8 +68,16 @@ impl Setup {
         }
     }
 
-    fn reading(&self) -> bool {
+    pub(super) fn reading(&self) -> bool {
         matches!(self.read, ConfigRead::Waiting(_) | ConfigRead::Reading { .. })
+    }
+
+    pub(super) fn result(&self) -> Option<Result<&MachineConfig, &str>> {
+        match &self.read {
+            ConfigRead::Done => self.cfg.as_ref().map(Ok),
+            ConfigRead::Failed(why) => Some(Err(why)),
+            _ => None,
+        }
     }
 
     /// The link dropped: a probe in progress can't finish.
@@ -77,6 +85,10 @@ impl Setup {
         if self.reading() {
             self.read = ConfigRead::Failed("disconnected".into());
         }
+    }
+
+    pub(super) fn invalidate(&mut self) {
+        self.read = ConfigRead::Failed("disconnected".into());
     }
 
     /// Whether Apply is allowed: anything ticked has to be confirmed first.
@@ -89,7 +101,7 @@ impl Setup {
     }
 
     /// A line from the controller while a probe command is out.
-    fn on_line(&mut self, kind: LogKind, line: &str, dev: &Sender<DevCmd>, settings: &Settings) {
+    pub(super) fn on_line(&mut self, kind: LogKind, line: &str, dev: &Sender<DevCmd>, settings: &Settings) {
         let ConfigRead::Reading { probe, .. } = &mut self.read else { return };
         let step = match kind {
             LogKind::Recv => probe.on_reply(line, false),
@@ -100,7 +112,7 @@ impl Setup {
     }
 
     /// Advance the probe: start it once the controller is idle, move on after a silent stage.
-    fn tick(&mut self, connected: bool, state: Option<&str>, dev: &Sender<DevCmd>, settings: &Settings) {
+    pub(super) fn tick(&mut self, connected: bool, state: Option<&str>, dev: &Sender<DevCmd>, settings: &Settings) {
         let step = match &mut self.read {
             ConfigRead::Waiting(since) => {
                 let idle = state.is_some_and(|s| s.starts_with("Idle") || s.starts_with("Alarm"));
@@ -160,7 +172,9 @@ impl App {
 
     /// Feed a controller line to the probe while the setup dialog is reading.
     pub(super) fn capture_config(&mut self, k: LogKind, line: &str) {
-        if let Some(st) = &mut self.setup {
+        if let Some(st) = self.wizard.as_mut().and_then(|w| w.probe_mut()) {
+            st.on_line(k, line, &self.dev, &self.settings);
+        } else if let Some(st) = &mut self.setup {
             st.on_line(k, line, &self.dev, &self.settings);
         }
     }
@@ -315,7 +329,7 @@ impl App {
 }
 
 /// Warnings and the extra parameters the controller reported (shown, not saved).
-fn controller_notes(ui: &mut egui::Ui, c: &MachineConfig) {
+pub(super) fn controller_notes(ui: &mut egui::Ui, c: &MachineConfig) {
     let warn = Color32::from_rgb(220, 120, 0);
     match c.source {
         Source::FluidNc => {

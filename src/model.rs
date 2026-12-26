@@ -890,6 +890,8 @@ pub struct Settings {
     pub inkscape_cmd: String,
     /// Ports (serial paths / `telnet://` URLs) whose first-connection setup is done.
     pub known_machines: Vec<String>,
+    #[serde(default)]
+    pub setup_completed: bool,
     /// Offer to read the machine parameters from a controller the first time it is connected.
     /// Off after ticking "Don't ask for new machines" in the probe dialog.
     pub probe_new_machines: bool,
@@ -945,6 +947,7 @@ impl Default for Settings {
             wifi_hosts: Vec::new(),
             inkscape_cmd: "inkscape".into(),
             known_machines: Vec::new(),
+            setup_completed: false,
             probe_new_machines: true,
             recent_files: Vec::new(),
             last_open_dir: None,
@@ -1121,12 +1124,13 @@ impl Settings {
         Ok(Some(settings))
     }
 
+    pub fn load_default_path() -> anyhow::Result<Option<Settings>> {
+        Self::path().map_or(Ok(None), |p| Self::load_from(&p))
+    }
+
     /// Load settings from the default config path, or defaults if no file exists.
     pub fn load() -> anyhow::Result<Settings> {
-        let Some(p) = Self::path() else {
-            return Ok(Settings::default());
-        };
-        Ok(Self::load_from(&p)?.unwrap_or_default())
+        Ok(Self::load_default_path()?.unwrap_or_default())
     }
 
     /// Save settings atomically to `path` (same-directory temp file + rename).
@@ -1523,6 +1527,16 @@ mod tests {
         assert_eq!(s.start_from, StartFrom::Absolute);
         assert!(s.known_machines.is_empty());
         assert!(s.probe_new_machines, "files from before the machine probe still offer it");
+    }
+
+    #[test]
+    fn wizard_completion_round_trips_and_defaults_for_old_settings() {
+        let old: Settings = serde_json::from_str(r#"{"bed_width":300}"#).unwrap();
+        assert!(!old.setup_completed);
+        assert!(!Settings::default().setup_completed);
+        let settings = Settings { setup_completed: true, ..old };
+        let saved = serde_json::to_string(&settings).unwrap();
+        assert!(serde_json::from_str::<Settings>(&saved).unwrap().setup_completed);
     }
 
     #[test]
