@@ -458,7 +458,7 @@ impl Object {
         Some(img.clip.as_ref()?.iter().flatten().map(|p| self.transform.apply(*p)))
     }
 
-    fn output_bbox(&self) -> BBox {
+    pub(crate) fn output_bbox(&self) -> BBox {
         let Some(clip) = self.output_image_clip_points() else { return self.bbox() };
         let mut b = BBox::empty();
         for p in clip {
