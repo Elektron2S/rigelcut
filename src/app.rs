@@ -1636,7 +1636,7 @@ impl App {
 
     fn start_frame(&mut self, g: &str) {
         let lines: Vec<String> = g.lines().map(str::to_string).collect();
-        self.machine.begin_job(JobRun::new("Frame", lines.len(), 0.0, None));
+        self.machine.begin_frame(JobRun::new("Frame", lines.len(), 0.0, None));
         let _ = self.dev.send(DevCmd::StartJob { name: "frame".into(), lines });
     }
 
@@ -2556,6 +2556,38 @@ impl App {
         self.finish_layer_edits(id, before_layers, tracker);
     }
 
+    fn stream_hud(&self, ui: &mut egui::Ui) {
+        let Some(hud) = self.machine.stream_telemetry() else { return };
+        egui::Frame::group(ui.style()).show(ui, |ui| {
+            egui::Grid::new("stream_hud").num_columns(2).show(ui, |ui| {
+                ui.label(i18n::t("laser.telemetry.feed"));
+                ui.label(hud.feed.map_or_else(|| "—".into(), |f| i18n::tf("laser.telemetry.feed_value", &[("value", &format!("{f:.0}"))])));
+                ui.end_row();
+                ui.label(i18n::t("laser.telemetry.planner"));
+                if let Some(fill) = hud.planner {
+                    let color = match (fill.starved, fill.used) {
+                        (true, 0) => ui.visuals().error_fg_color,
+                        (true, _) => ui.visuals().warn_fg_color,
+                        _ => ui.visuals().selection.bg_fill,
+                    };
+                    let tip = i18n::t(if fill.starved { "laser.telemetry.planner_low" } else { "laser.telemetry.planner_tip" });
+                    ui.horizontal(|ui| {
+                        let fill_text = RichText::new(format!("{}/{}", fill.used, fill.capacity)).monospace();
+                        ui.label(if fill.starved { fill_text.color(color).strong() } else { fill_text }).on_hover_text(&tip);
+                        ui.add(egui::ProgressBar::new(fill.used as f32 / fill.capacity as f32).desired_width(60.0).desired_height(8.0).corner_radius(0).fill(color))
+                            .on_hover_text(&tip);
+                    });
+                } else {
+                    ui.label("—").on_hover_text(i18n::t("laser.telemetry.planner_unavailable"));
+                }
+                ui.end_row();
+                ui.label(i18n::t("laser.telemetry.eta"));
+                ui.label(hud.eta.map_or_else(|| "—".into(), gcode::fmt_duration)).on_hover_text(i18n::t("laser.telemetry.eta_tip"));
+                ui.end_row();
+            });
+        });
+    }
+
     fn laser_tab(&mut self, ui: &mut egui::Ui) {
         self.poll_search();
         ui.horizontal(|ui| {
@@ -2723,6 +2755,7 @@ impl App {
                 format!("{} {:.0}%", i18n::core(&j.name), f * 100.0)
             };
             ui.add(egui::ProgressBar::new(f).text(text));
+            self.stream_hud(ui);
         }
         if self.machine.can_setup_usb_wifi() {
             egui::CollapsingHeader::new(i18n::t("laser.wifi_setup")).id_salt("wifi_setup").show(ui, |ui| {

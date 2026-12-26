@@ -79,6 +79,8 @@ pub struct Status {
     pub wco: [f64; 3],
     pub feed: f64,
     pub spindle: f64,
+    pub buf_planner: Option<u32>,
+    pub buf_rx: Option<u32>,
     /// Percent complete of a file running from SD (`|SD:12.34,/job.gcode`).
     pub sd_progress: Option<f64>,
     /// The report carries an `SD:` field, i.e. a file job is active on the controller
@@ -121,6 +123,8 @@ pub fn parse_status(line: &str, st: &mut Status) -> bool {
         a
     };
     let mut wpos = None;
+    st.buf_planner = None;
+    st.buf_rx = None;
     st.sd_progress = None;
     st.sd_active = false;
     for p in parts {
@@ -141,6 +145,12 @@ pub fn parse_status(line: &str, st: &mut Status) -> bool {
             st.spindle = it.next().and_then(|x| x.parse().ok()).unwrap_or(0.0);
         } else if let Some(v) = p.strip_prefix("F:") {
             st.feed = v.parse().unwrap_or(0.0);
+        } else if let Some(v) = p.strip_prefix("Bf:")
+            && let Some((planner, rx)) = v.split_once(',')
+            && let (Ok(planner), Ok(rx)) = (planner.parse(), rx.parse())
+        {
+            st.buf_planner = Some(planner);
+            st.buf_rx = Some(rx);
         }
     }
     if let Some(w) = wpos {
@@ -1100,6 +1110,9 @@ axes:
 Laser:
   speed_map: 0=0.000% 1000=100.000%";
 
+const SIM_PLANNER_CAPACITY: usize = 16;
+const SIM_RX_CAPACITY: usize = 128;
+
 /// An in-process fake FluidNC for trying the software without hardware.
 pub struct Simulator {
     out: VecDeque<u8>,
@@ -1257,7 +1270,7 @@ impl Simulator {
                 dt = 0.0;
             }
         }
-        while self.planner.len() < 16 {
+        while self.planner.len() < SIM_PLANNER_CAPACITY {
             let Some(l) = self.pending.pop_front() else { break };
             self.exec_line(&l);
         }
@@ -1295,8 +1308,11 @@ impl Transport for Simulator {
         for &b in data {
             match b {
                 b'?' => {
+                    let planner_avail = SIM_PLANNER_CAPACITY.saturating_sub(self.planner.len());
+                    let pending_bytes = self.pending.iter().map(|line| line.len() + 1).sum::<usize>() + self.line.len();
+                    let rx_avail = SIM_RX_CAPACITY.saturating_sub(pending_bytes);
                     let s = format!(
-                        "<{}|MPos:{:.3},{:.3},0.000|FS:{:.0},{:.0}|WCO:{:.3},{:.3},0.000>",
+                        "<{}|MPos:{:.3},{:.3},0.000|FS:{:.0},{:.0}|WCO:{:.3},{:.3},0.000|Bf:{planner_avail},{rx_avail}>",
                         self.state(),
                         self.pos[0],
                         self.pos[1],
@@ -1457,6 +1473,36 @@ mod tests {
         assert!(parse_status("<Idle|MPos:1.000,2.000,0.000|FS:0,0>", &mut s));
         assert_eq!(s.sd_progress, None);
         assert!(!parse_status("ok", &mut s));
+    }
+
+    #[test]
+    fn status_reports_buffer_availability_only_for_valid_pairs() {
+        let mut s = Status::default();
+        for field in ["Bf:3", "Bf:,4", "Bf:3,", "Bf:-1,4", "Bf:3,4294967296", "Bf:3,4,5", ""] {
+            assert!(parse_status("<Run|Bf:0,128>", &mut s));
+            assert_eq!((s.buf_planner, s.buf_rx), (Some(0), Some(128)));
+            assert!(parse_status(&format!("<Run|{field}>"), &mut s));
+            assert_eq!((s.buf_planner, s.buf_rx), (None, None), "{field}");
+        }
+    }
+
+    #[test]
+    fn simulator_reports_idle_and_occupied_buffers() {
+        fn report(sim: &mut Simulator) -> Status {
+            sim.write_all(b"?").unwrap();
+            let bytes: Vec<u8> = sim.out.drain(..).collect();
+            let mut s = Status::default();
+            assert!(parse_status(std::str::from_utf8(&bytes).unwrap().lines().last().unwrap(), &mut s));
+            s
+        }
+        let mut sim = Simulator::new();
+        let idle = report(&mut sim);
+        assert_eq!((idle.buf_planner, idle.buf_rx), (Some(16), Some(128)));
+
+        sim.write_all(b"!G1 X100 F60\nG1").unwrap();
+        let held = report(&mut sim);
+        assert_eq!(held.state, "Hold:1");
+        assert_eq!((held.buf_planner, held.buf_rx), (Some(15), Some(126)));
     }
 
     #[test]
