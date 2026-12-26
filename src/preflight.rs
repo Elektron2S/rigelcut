@@ -8,6 +8,7 @@ use crate::model::{Layer, LayerMode, ObjKind, Object, Project, Settings};
 #[derive(Debug)]
 pub struct OutOfBounds {
     pub object_id: u64,
+    /// The original workspace box, so the offending object can be highlighted and edited.
     pub bbox: BBox,
 }
 
@@ -26,7 +27,8 @@ pub struct PreflightReport {
 }
 
 impl PreflightReport {
-    pub fn analyze(project: &Project, settings: &Settings) -> Self {
+    /// `shift` is the planned job translation in bed coordinates, or zero for absolute placement.
+    pub fn analyze(project: &Project, settings: &Settings, shift: P) -> Self {
         let mut report = Self::default();
         let bed = BBox {
             min: P::default(),
@@ -46,7 +48,7 @@ impl PreflightReport {
                 if bbox.is_empty() {
                     continue;
                 }
-                if !bed.contains_box(&bbox) {
+                if !bed.contains_box(&bbox.translated(shift)) {
                     report.out_of_bounds.push(OutOfBounds {
                         object_id: object.id,
                         bbox,
@@ -202,7 +204,7 @@ mod tests {
         project
             .objects
             .push(vector(7, 1, Affine::IDENTITY, &[], false));
-        let report = PreflightReport::analyze(&project, &settings);
+        let report = PreflightReport::analyze(&project, &settings, P::default());
         assert_eq!(
             report
                 .out_of_bounds
@@ -289,14 +291,55 @@ mod tests {
             travel_speed: 120.0,
             ..Settings::default()
         };
-        let report = PreflightReport::analyze(&project, &settings);
+        let report = PreflightReport::analyze(&project, &settings, P::default());
         assert_eq!(report.seconds, Some(24.0 + 4.0 + 16.0 + 16.0 + 6.0));
+    }
+
+    #[test]
+    fn flags_a_closed_design_that_lands_outside_the_bed() {
+        use crate::model::{MachineOrigin, StartFrom};
+
+        let settings = Settings {
+            bed_width: 20.0,
+            bed_height: 20.0,
+            start_from: StartFrom::CurrentPosition,
+            machine_origin: MachineOrigin::TopRight,
+            ..Settings::default()
+        };
+        let project = Project {
+            layers: vec![Layer::with_mode(1, [0, 0, 0], LayerMode::Line)],
+            objects: vec![vector(
+                1,
+                1,
+                Affine::IDENTITY,
+                &[(2.0, 2.0), (5.0, 2.0), (5.0, 5.0)],
+                true,
+            )],
+            ..Project::default()
+        };
+        assert!(
+            PreflightReport::analyze(&project, &settings, P::default())
+                .out_of_bounds
+                .is_empty()
+        );
+        let offset = crate::gcode::placement_offset(
+            &project.output_bbox(),
+            settings.start_anchor,
+            P::new(1.0, 18.0),
+            &settings,
+        );
+        let (x, y) = settings.machine_origin.jog_vector(offset.x, offset.y);
+        let shifted = PreflightReport::analyze(&project, &settings, P::new(x, y));
+        assert!(shifted.open_cut_paths.is_empty());
+        assert_eq!(shifted.out_of_bounds.len(), 1);
+        assert_eq!(shifted.out_of_bounds[0].object_id, 1);
+        assert_eq!(shifted.out_of_bounds[0].bbox.max, P::new(5.0, 5.0));
     }
 
     #[test]
     fn empty_and_invalid_output_have_no_duration() {
         let settings = Settings::default();
-        let empty = PreflightReport::analyze(&Project::default(), &settings);
+        let empty = PreflightReport::analyze(&Project::default(), &settings, P::default());
         assert!(
             empty.seconds.is_none()
                 && empty.open_cut_paths.is_empty()
@@ -325,7 +368,7 @@ mod tests {
             ],
             ..Project::default()
         };
-        let report = PreflightReport::analyze(&project, &settings);
+        let report = PreflightReport::analyze(&project, &settings, P::default());
         assert_eq!(report.seconds, None);
         assert_eq!(report.open_cut_paths.len(), 1);
     }
