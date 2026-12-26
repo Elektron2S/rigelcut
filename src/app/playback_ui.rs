@@ -91,7 +91,7 @@ impl App {
         if !self.show_preview
             || self.ready_playback().is_none()
             || self.pending_unsaved.is_some()
-            || ctx.text_edit_focused()
+            || ctx.egui_wants_keyboard_input()
         {
             return;
         }

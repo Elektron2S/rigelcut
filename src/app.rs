@@ -5689,6 +5689,27 @@ mod tests {
         assert!(!app.preview_playing, "an empty preview cannot play");
     }
 
+    #[test]
+    fn canvas_playback_shortcut_leaves_space_for_focused_buttons() {
+        let mut app = playback_app();
+        let ctx = app.egui_ctx.clone();
+        ctx.run_ui(egui::RawInput::default(), |ui| {
+            ui.button(i18n::t("laser.playback_close")).request_focus();
+        }).drop_without_applying_deltas();
+        ctx.run_ui(egui::RawInput {
+            events: vec![egui::Event::Key {
+                key: Key::Space, physical_key: None, pressed: true, repeat: false, modifiers: Modifiers::NONE,
+            }],
+            ..Default::default()
+        }, |ui| {
+            app.playback_shortcut(ui.ctx());
+            if ui.button(i18n::t("laser.playback_close")).clicked() {
+                app.close_playback();
+            }
+        }).drop_without_applying_deltas();
+        assert!(!app.show_preview && !app.preview_playing);
+    }
+
     fn canvas_button_with_modifiers(app: &mut App, pos: Pos2, pressed: bool, modifiers: Modifiers) {
         canvas_frame_with_modifiers(app, vec![
             egui::Event::PointerMoved(pos),
