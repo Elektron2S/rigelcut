@@ -1,6 +1,6 @@
 use std::fs;
 use std::io::{self, Read};
-use std::net::{IpAddr, SocketAddr, ToSocketAddrs};
+use std::net::{IpAddr, Ipv4Addr, SocketAddr, ToSocketAddrs};
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::sync::mpsc::Receiver;
@@ -71,6 +71,9 @@ fn is_global_ip(ip: IpAddr) -> bool {
                 return is_global_ip(ip.into());
             }
             match ip.segments() {
+                [0x0064, 0xff9b, 0, 0, 0, 0, hi, lo] => {
+                    is_global_ip(Ipv4Addr::from((u32::from(hi) << 16) | u32::from(lo)).into())
+                }
                 // Globally reachable assignments within the IETF protocol block.
                 [0x2001, 1, 0, 0, 0, 0, 0, 1..=3]
                 | [0x2001, 3, ..]
@@ -422,6 +425,13 @@ mod tests {
                 Err(DOWNLOAD_FAILED)
             );
         }
+    }
+
+    #[test]
+    fn well_known_nat64_prefix_requires_a_public_ipv4_address() {
+        assert!(is_global_ip("64:ff9b::93.184.216.34".parse().unwrap()));
+        assert!(!is_global_ip("64:ff9b::127.0.0.1".parse().unwrap()));
+        assert!(!is_global_ip("64:ff9b::10.0.0.1".parse().unwrap()));
     }
 
     fn public_address(port: u16) -> SocketAddr {
