@@ -8,6 +8,9 @@ use std::fmt::{self, Write as _};
 use crate::geom::{convex_hull, offset_polygon, point_in_polygon, segments_touch, signed_area, BBox, P};
 use crate::model::{Dither, FrameShape, Layer, LayerMode, LeadKind, MachineOrigin, ObjKind, Object, PathData, Project, Seam, Settings, StartAnchor};
 
+#[path = "path_opt.rs"]
+mod path_opt;
+
 /// Max rate (mm/min) and acceleration (mm/s²) the time estimate assumes; also used to
 /// decide when a rapid jump over a blank gap pays off.
 pub const EST_MAX_RATE: f64 = 18000.0;
@@ -472,7 +475,7 @@ fn emit_lines(
     let keep_clear = if leads { overcut + layer.tab_width.max(0.0) } else { 0.0 };
     let obstacles: Vec<(BBox, Vec<P>)> = if lead_in > 0.0 && leads { paths.iter().map(|p| (BBox::of_points(&p.pts), p.pts.clone())).collect() } else { Vec::new() };
     let n = paths.len().max(1) as f32;
-    let Some(ordered) = order_contained_paths(paths, contains, start, fixed_seam, poll) else {
+    let Some(ordered) = order_contained_paths(paths, contains, start, fixed_seam, layer.speed, poll) else {
         return false;
     };
     let s = e.power_s(layer.power);
@@ -1297,8 +1300,8 @@ fn open_ends(path: &PathData) -> [P; 2] {
 
 /// For a fixed row order, keep the cheapest way to enter each stroke from
 /// either endpoint; trace back the winning directions from the final stroke.
-fn stroke_directions(row: &[usize], paths: &[Option<PathData>], start: P) -> Vec<usize> {
-    let ends = |i: usize| open_ends(paths[i].as_ref().unwrap());
+fn stroke_directions(row: &[usize], paths: &[PathData], start: P) -> Vec<usize> {
+    let ends = |i: usize| open_ends(&paths[i]);
     let mut previous = ends(row[0]);
     let mut cost = previous.map(|p| p.dist(start));
     let mut parents = Vec::with_capacity(row.len() - 1);
@@ -1331,36 +1334,47 @@ fn contour_len(pts: &[P]) -> usize {
     pts.len() - usize::from(pts[0].dist2(*pts.last().unwrap()) < 1e-18)
 }
 
-fn nearest_contour_seam(pts: &[P], from: P, mut best: f64) -> Option<(ContourSeam, f64)> {
+fn project_contour_seam(pts: &[P], i: usize, next: usize, from: P) -> (ContourSeam, P) {
     // Avoid sliver moves at the output's 0.001 mm precision.
     const SNAP2: f64 = 1e-6;
+    let (a, b) = (pts[i], pts[next]);
+    let (dx, dy) = (b.x - a.x, b.y - a.y);
+    let len2 = dx * dx + dy * dy;
+    let t = if len2 > 0.0 {
+        (((from.x - a.x) * dx + (from.y - a.y) * dy) / len2).clamp(0.0, 1.0)
+    } else {
+        0.0
+    };
+    if t <= 0.5 && t * t * len2 <= SNAP2 {
+        (ContourSeam::Vertex(i), a)
+    } else if (1.0 - t).powi(2) * len2 <= SNAP2 {
+        (ContourSeam::Vertex(next), b)
+    } else {
+        let point = P::new(a.x + t * dx, a.y + t * dy);
+        (ContourSeam::Split { next, point }, point)
+    }
+}
+
+fn nearest_contour_seam(
+    pts: &[P],
+    from: P,
+    mut best: f64,
+    poll: &mut impl FnMut() -> bool,
+) -> Option<Option<(ContourSeam, f64)>> {
     let n = contour_len(pts);
     let mut winner = None;
     for i in 0..n {
-        let next = (i + 1) % n;
-        let (a, b) = (pts[i], pts[next]);
-        let (dx, dy) = (b.x - a.x, b.y - a.y);
-        let len2 = dx * dx + dy * dy;
-        let t = if len2 > 0.0 {
-            (((from.x - a.x) * dx + (from.y - a.y) * dy) / len2).clamp(0.0, 1.0)
-        } else {
-            0.0
-        };
-        let (seam, point) = if t <= 0.5 && t * t * len2 <= SNAP2 {
-            (ContourSeam::Vertex(i), a)
-        } else if (1.0 - t).powi(2) * len2 <= SNAP2 {
-            (ContourSeam::Vertex(next), b)
-        } else {
-            let point = P::new(a.x + t * dx, a.y + t * dy);
-            (ContourSeam::Split { next, point }, point)
-        };
+        if i != 0 && i.is_multiple_of(256) && !poll() {
+            return None;
+        }
+        let (seam, point) = project_contour_seam(pts, i, (i + 1) % n, from);
         let d = point.dist2(from);
         if d < best {
             best = d;
             winner = Some((seam, d));
         }
     }
-    winner
+    Some(winner)
 }
 
 fn place_contour_seam(pts: &mut Vec<P>, seam: ContourSeam) {
@@ -1379,27 +1393,38 @@ fn place_contour_seam(pts: &mut Vec<P>, seam: ContourSeam) {
     pts.push(pts[0]);
 }
 
-enum PathEntry {
+enum GreedyEntry {
     Open(bool),
     Closed(ContourSeam),
     Group(bool),
 }
 
-/// Order paths: inner shapes before the shapes containing them, otherwise
-/// nearest-neighbour. Regular stroke rows travel as a unit. Closed paths may
-/// start anywhere on their outline; open ones may reverse.
-/// Each output path comes with its index in the input. `fixed_seam` = closed
-/// paths keep their first point as the start (the seam was chosen already).
+/// Route inner paths before their containers, refining an initial nearest-neighbour tour.
 fn order_contained_paths(
     paths: Vec<PathData>,
     mut contains: Vec<Vec<usize>>,
     start: P,
     fixed_seam: bool,
+    feed: f64,
     mut poll: impl FnMut() -> bool,
 ) -> Option<Vec<(usize, PathData)>> {
-    let n = paths.len();
     contains.iter_mut().for_each(|c| c.sort_unstable());
-    let groups = regular_stroke_groups(&paths, &contains, &mut poll)?;
+    let mut units = greedy_tour(&paths, &contains, start, fixed_seam, &mut poll)?;
+    path_opt::refine(&paths, &contains, &mut units, start, fixed_seam, feed, &mut poll)?;
+    Some(finish_tour(paths, units))
+}
+
+fn greedy_tour(
+    paths: &[PathData],
+    contains: &[Vec<usize>],
+    start: P,
+    fixed_seam: bool,
+    poll: &mut impl FnMut() -> bool,
+) -> Option<Vec<Vec<path_opt::Entry>>> {
+    use path_opt::{Choice, Entry};
+
+    let n = paths.len();
+    let groups = regular_stroke_groups(paths, contains, poll)?;
     let mut member = vec![false; n];
     let mut group_at = vec![None; n];
     for (group, row) in groups.iter().enumerate() {
@@ -1425,25 +1450,28 @@ fn order_contained_paths(
     }
     let mut done = vec![false; n];
     let mut out = Vec::with_capacity(n);
+    let mut finished = 0;
     let mut pos = start;
-    let mut paths: Vec<Option<PathData>> = paths.into_iter().map(Some).collect();
-    while out.len() < n {
+    while finished < n {
         if !poll() {
             return None;
         }
-        let mut best: Option<(usize, PathEntry, f64)> = None;
+        let mut best: Option<(usize, GreedyEntry, f64)> = None;
         for i in 0..n {
+            if i != 0 && i.is_multiple_of(256) && !poll() {
+                return None;
+            }
             if done[i] || blockers[i] > 0 || (member[i] && group_at[i].is_none()) {
                 continue;
             }
-            let p = paths[i].as_ref().unwrap();
+            let p = &paths[i];
             if let Some(group) = group_at[i] {
                 let row = &groups[group];
                 for (reverse, j) in [(false, row[0]), (true, *row.last().unwrap())] {
-                    let [a, b] = open_ends(paths[j].as_ref().unwrap());
+                    let [a, b] = open_ends(&paths[j]);
                     let d = a.dist2(pos).min(b.dist2(pos));
                     if best.as_ref().is_none_or(|b| d < b.2) {
-                        best = Some((i, PathEntry::Group(reverse), d));
+                        best = Some((i, GreedyEntry::Group(reverse), d));
                     }
                 }
             } else if let Some(bbox) = bounds[i] {
@@ -1451,72 +1479,74 @@ fn order_contained_paths(
                 let dx = (bbox.min.x - pos.x).max(pos.x - bbox.max.x).max(0.0);
                 let dy = (bbox.min.y - pos.y).max(pos.y - bbox.max.y).max(0.0);
                 if dx * dx + dy * dy < limit
-                    && let Some((seam, d)) = nearest_contour_seam(&p.pts, pos, limit)
+                    && let Some((seam, d)) = nearest_contour_seam(&p.pts, pos, limit, poll)?
                 {
-                    best = Some((i, PathEntry::Closed(seam), d));
+                    best = Some((i, GreedyEntry::Closed(seam), d));
                 }
             } else if p.closed {
                 let d = p.pts[0].dist2(pos);
                 if best.as_ref().is_none_or(|b| d < b.2) {
-                    best = Some((i, PathEntry::Closed(ContourSeam::Vertex(0)), d));
+                    best = Some((i, GreedyEntry::Closed(ContourSeam::Vertex(0)), d));
                 }
             } else {
                 let [a, b] = open_ends(p);
                 let (d0, d1) = (a.dist2(pos), b.dist2(pos));
                 let d = d0.min(d1);
                 if best.as_ref().is_none_or(|b| d < b.2) {
-                    best = Some((i, PathEntry::Open(d1 < d0), d));
+                    best = Some((i, GreedyEntry::Open(d1 < d0), d));
                 }
             }
         }
         let Some((i, entry, _)) = best else {
-            // cycle (shouldn't happen); flush the rest in order
-            for (i, p) in paths.iter_mut().enumerate() {
-                if !done[i] {
-                    out.push((i, p.take().unwrap()));
-                }
-            }
-            break;
+            // A containment cycle cannot be routed without breaking precedence.
+            return None;
         };
         let start = pos;
-        let mut append = |i, p: PathData| {
+        let mut append = |i, choice| {
             done[i] = true;
+            finished += 1;
             for &j in &contains[i] {
                 blockers[j] -= 1;
             }
-            pos = *p.pts.last().unwrap();
-            out.push((i, p));
+            let entry = Entry::new(i, &paths[i], choice);
+            pos = entry.exit();
+            entry
         };
-        match entry {
-            PathEntry::Group(reverse) => {
+        out.push(match entry {
+            GreedyEntry::Group(reverse) => {
                 let mut row = groups[group_at[i].unwrap()].clone();
                 if reverse {
                     row.reverse();
                 }
-                let directions = stroke_directions(&row, &paths, start);
-                for (j, end) in row.into_iter().zip(directions) {
-                    let mut p = paths[j].take().unwrap();
-                    if end == 1 {
-                        p.pts.reverse();
-                    }
-                    append(j, p);
-                }
+                let directions = stroke_directions(&row, paths, start);
+                row.into_iter()
+                    .zip(directions)
+                    .map(|(j, end)| append(j, Choice::Open(end == 1)))
+                    .collect()
             }
-            PathEntry::Open(reverse) => {
-                let mut p = paths[i].take().unwrap();
-                if reverse {
-                    p.pts.reverse();
-                }
-                append(i, p);
-            }
-            PathEntry::Closed(seam) => {
-                let mut p = paths[i].take().unwrap();
-                place_contour_seam(&mut p.pts, seam);
-                append(i, p);
-            }
-        }
+            GreedyEntry::Open(reverse) => vec![append(i, Choice::Open(reverse))],
+            GreedyEntry::Closed(seam) => vec![append(i, Choice::Closed(seam))],
+        });
     }
     Some(out)
+}
+
+fn finish_tour(paths: Vec<PathData>, units: Vec<Vec<path_opt::Entry>>) -> Vec<(usize, PathData)> {
+    let mut paths: Vec<_> = paths.into_iter().map(Some).collect();
+    units
+        .into_iter()
+        .flatten()
+        .map(|entry| {
+            let i = entry.index;
+            let mut path = paths[i].take().unwrap();
+            match entry.choice {
+                path_opt::Choice::Open(true) => path.pts.reverse(),
+                path_opt::Choice::Open(false) => {}
+                path_opt::Choice::Closed(seam) => place_contour_seam(&mut path.pts, seam),
+            }
+            (i, path)
+        })
+        .collect()
 }
 
 // ---------------------------------------------------------------- Fill mode
@@ -2478,7 +2508,7 @@ mod tests {
 
     fn order_paths(paths: Vec<PathData>, start: P, fixed_seam: bool) -> Vec<(usize, PathData)> {
         let contains = containers(&paths);
-        order_contained_paths(paths, contains, start, fixed_seam, || true).unwrap()
+        order_contained_paths(paths, contains, start, fixed_seam, Layer::default().speed, || true).unwrap()
     }
     fn square(x: f64, y: f64, s: f64) -> PathData {
         PathData {
