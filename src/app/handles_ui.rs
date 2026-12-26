@@ -103,8 +103,8 @@ impl App {
                     p.y = w.y + d;
                 }
                 *snapped = [dx.map(|_| p.x), dy.map(|_| p.y)];
-                let fx = active[0].then(|| (p.x - anchor.x) / span.0);
-                let fy = active[1].then(|| (p.y - anchor.y) / span.1);
+                let fx = active[0].then_some((p.x - anchor.x) / span.0);
+                let fy = active[1].then_some((p.y - anchor.y) / span.1);
                 let (sx, sy) = if self.lock_ratio != modifiers.shift {
                     // A snapped axis decides the common factor, so it stays on its guide.
                     let lead = match (dx, dy) {
