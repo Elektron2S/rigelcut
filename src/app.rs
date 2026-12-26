@@ -413,6 +413,8 @@ impl App {
         }
         let (materials, materials_warning) = MaterialStore::load();
         let mut app = Self::with_device(cc.egui_ctx.clone(), settings, materials, dev, events);
+        app.resume.checkpoint_path = crate::resume::JobCheckpoint::default_path();
+        app.resume.load_checkpoint();
         app.settings_load_failed = settings_load_failed;
         app.ipc = ipc_rx;
         // Enumerating serial ports can take hundreds of ms on Windows: scan in the background.
@@ -1578,7 +1580,8 @@ impl App {
             return;
         }
         let sd = self.over_wifi() && self.settings.sd_upload;
-        self.resume.started(&p.gcode, sd);
+        self.resume.started(&p.gcode, sd, self.machine.conn_port(), self.machine.status());
+        self.log_checkpoint_warning();
         if sd {
             self.machine.begin_sd_job(JobRun::new("SD job", 1000, p.stats.seconds, Some(self.job_log_start(p.stats.seconds))));
             let _ = self.dev.send(DevCmd::UploadAndRun { name: "rigelcut.gcode".into(), gcode: p.gcode, http_port: self.settings.http_port });
@@ -1690,8 +1693,14 @@ impl App {
         loop {
             let effect = match self.events.try_recv() {
                 Ok(ev) => {
-                    if let DevEvent::Log(k, line) = &ev {
-                        self.capture_config(*k, line);
+                    match &ev {
+                        DevEvent::Log(k, line) => self.capture_config(*k, line),
+                        DevEvent::Progress { done, .. } => self.resume.checkpoint_progress(Some(*done), None, false),
+                        DevEvent::Status(status) => {
+                            let hold = status.state.starts_with("Hold") && self.machine.state_str() != Some(status.state.as_str());
+                            self.resume.checkpoint_progress(status.stream_acked, Some(status), hold);
+                        }
+                        _ => {}
                     }
                     self.machine.apply_event(ev)
                 }
@@ -1706,6 +1715,7 @@ impl App {
             };
             self.apply_machine_effect(effect);
         }
+        self.log_checkpoint_warning();
     }
 
     /// React in the GUI to a connection / job transition reported by [`MachineState`].
@@ -1714,6 +1724,7 @@ impl App {
             MachineEffect::None => {}
             MachineEffect::Connecting { port } => self.push_log(LogKind::Info, i18n::tf("msg.connecting", &[("port", &port)])),
             MachineEffect::Connected { banner, port } => {
+                self.resume.on_connected();
                 self.push_log(LogKind::Info, i18n::tf("msg.connected", &[("banner", &banner)]));
                 if port != device::SIMULATOR && self.settings.probe_new_machines && !self.settings.known_machines.contains(&port) {
                     self.open_setup(false);
@@ -1722,6 +1733,10 @@ impl App {
             MachineEffect::Disconnected { error, aborted_job } => {
                 self.cancel_frame_preflight();
                 self.pending_start = None;
+                if let Some(job) = &aborted_job {
+                    let reason = if error.is_some() { "connection lost" } else { "Disconnected" };
+                    self.resume.finished(&job.name, false, job.done, reason);
+                }
                 self.log_job(aborted_job, "disconnected".into());
                 if let Some(st) = &mut self.setup {
                     st.disconnected();
@@ -1744,7 +1759,7 @@ impl App {
                 self.push_log(k, line)
             }
             MachineEffect::JobFinished(done) => {
-                self.resume.finished(&done.name, done.ok, done.acked, &done.raw_msg, done.last_pos);
+                self.resume.finished(&done.name, done.ok, done.acked, &done.raw_msg);
                 self.log_job(done.job, done.log_result);
                 let message = if done.ok {
                     i18n::core(&done.message)
@@ -1758,6 +1773,9 @@ impl App {
             }
             MachineEffect::WorkerStopped { message, aborted_job } => {
                 self.cancel_frame_preflight();
+                if let Some(job) = &aborted_job {
+                    self.resume.finished(&job.name, false, job.done, "connection worker crashed");
+                }
                 self.log_job(aborted_job, "disconnected".into());
                 self.pending_start = None;
                 let message = i18n::core(message);
@@ -4384,17 +4402,37 @@ fn material_test_window(below_menu: Rect) -> egui::Window<'static> {
         .vscroll(true)
 }
 
-fn finish_job_on_exit(job: Option<JobRun>, events: &Receiver<DevEvent>, job_log_path: Option<&Path>, dev: &Sender<DevCmd>) {
-    let mut result = "disconnected".to_string();
+struct ExitJob {
+    name: String,
+    acked: usize,
+    status: Option<device::Status>,
+    ok: bool,
+    message: String,
+}
+
+fn finish_job_on_exit(job: Option<JobRun>, events: &Receiver<DevEvent>, job_log_path: Option<&Path>, dev: &Sender<DevCmd>) -> Option<ExitJob> {
+    let mut acked = job.as_ref().map_or(0, |j| j.done);
+    let mut status = None;
+    let mut completion = None;
     while let Ok(ev) = events.try_recv() {
-        if let DevEvent::JobFinished { ok, msg } = ev {
-            result = joblog::map_result(ok, &msg);
+        match ev {
+            DevEvent::Progress { done, .. } => acked = acked.max(done),
+            DevEvent::Status(report) => {
+                acked = acked.max(report.stream_acked.unwrap_or(0));
+                status = Some(report);
+            }
+            DevEvent::JobFinished { ok, msg } => completion = Some((ok, msg)),
+            _ => {}
         }
     }
-    if let (Some(JobRun { log: Some(l), .. }), Some(path)) = (job, job_log_path) {
+    let _ = dev.send(DevCmd::Disconnect);
+    let JobRun { name, log, .. } = job?;
+    let (ok, message) = completion.unwrap_or_else(|| (false, "Disconnected".into()));
+    if let (Some(l), Some(path)) = (log, job_log_path) {
+        let result = joblog::map_result(ok, &message);
         let _ = joblog::append(path, &l.finish(std::time::SystemTime::now(), result));
     }
-    let _ = dev.send(DevCmd::Disconnect);
+    Some(ExitJob { name, acked, status, ok, message })
 }
 
 impl eframe::App for App {
@@ -4484,7 +4522,11 @@ impl eframe::App for App {
     fn on_exit(&mut self) {
         self.poll_device();
         let job = self.machine.take_job();
-        finish_job_on_exit(job, &self.events, self.job_log_path.as_deref(), &self.dev);
+        if let Some(exit) = finish_job_on_exit(job, &self.events, self.job_log_path.as_deref(), &self.dev) {
+            self.resume.checkpoint_progress(None, exit.status.as_ref(), false);
+            self.resume.finished(&exit.name, exit.ok, exit.acked, &exit.message);
+            self.log_checkpoint_warning();
+        }
         self.save_settings();
     }
 }

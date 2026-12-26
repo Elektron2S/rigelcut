@@ -19,6 +19,10 @@
 //! Line numbers here are 0-based indices into `gcode.lines()`; the UI shows them 1-based.
 
 use std::fmt::Write as _;
+use std::io;
+use std::path::{Path, PathBuf};
+
+use serde::{Deserialize, Serialize};
 
 pub use crate::gcode_parse::{LayerMark, ModalState, Motion, ParsedProgram, Spindle};
 use crate::geom::P;
@@ -30,6 +34,87 @@ pub const PLANNER_MARGIN: usize = 32;
 pub const POS_MARGIN: usize = 2;
 /// How far back from the last acknowledged line to look for the stop position.
 const POS_WINDOW: usize = 128;
+
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+pub struct JobCheckpoint {
+    pub version: u32,
+    #[serde(default, skip_serializing)]
+    pub gcode: String,
+    pub last_acked_line: Option<usize>,
+    pub acked_count: usize,
+    pub floor: usize,
+    pub wpos: Option<[f64; 2]>,
+    pub mpos: Option<[f64; 3]>,
+    pub port: String,
+    pub reason: Option<String>,
+    pub updated_at_secs: u64,
+}
+
+impl JobCheckpoint {
+    pub const VERSION: u32 = 2;
+
+    pub fn default_path() -> Option<PathBuf> {
+        crate::model::config_path("resume_checkpoint.json")
+    }
+
+    fn gcode_path(path: &Path) -> PathBuf {
+        path.with_extension("gcode")
+    }
+
+    /// Install the program before publishing progress for a new stream.
+    pub fn save_gcode_to(&self, path: &Path) -> io::Result<()> {
+        // Never pair stale progress with a different program, even if interrupted here.
+        Self::remove_if_exists(path)?;
+        crate::model::write_atomic(&Self::gcode_path(path), self.gcode.as_bytes())
+    }
+
+    /// Publish progress for the previously saved program.
+    pub fn save_to(&self, path: &Path) -> io::Result<()> {
+        let json = serde_json::to_vec(self).map_err(|e| io::Error::new(io::ErrorKind::InvalidData, e))?;
+        crate::model::write_atomic(path, &json)
+    }
+
+    pub fn load_from(path: &Path) -> io::Result<Option<Self>> {
+        let json = match std::fs::read(path) {
+            Ok(json) => json,
+            Err(e) if e.kind() == io::ErrorKind::NotFound => return Ok(None),
+            Err(e) => return Err(e),
+        };
+        let mut checkpoint: Self = serde_json::from_slice(&json).map_err(|e| io::Error::new(io::ErrorKind::InvalidData, e))?;
+        match checkpoint.version {
+            1 => {}
+            Self::VERSION => {
+                checkpoint.gcode = std::fs::read_to_string(Self::gcode_path(path)).map_err(|err| {
+                    if err.kind() == io::ErrorKind::NotFound {
+                        io::Error::new(io::ErrorKind::InvalidData, "missing resume checkpoint G-code")
+                    } else {
+                        err
+                    }
+                })?;
+            }
+            _ => return Err(io::Error::new(io::ErrorKind::InvalidData, "unsupported resume checkpoint version")),
+        }
+        let len = checkpoint.gcode.lines().count();
+        if checkpoint.floor >= len.max(1)
+            || checkpoint.last_acked_line.is_some_and(|line| line >= len || line < checkpoint.floor)
+        {
+            return Err(io::Error::new(io::ErrorKind::InvalidData, "invalid resume checkpoint line"));
+        }
+        Ok(Some(checkpoint))
+    }
+
+    pub fn clear_at(path: &Path) -> io::Result<()> {
+        Self::remove_if_exists(path)?;
+        Self::remove_if_exists(&Self::gcode_path(path))
+    }
+
+    fn remove_if_exists(path: &Path) -> io::Result<()> {
+        match std::fs::remove_file(path) {
+            Err(e) if e.kind() == io::ErrorKind::NotFound => Ok(()),
+            result => result,
+        }
+    }
+}
 
 fn fmt(v: f64) -> String {
     let mut s = format!("{v:.3}");
@@ -50,6 +135,20 @@ pub struct ResumeProgram {
     pub from: usize,
     /// Lines before `from`'s line in `gcode` (header + modal restore + reposition).
     pub preamble: usize,
+    /// Generated spindle command inserted among the original lines.
+    pub spindle_line: Option<usize>,
+}
+
+impl ResumeProgram {
+    /// Map acknowledgments in the rebuilt program back to the original G-code.
+    pub fn last_original_acked_line(&self, run: &Program, acked: usize) -> Option<usize> {
+        let mut line = run.last_acked_line(acked)?;
+        if self.spindle_line == Some(line) {
+            line = run.last_acked_line(acked - 1)?;
+        }
+        let offset = line.checked_sub(self.preamble)?;
+        Some(self.from + offset - usize::from(self.spindle_line.is_some_and(|s| line > s)))
+    }
 }
 
 pub struct Program {
@@ -203,12 +302,14 @@ impl Program {
         // with that move, never while stationary).
         let mut patched = false;
         let mut motion = m.motion;
-        for (raw, parsed) in self.parsed.raw_lines()[from..].iter().zip(&self.parsed.lines()[from..]) {
+        let mut spindle_line = None;
+        for (offset, (raw, parsed)) in self.parsed.raw_lines()[from..].iter().zip(&self.parsed.lines()[from..]).enumerate() {
             if parsed.spindle.is_some() {
                 spindle = None; // the job sets it itself from here
             }
             let eff = parsed.effective_motion(motion);
             if spindle.is_some() && eff.is_some_and(Motion::is_cutting) {
+                spindle_line = Some(preamble + offset);
                 push(&mut out, spindle.take().unwrap());
             }
             if !patched {
@@ -241,7 +342,7 @@ impl Program {
             }
             push(&mut out, raw);
         }
-        Ok(ResumeProgram { gcode: out, from, preamble })
+        Ok(ResumeProgram { gcode: out, from, preamble, spindle_line })
     }
 }
 
@@ -259,6 +360,78 @@ mod tests {
     use crate::gcode::{generate, JobOptions};
     use crate::geom::Affine;
     use crate::model::{Layer, LayerMode, ObjKind, Object, PathData, Project, Settings};
+
+    #[test]
+    fn checkpoint_disk_round_trip_and_corrupt_file() {
+        let dir = std::env::temp_dir().join(format!("rigelcut-checkpoint-{}", std::process::id()));
+        let path = dir.join("resume_checkpoint.json");
+        assert_eq!(JobCheckpoint::load_from(&path).unwrap(), None);
+        let mut checkpoint = JobCheckpoint {
+            version: JobCheckpoint::VERSION,
+            gcode: "; demo\nG0 X1 Y2\n".into(),
+            last_acked_line: Some(1),
+            acked_count: 1,
+            floor: 0,
+            wpos: Some([1.25, 2.5]),
+            mpos: Some([3.25, 6.5, 0.0]),
+            port: "telnet://test-controller".into(),
+            reason: None,
+            updated_at_secs: 10,
+        };
+        checkpoint.save_gcode_to(&path).unwrap();
+        assert_eq!(JobCheckpoint::load_from(&path).unwrap(), None);
+        checkpoint.save_to(&path).unwrap();
+        assert_eq!(JobCheckpoint::load_from(&path).unwrap(), Some(checkpoint.clone()));
+        checkpoint.reason = Some("Disconnected".into());
+        checkpoint.save_to(&path).unwrap();
+        assert_eq!(JobCheckpoint::load_from(&path).unwrap(), Some(checkpoint.clone()));
+        let metadata: serde_json::Value = serde_json::from_slice(&std::fs::read(&path).unwrap()).unwrap();
+        assert!(metadata.get("gcode").is_none());
+        let gcode_path = JobCheckpoint::gcode_path(&path);
+        assert_eq!(std::fs::read_to_string(&gcode_path).unwrap(), checkpoint.gcode);
+        assert_eq!(std::fs::read_dir(&dir).unwrap().count(), 2);
+
+        std::fs::remove_file(&gcode_path).unwrap();
+        assert_eq!(JobCheckpoint::load_from(&path).unwrap_err().kind(), io::ErrorKind::InvalidData);
+        checkpoint.save_gcode_to(&path).unwrap();
+        assert_eq!(JobCheckpoint::load_from(&path).unwrap(), None);
+
+        let mut legacy = metadata;
+        legacy["version"] = 1.into();
+        legacy["gcode"] = checkpoint.gcode.clone().into();
+        std::fs::write(&path, serde_json::to_vec(&legacy).unwrap()).unwrap();
+        let mut legacy_checkpoint = checkpoint.clone();
+        legacy_checkpoint.version = 1;
+        assert_eq!(JobCheckpoint::load_from(&path).unwrap(), Some(legacy_checkpoint));
+
+        std::fs::write(&path, b"{").unwrap();
+        assert_eq!(JobCheckpoint::load_from(&path).unwrap_err().kind(), io::ErrorKind::InvalidData);
+        checkpoint.version += 1;
+        checkpoint.save_to(&path).unwrap();
+        assert_eq!(JobCheckpoint::load_from(&path).unwrap_err().kind(), io::ErrorKind::InvalidData);
+        checkpoint.version = JobCheckpoint::VERSION;
+        checkpoint.last_acked_line = Some(2);
+        checkpoint.save_to(&path).unwrap();
+        assert_eq!(JobCheckpoint::load_from(&path).unwrap_err().kind(), io::ErrorKind::InvalidData);
+        JobCheckpoint::clear_at(&path).unwrap();
+        JobCheckpoint::clear_at(&path).unwrap();
+        assert_eq!(JobCheckpoint::load_from(&path).unwrap(), None);
+        std::fs::remove_dir(dir).unwrap();
+    }
+
+    #[test]
+    fn resumed_acknowledgments_skip_preamble_and_inserted_spindle_line() {
+        let original = "G21\nM4\nG0 X2 Y2\n; start\nG1 X3 Y3 F600 S200\nM5\n";
+        let rp = Program::new(original).build(2).unwrap();
+        let run = Program::new(&rp.gcode);
+        let spindle_line = rp.spindle_line.expect("spindle restore");
+        let spindle_ack = run.parsed.command_indices().iter().position(|&line| line == spindle_line).unwrap() + 1;
+        assert_eq!(rp.last_original_acked_line(&run, 0), None);
+        assert_eq!(rp.last_original_acked_line(&run, spindle_ack - 2), None);
+        assert_eq!(rp.last_original_acked_line(&run, spindle_ack - 1), Some(2));
+        assert_eq!(rp.last_original_acked_line(&run, spindle_ack), Some(2));
+        assert_eq!(rp.last_original_acked_line(&run, spindle_ack + 1), Some(4));
+    }
 
     fn line_of(g: &str, needle: &str) -> usize {
         g.lines().position(|l| l.starts_with(needle)).unwrap_or_else(|| panic!("{needle} not in\n{g}"))
