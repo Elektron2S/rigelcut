@@ -10,6 +10,7 @@ use std::time::{Instant, UNIX_EPOCH};
 use eframe::egui::{
     self, Align2, Color32, FontId, Key, Modifiers, Pos2, Rect, RichText, Sense, Shape, Stroke, StrokeKind, Vec2,
 };
+use rigelcut::preflight::PreflightReport;
 
 use crate::device::{self, DevCmd, DevEvent, LogKind};
 use crate::discover::{self, Found};
@@ -35,12 +36,15 @@ mod about_ui;
 mod align_ui;
 mod arrange_ui;
 mod fill_ui;
+mod nest_ui;
 mod history_file;
 mod lang_ui;
 mod layers_ui;
+mod partgen_ui;
 mod preview_raster;
 mod probe_ui;
 mod resume_ui;
+mod support_bundle;
 
 const MAX_RATE: f64 = gcode::EST_MAX_RATE;
 const ACCEL: f64 = gcode::EST_ACCEL;
@@ -150,6 +154,13 @@ struct PreviewTexture {
     key: preview_raster::CacheKey,
 }
 
+#[derive(PartialEq)]
+struct PreflightKey {
+    doc_rev: u64,
+    bed_and_travel: [u64; 3],
+    placement: Option<JobPlacement>,
+}
+
 #[derive(Clone, Copy)]
 enum MotionAction {
     Start,
@@ -224,6 +235,7 @@ enum JobPurpose {
     Export(PathBuf),
     /// Time estimate message after adding a material test.
     TestEstimate,
+    PartEstimate,
 }
 
 impl JobPurpose {
@@ -232,7 +244,7 @@ impl JobPurpose {
             JobPurpose::Motion { action: MotionAction::Start, .. } => "task.job",
             JobPurpose::Motion { action: MotionAction::Frame, .. } => "task.frame",
             JobPurpose::Export(_) => "task.export",
-            JobPurpose::TestEstimate => "task.estimate",
+            JobPurpose::TestEstimate | JobPurpose::PartEstimate => "task.estimate",
         }
     }
 }
@@ -284,6 +296,7 @@ pub struct App {
     /// Active continuous layer-setting edit (`(layer_id, field, gesture)`) whose undo
     /// checkpoint has already been recorded for the current drag or text entry.
     layer_edit_coalesce: Option<(u32, &'static str, LayerEditGesture)>,
+    layer_settings_scope: u64,
     // The Weak keeps each cached address reserved without retaining the raster data.
     textures: HashMap<usize, (Weak<RasterImage>, egui::TextureHandle)>,
     dev: Sender<DevCmd>,
@@ -304,12 +317,16 @@ pub struct App {
     preview_rev: u64,
     preview: Option<Preview>,
     show_preview: bool,
+    show_preflight: bool,
+    preflight_expanded: bool,
+    preflight: Option<(PreflightKey, PreflightReport)>,
     preview_t: f32,
     cur_layer: Option<u32>,
     project_path: Option<PathBuf>,
     pending_unsaved: Option<PendingUnsaved>,
     allow_close: bool,
     message: Option<(String, bool, Instant)>,
+    last_error: Option<String>,
     /// Earliest time the next alignment pulse is accepted (the last pulse is still firing / settling).
     pulse_ready_at: Option<Instant>,
     pending_start: Option<PendingStart>,
@@ -344,10 +361,12 @@ pub struct App {
     test_clear: bool,
     /// Move a new test to a free spot when its position is already taken.
     test_autoplace: bool,
+    partgen: partgen_ui::PartGenState,
     setup: Option<probe_ui::Setup>,
     align: Option<align_ui::AlignState>,
     arrange: arrange_ui::ArrangeState,
     fill: fill_ui::FillState,
+    nest: nest_ui::AutoNestState,
     history: History,
     /// Where the job history is written (None disables logging).
     job_log_path: Option<PathBuf>,
@@ -418,6 +437,8 @@ impl App {
         }
         let (materials, materials_warning) = MaterialStore::load();
         let mut app = Self::with_device(cc.egui_ctx.clone(), settings, materials, dev, events);
+        app.resume.checkpoint_path = crate::resume::JobCheckpoint::default_path();
+        app.resume.load_checkpoint();
         app.settings_load_failed = settings_load_failed;
         app.ipc = ipc_rx;
         // Enumerating serial ports can take hundreds of ms on Windows: scan in the background.
@@ -458,6 +479,7 @@ impl App {
             drag: Drag::None,
             drag_checkpointed: false,
             layer_edit_coalesce: None,
+            layer_settings_scope: 0,
             textures: HashMap::new(),
             dev,
             events,
@@ -474,12 +496,16 @@ impl App {
             preview_rev: 0,
             preview: None,
             show_preview: false,
+            show_preflight: true,
+            preflight_expanded: false,
+            preflight: None,
             preview_t: 1.0,
             cur_layer: None,
             project_path: None,
             pending_unsaved: None,
             allow_close: false,
             message: None,
+            last_error: None,
             pulse_ready_at: None,
             pending_start: None,
             preview_task: None,
@@ -524,10 +550,12 @@ impl App {
             test: TestParams::defaults(TestKind::Engrave),
             test_clear: false,
             test_autoplace: true,
+            partgen: Default::default(),
             setup: None,
             align: None,
             arrange: Default::default(),
             fill: Default::default(),
+            nest: Default::default(),
             presets: PresetsUi::new(materials),
             resume: Default::default(),
         }
@@ -546,7 +574,14 @@ impl App {
         self.message = Some((s.into(), false, Instant::now()));
     }
     fn error(&mut self, s: impl Into<String>) {
-        self.message = Some((s.into(), true, Instant::now()));
+        let s = s.into();
+        self.last_error = Some(s.clone());
+        self.message = Some((s, true, Instant::now()));
+    }
+
+    fn copy_support_bundle(&mut self, ctx: &egui::Context) {
+        ctx.copy_text(support_bundle::format(&self.settings, &self.machine, self.last_error.as_deref()));
+        self.info(i18n::t("menu.help.support_bundle_copied"));
     }
 
     pub(crate) fn save_settings(&mut self) {
@@ -696,6 +731,7 @@ impl App {
             PendingUnsaved::New => {
                 self.checkpoint();
                 self.project = Project::default();
+                self.layer_settings_scope += 1;
                 self.sel.clear();
                 self.project_path = None;
                 self.link_seen = None;
@@ -766,6 +802,7 @@ impl App {
                     }
                 }
                 self.project = p;
+                self.layer_settings_scope += 1;
                 self.undo.clear();
                 self.redo.clear();
                 self.layer_edit_coalesce = None;
@@ -1265,7 +1302,7 @@ impl App {
         if let Some(jg) = &self.job_gen {
             let rev = match jg.purpose {
                 JobPurpose::Export(_) => jg.task.rev,
-                JobPurpose::Motion { .. } | JobPurpose::TestEstimate => self.rev,
+                JobPurpose::Motion { .. } | JobPurpose::TestEstimate | JobPurpose::PartEstimate => self.rev,
             };
             let r = jg.task.poll(rev);
             if !matches!(r, Poll::Pending) {
@@ -1299,7 +1336,7 @@ impl App {
                     }
                     JobPurpose::Motion { action: MotionAction::Frame, .. } =>
                         self.error(i18n::t("msg.changed_frame")),
-                    JobPurpose::Export(_) | JobPurpose::TestEstimate => {}
+                    JobPurpose::Export(_) | JobPurpose::TestEstimate | JobPurpose::PartEstimate => {}
                 }
                 return;
             }
@@ -1319,6 +1356,9 @@ impl App {
             },
             JobPurpose::TestEstimate => {
                 self.info(i18n::tf("msg.test_added", &[("duration", &gcode::fmt_duration(out.stats.seconds))]))
+            }
+            JobPurpose::PartEstimate => {
+                self.info(i18n::tf("partgen.added", &[("duration", &gcode::fmt_duration(out.stats.seconds))]))
             }
         }
     }
@@ -1653,7 +1693,8 @@ impl App {
             return;
         }
         let sd = self.over_wifi() && self.settings.sd_upload;
-        self.resume.started(&p.gcode, sd);
+        self.resume.started(&p.gcode, sd, self.machine.conn_port(), self.machine.status());
+        self.log_checkpoint_warning();
         if sd {
             self.machine.begin_sd_job(JobRun::new("SD job", 1000, p.stats.seconds, Some(self.job_log_start(p.stats.seconds))));
             let _ = self.dev.send(DevCmd::UploadAndRun { name: "rigelcut.gcode".into(), gcode: p.gcode, http_port: self.settings.http_port });
@@ -1765,8 +1806,14 @@ impl App {
         loop {
             let effect = match self.events.try_recv() {
                 Ok(ev) => {
-                    if let DevEvent::Log(k, line) = &ev {
-                        self.capture_config(*k, line);
+                    match &ev {
+                        DevEvent::Log(k, line) => self.capture_config(*k, line),
+                        DevEvent::Progress { done, .. } => self.resume.checkpoint_progress(Some(*done), None, false),
+                        DevEvent::Status(status) => {
+                            let hold = status.state.starts_with("Hold") && self.machine.state_str() != Some(status.state.as_str());
+                            self.resume.checkpoint_progress(status.stream_acked, Some(status), hold);
+                        }
+                        _ => {}
                     }
                     self.machine.apply_event(ev)
                 }
@@ -1781,6 +1828,7 @@ impl App {
             };
             self.apply_machine_effect(effect);
         }
+        self.log_checkpoint_warning();
     }
 
     /// React in the GUI to a connection / job transition reported by [`MachineState`].
@@ -1789,6 +1837,7 @@ impl App {
             MachineEffect::None => {}
             MachineEffect::Connecting { port } => self.push_log(LogKind::Info, i18n::tf("msg.connecting", &[("port", &port)])),
             MachineEffect::Connected { banner, port } => {
+                self.resume.on_connected();
                 self.push_log(LogKind::Info, i18n::tf("msg.connected", &[("banner", &banner)]));
                 if port != device::SIMULATOR && self.settings.probe_new_machines && !self.settings.known_machines.contains(&port) {
                     self.open_setup(false);
@@ -1797,6 +1846,10 @@ impl App {
             MachineEffect::Disconnected { error, aborted_job } => {
                 self.cancel_frame_preflight();
                 self.pending_start = None;
+                if let Some(job) = &aborted_job {
+                    let reason = if error.is_some() { "connection lost" } else { "Disconnected" };
+                    self.resume.finished(&job.name, false, job.done, reason);
+                }
                 self.log_job(aborted_job, "disconnected".into());
                 if let Some(st) = &mut self.setup {
                     st.disconnected();
@@ -1819,7 +1872,7 @@ impl App {
                 self.push_log(k, line)
             }
             MachineEffect::JobFinished(done) => {
-                self.resume.finished(&done.name, done.ok, done.acked, &done.raw_msg, done.last_pos);
+                self.resume.finished(&done.name, done.ok, done.acked, &done.raw_msg);
                 self.log_job(done.job, done.log_result);
                 let message = if done.ok {
                     i18n::core(&done.message)
@@ -1833,6 +1886,9 @@ impl App {
             }
             MachineEffect::WorkerStopped { message, aborted_job } => {
                 self.cancel_frame_preflight();
+                if let Some(job) = &aborted_job {
+                    self.resume.finished(&job.name, false, job.done, "connection worker crashed");
+                }
                 self.log_job(aborted_job, "disconnected".into());
                 self.pending_start = None;
                 let message = i18n::core(message);
@@ -1843,6 +1899,9 @@ impl App {
     }
 
     fn push_log(&mut self, k: LogKind, s: String) {
+        if k == LogKind::Error {
+            self.last_error = Some(s.clone());
+        }
         self.log.push_back((k, s));
         while self.log.len() > 2000 {
             self.log.pop_front();
@@ -2266,6 +2325,10 @@ impl App {
                 if ui.button(i18n::t("menu.arrange.fill_svg")).clicked() {
                     self.open_fill();
                 }
+                if ui.button(i18n::t("menu.arrange.auto_nest")).clicked() {
+                    self.open_auto_nest();
+                    ui.close();
+                }
                 ui.separator();
                 self.align_menu(ui);
             });
@@ -2296,6 +2359,10 @@ impl App {
                 if ui.button(i18n::t("menu.tools.material_test")).clicked() {
                     self.show_test = true;
                 }
+                if ui.button(i18n::t("menu.tools.part_generators")).clicked() {
+                    self.open_partgen();
+                    ui.close();
+                }
                 if ui.button(i18n::t("align.menu")).clicked() {
                     self.open_alignment();
                     ui.close();
@@ -2309,6 +2376,7 @@ impl App {
                     self.fitted = false;
                 }
                 ui.checkbox(&mut self.show_preview, i18n::t("menu.view.preview_toolpaths"));
+                ui.checkbox(&mut self.show_preflight, i18n::t("preflight.overlay"));
             });
             ui.menu_button(i18n::t("menu.help"), |ui| {
                 if let Some(lang) = self.lang_ui.menu(ui) {
@@ -2317,6 +2385,10 @@ impl App {
                     self.info(i18n::tf("menu.help.language_applied", &[("language", lang.native_name())]));
                 }
                 ui.separator();
+                if ui.button(i18n::t("menu.help.copy_support_bundle")).clicked() {
+                    self.copy_support_bundle(ui.ctx());
+                    ui.close();
+                }
                 if ui.button(i18n::t("menu.help.about")).clicked() {
                     self.about.open(ui.ctx());
                     ui.close();
@@ -2373,6 +2445,7 @@ impl App {
                 self.arrange_toolbar(ui);
                 ui.separator();
                 icons::toggle(ui, &mut self.show_preview, IconButton::new(Icon::Preview, i18n::t("toolbar.preview")));
+                ui.toggle_value(&mut self.show_preflight, i18n::t("preflight.overlay"));
                 if ui.add(IconButton::new(Icon::Fit, i18n::t("toolbar.fit"))).on_hover_text(i18n::t("menu.view.zoom_bed")).clicked() {
                     self.fitted = false;
                 }
@@ -2485,14 +2558,26 @@ impl App {
             ui.label(i18n::t("layer.max_power"));
             tracker.track_slider("power", ui, &mut l.power, 0.0..=100.0, |s| s.suffix(" %"));
             ui.end_row();
+            ui.label(i18n::t("layer.passes"));
+            tracker.track_drag("passes", ui, &mut l.passes, 1..=50, |dv| dv);
+            ui.end_row();
+        });
+        egui::CollapsingHeader::new(i18n::t("layer.advanced"))
+            .id_salt(("layer_advanced", self.layer_settings_scope, id))
+            .show(ui, |ui| Self::advanced_layer_settings(ui, l, &mut tracker));
+        if layer_selection_controls(ui, has_sel) {
+            self.sel = ids.into_iter().collect();
+        }
+        self.finish_layer_edits(id, before_layers, tracker);
+    }
+
+    fn advanced_layer_settings(ui: &mut egui::Ui, l: &mut Layer, tracker: &mut LayerEditTracker) {
+        egui::Grid::new("layer_advanced_settings").num_columns(2).show(ui, |ui| {
             if l.mode == LayerMode::Image && l.dither == Dither::Grayscale {
                 ui.label(i18n::t("layer.min_power"));
                 tracker.track_slider("min_power", ui, &mut l.min_power, 0.0..=100.0, |s| s.suffix(" %"));
                 ui.end_row();
             }
-            ui.label(i18n::t("layer.passes"));
-            tracker.track_drag("passes", ui, &mut l.passes, 1..=50, |dv| dv);
-            ui.end_row();
             ui.label(i18n::t("layer.air_assist"));
             tracker.discrete(ui.checkbox(&mut l.air_assist, "M8").changed());
             ui.end_row();
@@ -2634,10 +2719,6 @@ impl App {
                 ui.end_row();
             }
         });
-        if layer_selection_controls(ui, has_sel) {
-            self.sel = ids.into_iter().collect();
-        }
-        self.finish_layer_edits(id, before_layers, tracker);
     }
 
     fn laser_tab(&mut self, ui: &mut egui::Ui) {
@@ -3457,21 +3538,25 @@ impl App {
             }
         }
 
-        // where the job will land when starting from the current position
-        if self.settings.start_from == StartFrom::CurrentPosition
-            && let Some(st) = self.machine.status()
-            && let ob = self.geom.output_bbox(&self.project)
-            && !ob.is_empty()
+        let placement = if (self.show_preflight || self.settings.start_from == StartFrom::CurrentPosition)
+            && let design = self.geom.output_bbox(&self.project)
+            && !design.is_empty()
         {
-            // the offset lives in controller coordinates (see gcode::placement_offset)
-            let off = gcode::placement_offset(&ob, self.settings.start_anchor, st.wpos(), &self.settings);
+            self.job_placement(design)
+        } else {
+            None
+        };
+
+        // where the job will land when starting from the current position
+        if self.settings.start_from == StartFrom::CurrentPosition && let Some(placement) = placement {
             // the hull is cached per project state; skip it while dragging to stay responsive
             let shape = if matches!(self.drag, Drag::None) { self.settings.frame_shape } else { FrameShape::Box };
             self.geom.ensure_outline(&self.project, shape);
-            let landing = self.settings.machine_origin.bbox_to_machine(&ob, self.settings.bed()).translated(off);
-            let inside = self.bed_bbox().contains_box(&landing);
+            let design = placement.placed_design();
+            let bounds = BoundsPreflight { design, motion: None, work_offset: placement.work_offset };
+            let inside = bounds.fits(&self.bed_bbox(), &design);
             let c = if inside { Color32::from_rgb(230, 140, 0) } else { Color32::from_rgb(220, 30, 30) };
-            let pts: Vec<Pos2> = self.geom.outline(shape).iter().map(|p| self.to_screen(self.job_point_on_bed(*p, off))).collect();
+            let pts: Vec<Pos2> = self.geom.outline(shape).iter().map(|p| self.to_screen(self.job_point_on_bed(*p, placement.offset))).collect();
             painter.extend(Shape::dashed_line(&pts, Stroke::new(1.5, c), 6.0, 4.0));
         }
 
@@ -3484,9 +3569,179 @@ impl App {
             painter.line_segment([s - Vec2::new(0.0, 11.0), s + Vec2::new(0.0, 11.0)], Stroke::new(1.0, c));
         }
 
+        self.draw_preflight(ui, &painter, rect, placement);
+
         if matches!(self.tool, Tool::Rect | Tool::Ellipse) && resp.hovered() {
             ctx.set_cursor_icon(egui::CursorIcon::Crosshair);
         }
+    }
+
+    fn draw_preflight(&mut self, ui: &mut egui::Ui, painter: &egui::Painter, rect: Rect, placement: Option<JobPlacement>) {
+        let settings = &self.settings;
+        let key = PreflightKey {
+            doc_rev: self.doc_rev,
+            bed_and_travel: [settings.bed_width, settings.bed_height, settings.travel_speed].map(f64::to_bits),
+            placement,
+        };
+        if self.show_preflight && self.preflight.as_ref().is_none_or(|(cached, _)| *cached != key) {
+            let shift = placement.map_or(P::default(), |p| {
+                let (x, y) = p.origin.jog_vector(p.offset.x + p.work_offset.x, p.offset.y + p.work_offset.y);
+                P::new(x, y)
+            });
+            self.preflight = Some((key, PreflightReport::analyze(&self.project, settings, shift)));
+        }
+        if let Some((_, report)) = self.preflight.as_ref().filter(|_| self.show_preflight) {
+            self.paint_preflight_warnings(painter, report);
+        }
+        self.preflight_hud(ui, painter, rect);
+    }
+
+    fn paint_preflight_warnings(&self, painter: &egui::Painter, report: &PreflightReport) {
+        let red = Color32::from_rgb(220, 45, 45);
+        let amber = Color32::from_rgb(240, 150, 20);
+        let clip = painter.clip_rect().expand(2.0);
+        for issue in &report.out_of_bounds {
+            let bounds = Rect::from_two_pos(self.to_screen(issue.bbox.min), self.to_screen(issue.bbox.max)).expand(2.0);
+            if !clip.intersects(bounds) {
+                continue;
+            }
+            painter.rect_filled(bounds.intersect(clip), 0.0, red.gamma_multiply(0.13));
+            // Clip each real edge before dashing; a far-away endpoint must not generate off-screen dashes.
+            for y in [bounds.min.y, bounds.max.y] {
+                if (clip.min.y..=clip.max.y).contains(&y) {
+                    let points = [Pos2::new(bounds.min.x.max(clip.min.x), y), Pos2::new(bounds.max.x.min(clip.max.x), y)];
+                    painter.extend(Shape::dashed_line(&points, Stroke::new(1.5, red), 6.0, 4.0));
+                }
+            }
+            for x in [bounds.min.x, bounds.max.x] {
+                if (clip.min.x..=clip.max.x).contains(&x) {
+                    let points = [Pos2::new(x, bounds.min.y.max(clip.min.y)), Pos2::new(x, bounds.max.y.min(clip.max.y))];
+                    painter.extend(Shape::dashed_line(&points, Stroke::new(1.5, red), 6.0, 4.0));
+                }
+            }
+        }
+        for issue in &report.open_cut_paths {
+            let points: Vec<_> = issue.points.iter().map(|&p| self.to_screen(p)).collect();
+            let stroke = Stroke::new(2.5, amber);
+            painter.circle_stroke(points[0], 4.5, stroke);
+            painter.circle_stroke(points[points.len() - 1], 4.5, stroke);
+            painter.add(Shape::line(points, stroke));
+        }
+    }
+
+    fn preflight_hud(&mut self, ui: &mut egui::Ui, painter: &egui::Painter, canvas: Rect) {
+        let report = self.preflight.as_ref().filter(|_| self.show_preflight).map(|(_, report)| report);
+        let red = Color32::from_rgb(220, 45, 45);
+        let yellow = Color32::from_rgb(240, 180, 20);
+        let green = Color32::from_rgb(55, 175, 85);
+        let glow = report.and_then(|report| {
+            if !report.out_of_bounds.is_empty() {
+                Some(red)
+            } else if !report.open_cut_paths.is_empty() {
+                Some(yellow)
+            } else {
+                None
+            }
+        });
+        let time = report.and_then(|r| r.seconds).map_or_else(|| "--".into(), |s| format!("~{}", gcode::fmt_duration(s)));
+        let summary = if self.show_preflight { time.clone() } else { i18n::t("preflight.off") };
+        let color = if self.show_preflight { ui.visuals().text_color() } else { ui.visuals().weak_text_color() };
+        let font = egui::TextStyle::Small.resolve(ui.style());
+        let galley = painter.layout_no_wrap(summary.clone(), font.clone(), color);
+        let row_height = ui.spacing().interact_size.y.max(galley.size().y + 6.0);
+        let anchor = canvas.right_bottom() - Vec2::splat(11.0);
+        let compact = Rect::from_min_max(
+            anchor - Vec2::new(galley.size().x + 37.0, row_height),
+            anchor,
+        );
+        let id = ui.make_persistent_id("preflight_hud");
+        let previous = ui.data(|data| data.get_temp::<Rect>(id)).filter(|r| r.right_bottom() == anchor);
+        let hovered = ui.rect_contains_pointer(compact) || previous.is_some_and(|r| ui.rect_contains_pointer(r));
+        let expanded = self.preflight_expanded || hovered;
+        let hit = if expanded { compact.union(previous.unwrap_or(compact)) } else { compact };
+        let header = ui.interact(hit.intersect(canvas), id, Sense::click());
+        header.widget_info(|| egui::WidgetInfo::selected(egui::Role::Button, ui.is_enabled(), self.preflight_expanded, &summary));
+        if header.clicked() {
+            self.preflight_expanded = !self.preflight_expanded;
+        }
+
+        let galley = if expanded && report.is_some() {
+            painter.layout_no_wrap(i18n::tf("preflight.estimate", &[("time", &time)]), font, color)
+        } else {
+            galley
+        };
+        let summary_rect = Rect::from_min_max(
+            Pos2::new(compact.left().min(anchor.x - galley.size().x - 37.0), compact.top()),
+            compact.max,
+        );
+        let bg = painter.add(Shape::Noop);
+        let mut panel = summary_rect;
+        let mut make_row = |id, rect| {
+            let mut row = ui.new_child(egui::UiBuilder::new().id_salt(id).max_rect(rect)
+                .layout(egui::Layout::right_to_left(egui::Align::Center)));
+            row.set_clip_rect(painter.clip_rect());
+            row
+        };
+        if expanded {
+            let left = (canvas.left() + 8.0).min(summary_rect.left());
+            let header_rect = Rect::from_min_max(Pos2::new(left, compact.top()), summary_rect.left_bottom());
+            let mut row = make_row("preflight_header", header_rect);
+            let toggle = row.checkbox(&mut self.show_preflight, RichText::new(i18n::t("preflight.overlay")).small());
+            panel = panel.union(toggle.rect.expand2(Vec2::new(6.0, 0.0)));
+            if let Some(report) = report {
+                let details = Rect::from_min_max(
+                    Pos2::new(left, compact.top() - row_height - 3.0),
+                    Pos2::new(compact.right() - 7.0, compact.top() - 3.0),
+                );
+                let mut row = make_row("preflight_details", details);
+                let badge = |ui: &mut egui::Ui, label: &str, count: usize, color: Color32, tooltip| {
+                    let label = RichText::new(i18n::tf(label, &[("count", &count.to_string())])).small();
+                    let fill = color.gamma_multiply(if ui.visuals().dark_mode { 0.3 } else { 0.2 });
+                    ui.add(egui::Button::new(label).small().fill(fill).corner_radius(8))
+                        .on_hover_text(i18n::t(tooltip))
+                };
+                if report.out_of_bounds.is_empty() && report.open_cut_paths.is_empty() {
+                    row.label(RichText::new(i18n::t("preflight.ready")).small());
+                }
+                if !report.open_cut_paths.is_empty()
+                    && badge(&mut row, "preflight.open_paths", report.open_cut_paths.len(), yellow, "preflight.select_open_paths").clicked()
+                {
+                    self.sel = report.open_cut_paths.iter().map(|issue| issue.object_id).collect();
+                }
+                if !report.out_of_bounds.is_empty()
+                    && badge(&mut row, "preflight.out_of_bounds", report.out_of_bounds.len(), red, "preflight.select_out_of_bounds").clicked()
+                {
+                    self.sel = report.out_of_bounds.iter().map(|issue| issue.object_id).collect();
+                }
+                panel = panel.union(row.min_rect().expand2(Vec2::new(6.0, 3.0)));
+            }
+        }
+        ui.data_mut(|data| data.insert_temp(id, panel));
+
+        let visuals = ui.visuals();
+        let fill = if header.contains_pointer() { visuals.widgets.hovered.weak_bg_fill } else { visuals.window_fill() };
+        let border = glow.map_or(visuals.window_stroke, |color| Stroke::new(1.0, color));
+        let mut background = Vec::new();
+        if let Some(color) = glow {
+            for (radius, opacity) in [(7.0, 0.07), (5.0, 0.12), (3.0, 0.22)] {
+                background.push(Shape::rect_filled(panel.expand(radius), 12.0 + radius, color.gamma_multiply(opacity)));
+            }
+        }
+        background.push(Shape::rect_filled(panel, 12.0, fill));
+        background.push(Shape::rect_stroke(panel, 12.0, border, StrokeKind::Inside));
+        painter.set(bg, Shape::Vec(background));
+
+        if report.is_some() {
+            painter.circle_filled(Pos2::new(summary_rect.left() + 9.0, compact.center().y), 3.0, glow.unwrap_or(green));
+        }
+        let text_pos = Pos2::new(summary_rect.left() + 17.0, compact.center().y - galley.size().y / 2.0);
+        painter.galley(text_pos, galley, color);
+        let arrow = Pos2::new(compact.right() - 10.0, compact.center().y);
+        let dir = if expanded { 1.0 } else { -1.0 };
+        painter.add(Shape::line(
+            vec![arrow + Vec2::new(-3.0, -2.0 * dir), arrow + Vec2::new(0.0, dir), arrow + Vec2::new(3.0, -2.0 * dir)],
+            Stroke::new(1.0, color),
+        ));
     }
 
     fn sel_transforms(&self) -> Vec<(u64, Affine)> {
@@ -3609,6 +3864,7 @@ impl App {
             Ok(added) => {
                 if let Some(project) = replacement {
                     self.project = project;
+                    self.layer_settings_scope += 1;
                     self.project_path = None;
                     self.link_seen = None;
                 }
@@ -4047,8 +4303,10 @@ impl App {
         if self.show_test {
             self.test_window(ctx, below_menu);
         }
+        self.partgen_window(ctx, below_menu);
         self.array_window(ctx, below_menu);
         self.fill_window(ctx, below_menu);
+        self.auto_nest_window(ctx, below_menu);
         if self.history.open {
             self.history_window(ctx, below_menu);
         }
@@ -4499,17 +4757,37 @@ fn material_test_window(below_menu: Rect) -> egui::Window<'static> {
         .vscroll(true)
 }
 
-fn finish_job_on_exit(job: Option<JobRun>, events: &Receiver<DevEvent>, job_log_path: Option<&Path>, dev: &Sender<DevCmd>) {
-    let mut result = "disconnected".to_string();
+struct ExitJob {
+    name: String,
+    acked: usize,
+    status: Option<device::Status>,
+    ok: bool,
+    message: String,
+}
+
+fn finish_job_on_exit(job: Option<JobRun>, events: &Receiver<DevEvent>, job_log_path: Option<&Path>, dev: &Sender<DevCmd>) -> Option<ExitJob> {
+    let mut acked = job.as_ref().map_or(0, |j| j.done);
+    let mut status = None;
+    let mut completion = None;
     while let Ok(ev) = events.try_recv() {
-        if let DevEvent::JobFinished { ok, msg } = ev {
-            result = joblog::map_result(ok, &msg);
+        match ev {
+            DevEvent::Progress { done, .. } => acked = acked.max(done),
+            DevEvent::Status(report) => {
+                acked = acked.max(report.stream_acked.unwrap_or(0));
+                status = Some(report);
+            }
+            DevEvent::JobFinished { ok, msg } => completion = Some((ok, msg)),
+            _ => {}
         }
     }
-    if let (Some(JobRun { log: Some(l), .. }), Some(path)) = (job, job_log_path) {
+    let _ = dev.send(DevCmd::Disconnect);
+    let JobRun { name, log, .. } = job?;
+    let (ok, message) = completion.unwrap_or_else(|| (false, "Disconnected".into()));
+    if let (Some(l), Some(path)) = (log, job_log_path) {
+        let result = joblog::map_result(ok, &message);
         let _ = joblog::append(path, &l.finish(std::time::SystemTime::now(), result));
     }
-    let _ = dev.send(DevCmd::Disconnect);
+    Some(ExitJob { name, acked, status, ok, message })
 }
 
 impl eframe::App for App {
@@ -4603,7 +4881,11 @@ impl eframe::App for App {
     fn on_exit(&mut self) {
         self.poll_device();
         let job = self.machine.take_job();
-        finish_job_on_exit(job, &self.events, self.job_log_path.as_deref(), &self.dev);
+        if let Some(exit) = finish_job_on_exit(job, &self.events, self.job_log_path.as_deref(), &self.dev) {
+            self.resume.checkpoint_progress(None, exit.status.as_ref(), false);
+            self.resume.finished(&exit.name, exit.ok, exit.acked, &exit.message);
+            self.log_checkpoint_warning();
+        }
         self.save_settings();
     }
 }
@@ -4630,7 +4912,7 @@ mod tests {
         assert!(unsaved_designs_dir().ends_with("rigelcut/designs"));
     }
 
-    fn headless_app() -> App {
+    pub(super) fn headless_app() -> App {
         let (dev, _) = std::sync::mpsc::channel();
         let (_, events) = std::sync::mpsc::channel();
         App::with_device(
@@ -4717,6 +4999,28 @@ mod tests {
         app.resolve_unsaved_discard(&app.egui_ctx.clone());
         assert!(!app.project.objects.is_empty());
         assert!(!path.exists());
+    }
+
+    #[test]
+    fn copying_support_bundle_retains_the_latest_error() {
+        let mut app = headless_app();
+        app.error("Earlier app error");
+        app.apply_machine_effect(MachineEffect::Log(LogKind::Error, "ALARM:1".into()));
+        app.push_log(LogKind::Info, "Connection restored".into());
+        app.log.clear();
+        app.info("Ready");
+
+        let ctx = app.egui_ctx.clone();
+        for expected in ["ALARM:1", "Newer app error"] {
+            if expected != "ALARM:1" {
+                app.error(expected);
+            }
+            let mut output = ctx.run_ui(Default::default(), |ui| app.copy_support_bundle(ui.ctx()));
+            output.textures_delta.clear();
+            assert!(matches!(output.platform_output.commands.as_slice(),
+                [egui::OutputCommand::CopyText(text)] if text.ends_with(&format!("Last error: {expected}\n"))));
+            assert!(matches!(&app.message, Some((_, false, _))));
+        }
     }
 
     #[test]
@@ -5888,6 +6192,167 @@ mod tests {
         }, |ui| app.canvas(ui))
     }
 
+    #[test]
+    fn canvas_preflight_checks_physical_bed_after_zeroing() {
+        let mut app = headless_app();
+        app.settings.bed_width = 20.0;
+        app.settings.start_from = StartFrom::CurrentPosition;
+        app.machine.apply_event(DevEvent::Connecting(device::SIMULATOR.into()));
+        app.machine.apply_event(DevEvent::Connected("Grbl 1.1f".into()));
+        app.create_shape(P::new(2.0, 2.0), P::new(5.0, 7.0), false);
+        setup_canvas(&mut app);
+
+        for (mpos_x, work_offset_x, flagged) in [(15.0, 0.0, false), (18.0, 3.0, true), (18.0, 18.0, true)] {
+            app.machine.apply_event(DevEvent::Status(device::Status {
+                state: "Idle".into(), mpos: [mpos_x, 0.0, 0.0], wco: [work_offset_x, 0.0, 0.0],
+                ..device::Status::default()
+            }));
+            canvas_frame(&mut app, vec![]);
+            let (_, report) = app.preflight.as_ref().unwrap();
+            assert_eq!(report.out_of_bounds.len(), usize::from(flagged));
+        }
+    }
+
+    #[test]
+    fn canvas_preflight_draws_warnings_selects_objects_and_toggles_from_toolbar() {
+        let mut app = headless_app();
+        app.settings.bed_width = 15.0;
+        app.project.layers.push(Layer::with_mode(1, [0, 0, 0], LayerMode::Line));
+        app.cur_layer = Some(1);
+        app.create_shape(P::new(14.0, 5.0), P::new(17.0, 8.0), false);
+        let bounds_id = app.project.objects[0].id;
+        let open_id = app.project.alloc_id();
+        app.project.objects.push(Object {
+            id: open_id,
+            layer: 1,
+            transform: Affine::IDENTITY,
+            kind: ObjKind::Vector(vec![PathData { pts: vec![P::new(2.0, 2.0), P::new(5.0, 5.0)], closed: false }]),
+            nonzero_fill: false,
+            link_base: None,
+        });
+        app.sel.clear();
+        app.zoom = 20.0;
+        app.origin = Pos2::new(100.0, 400.0);
+        app.fitted = true;
+
+        let frame = |app: &mut App, events| {
+            let ctx = app.egui_ctx.clone();
+            let mut output = ctx.run_ui(egui::RawInput {
+                screen_rect: Some(Rect::from_min_size(Pos2::ZERO, Vec2::new(1600.0, 480.0))),
+                events,
+                ..Default::default()
+            }, |ui| {
+                app.toolbar(ui);
+                app.canvas(ui);
+            });
+            output.textures_delta.clear();
+            output
+        };
+        let text_pos = |output: &egui::FullOutput, label: &str| {
+            output.shapes.iter().find_map(|clipped| match &clipped.shape {
+                Shape::Text(text) if text.galley.text() == label => Some(text.visual_bounding_rect().center()),
+                _ => None,
+            })
+        };
+        let click = |app: &mut App, pos| {
+            for pressed in [true, false] {
+                frame(app, vec![
+                    egui::Event::PointerMoved(pos),
+                    egui::Event::PointerButton { pos, button: egui::PointerButton::Primary, pressed, modifiers: Modifiers::NONE },
+                ]).drop_without_applying_deltas();
+            }
+        };
+        let bounds = i18n::tf("preflight.out_of_bounds", &[("count", "1")]);
+        let open = i18n::tf("preflight.open_paths", &[("count", "1")]);
+        let toggle = i18n::t("preflight.overlay");
+        let off = i18n::t("preflight.off");
+        let glow = |output: &egui::FullOutput, color: Color32| output.shapes.iter().any(|clipped| {
+            matches!(&clipped.shape, Shape::Vec(shapes) if shapes.iter().any(|shape| {
+                matches!(shape, Shape::Rect(rect) if rect.fill == color.gamma_multiply(0.12))
+            }))
+        });
+        let red = Color32::from_rgb(220, 45, 45);
+        let yellow = Color32::from_rgb(240, 180, 20);
+        let away = [egui::Event::PointerMoved(Pos2::new(600.0, 300.0))];
+        let shown = frame(&mut app, vec![]);
+        assert!(app.show_preflight);
+        assert!(!app.preflight_expanded);
+        assert!(glow(&shown, red) && !glow(&shown, yellow));
+        assert!(shown.shapes.iter().any(|s| matches!(&s.shape, Shape::LineSegment { stroke, .. } if stroke.color == Color32::from_rgb(220, 45, 45))));
+        assert_eq!(shown.shapes.iter().filter(|s| matches!(&s.shape, Shape::Circle(circle) if circle.stroke.color == Color32::from_rgb(240, 150, 20))).count(), 2);
+        assert!(text_pos(&shown, &bounds).is_none() && text_pos(&shown, &open).is_none());
+        let compact_pos = shown.shapes.iter().find_map(|clipped| match &clipped.shape {
+            Shape::Text(text) if text.galley.text().starts_with('~') => Some(text.visual_bounding_rect().center()),
+            _ => None,
+        }).expect("compact burn time is drawn");
+        assert!(compact_pos.x > 1500.0 && compact_pos.y > 440.0);
+
+        let hovered = frame(&mut app, vec![egui::Event::PointerMoved(compact_pos)]);
+        let open_pos = text_pos(&hovered, &open).expect("hover expands the open-path badge");
+        let held = frame(&mut app, vec![egui::Event::PointerMoved(open_pos)]);
+        assert!(text_pos(&held, &bounds).is_some(), "hover stays expanded over the details");
+        assert!(text_pos(&frame(&mut app, away.to_vec()), &bounds).is_none());
+        frame(&mut app, vec![egui::Event::PointerMoved(compact_pos)]).drop_without_applying_deltas();
+        click(&mut app, compact_pos);
+        assert!(app.preflight_expanded);
+        let pinned = frame(&mut app, away.to_vec());
+        let bounds_pos = text_pos(&pinned, &bounds).expect("out-of-bounds badge is drawn");
+        let open_pos = text_pos(&pinned, &open).expect("open-path badge is drawn");
+        assert!(bounds_pos.x > 1300.0 && bounds_pos.y > 410.0);
+        click(&mut app, bounds_pos);
+        assert_eq!(app.sel, [bounds_id].into_iter().collect());
+        click(&mut app, open_pos);
+        assert_eq!(app.sel, [open_id].into_iter().collect());
+
+        app.settings.bed_width = 20.0;
+        let wider_bed = frame(&mut app, vec![]);
+        assert!(text_pos(&wider_bed, &bounds).is_none());
+        assert!(text_pos(&wider_bed, &open).is_some());
+        assert!(glow(&wider_bed, yellow) && !glow(&wider_bed, red));
+        app.settings.bed_width = 15.0;
+        frame(&mut app, vec![]).drop_without_applying_deltas();
+
+        click(&mut app, text_pos(&shown, &toggle).expect("toolbar preflight toggle is drawn"));
+        assert!(!app.show_preflight);
+        let hidden = frame(&mut app, vec![]);
+        assert!(text_pos(&hidden, &bounds).is_none() && text_pos(&hidden, &open).is_none());
+        assert!(text_pos(&hidden, &off).is_some());
+        assert!(!glow(&hidden, red) && !glow(&hidden, yellow));
+        assert!(!hidden.shapes.iter().any(|s| matches!(&s.shape, Shape::LineSegment { stroke, .. } if stroke.color == Color32::from_rgb(220, 45, 45))));
+        assert!(!hidden.shapes.iter().any(|s| matches!(&s.shape, Shape::Circle(circle) if circle.stroke.color == Color32::from_rgb(240, 150, 20))));
+
+        let inline_toggle = |output: &egui::FullOutput| {
+            output.shapes.iter().find_map(|clipped| match &clipped.shape {
+                Shape::Text(text) if text.galley.text() == toggle && text.pos.y > 440.0 => {
+                    Some(text.visual_bounding_rect().center())
+                }
+                _ => None,
+            }).expect("inline toggle is drawn")
+        };
+        click(&mut app, inline_toggle(&hidden));
+        assert!(app.show_preflight);
+        let reenabled = frame(&mut app, vec![]);
+        click(&mut app, inline_toggle(&reenabled));
+        assert!(!app.show_preflight);
+        let disabled = frame(&mut app, vec![]);
+        click(&mut app, text_pos(&disabled, &off).unwrap());
+        assert!(!app.preflight_expanded);
+        let collapsed_off = frame(&mut app, away.to_vec());
+        let off_pos = text_pos(&collapsed_off, &off).expect("the disabled pill remains available");
+        let hover_off = frame(&mut app, vec![egui::Event::PointerMoved(off_pos)]);
+        inline_toggle(&hover_off);
+
+        app.project.layers[0].output = false;
+        app.changed();
+        click(&mut app, text_pos(&hidden, &toggle).unwrap());
+        let ready = frame(&mut app, vec![]);
+        assert!(!glow(&ready, red) && !glow(&ready, yellow));
+        let ready_pos = text_pos(&ready, "--").expect("empty compact burn time is drawn");
+        let ready = frame(&mut app, vec![egui::Event::PointerMoved(ready_pos)]);
+        assert!(text_pos(&ready, &i18n::t("preflight.ready")).is_some());
+        assert!(text_pos(&ready, &i18n::tf("preflight.estimate", &[("time", "--")])).is_some());
+    }
+
     fn canvas_frame_with_modifiers(app: &mut App, mut events: Vec<egui::Event>, modifiers: Modifiers) {
         events.insert(0, egui::Event::ModifiersChanged(modifiers));
         canvas_frame(app, events);
@@ -6787,6 +7252,59 @@ mod tests {
     }
 
     #[test]
+    fn advanced_layer_settings_start_collapsed_and_toggle_per_layer() {
+        let mut app = headless_app();
+        app.egui_ctx.global_style_mut(|style| style.animation_time = 0.0);
+        let has_text = |texts: &[(String, Rect)], label| texts.iter().any(|(text, _)| text == label);
+        assert!(!has_text(&layers_frame(&mut app, vec![]), "Advanced"));
+
+        let cut = app.project.layer_for_color([0, 0, 0], LayerMode::Line);
+        let image = app.project.layer_for_color([255, 0, 0], LayerMode::Image);
+        app.project.layer_mut(image).unwrap().dither = Dither::Grayscale;
+        app.cur_layer = Some(cut);
+
+        layers_frame(&mut app, vec![]);
+        let texts = layers_frame(&mut app, vec![]);
+        for label in ["Speed", "Max power", "Passes", "Advanced"] {
+            assert!(has_text(&texts, label), "{label} should be visible");
+        }
+        for label in ["Air assist", "Kerf offset", "Lead-in"] {
+            assert!(!has_text(&texts, label), "{label} should be collapsed");
+        }
+        click_layers(&mut app, find_text(&texts, "Advanced").center());
+        let texts = layers_frame(&mut app, vec![]);
+        for label in ["Air assist", "Kerf offset", "Lead-in"] {
+            assert!(has_text(&texts, label), "{label} should be expanded");
+        }
+
+        app.cur_layer = Some(image);
+        let texts = layers_frame(&mut app, vec![]);
+        for label in ["Min power", "Overscan", "Dither"] {
+            assert!(!has_text(&texts, label), "{label} should be collapsed on the image layer");
+        }
+        click_layers(&mut app, find_text(&texts, "Advanced").center());
+        let texts = layers_frame(&mut app, vec![]);
+        for label in ["Min power", "Overscan", "Dither"] {
+            assert!(has_text(&texts, label), "{label} should be expanded on the image layer");
+        }
+        click_layers(&mut app, find_text(&texts, "Advanced").center());
+        let texts = layers_frame(&mut app, vec![]);
+        assert!(!has_text(&texts, "Dither"));
+
+        app.cur_layer = Some(cut);
+        assert!(has_text(&layers_frame(&mut app, vec![]), "Kerf offset"));
+        assert!(app.undo.is_empty());
+        assert!(!app.is_dirty());
+
+        app.run_transition(&app.egui_ctx.clone(), PendingUnsaved::New);
+        let new_cut = app.project.layer_for_color([0, 0, 0], LayerMode::Line);
+        assert_eq!(new_cut, cut);
+        let texts = layers_frame(&mut app, vec![]);
+        assert!(has_text(&texts, "Advanced"));
+        assert!(!has_text(&texts, "Kerf offset"));
+    }
+
+    #[test]
     fn layer_slider_drag_coalesces_into_single_undo_step() {
         let mut app = headless_app();
         let lid = app.project.layer_for_color([0, 0, 0], LayerMode::Line);
@@ -6850,6 +7368,7 @@ mod tests {
     #[test]
     fn direct_layer_edits_record_undo_and_coalesce_continuous_controls() {
         let mut app = headless_app();
+        app.egui_ctx.global_style_mut(|style| style.animation_time = 0.0);
         let l0 = app.project.layer_for_color([0, 0, 0], LayerMode::Line);
         let l1 = app.project.layer_for_color([255, 0, 0], LayerMode::Fill);
         app.cur_layer = Some(l0);
@@ -6882,6 +7401,8 @@ mod tests {
         assert_eq!(app.undo.len(), 1);
 
         // 2. Discrete checkbox edit (Air assist) records its own undo step.
+        let texts = layers_frame(&mut app, vec![]);
+        click_layers(&mut app, find_text(&texts, "Advanced").center());
         let texts = layers_frame(&mut app, vec![]);
         let air_rect = find_text(&texts, "M8");
         let air_before = app.project.layer(l0).unwrap().air_assist;

@@ -79,6 +79,13 @@ pub struct Status {
     pub wco: [f64; 3],
     pub feed: f64,
     pub spindle: f64,
+    /// Coordinates in this report, without substituting zeros for unknown positions.
+    pub checkpoint_wpos: Option<[f64; 2]>,
+    pub checkpoint_mpos: Option<[f64; 3]>,
+    /// A valid work offset was reported on the current connection.
+    pub has_wco: bool,
+    /// Exact streamed-job acknowledgment count when this report was received.
+    pub stream_acked: Option<usize>,
     /// Percent complete of a file running from SD (`|SD:12.34,/job.gcode`).
     pub sd_progress: Option<f64>,
     /// The report carries an `SD:` field, i.e. a file job is active on the controller
@@ -113,14 +120,21 @@ pub fn parse_status(line: &str, st: &mut Status) -> bool {
     let Some(inner) = line.strip_prefix('<').and_then(|l| l.strip_suffix('>')) else { return false };
     let mut parts = inner.split('|');
     st.state = parts.next().unwrap_or("").to_string();
-    let triple = |v: &str| -> [f64; 3] {
+    let triple = |v: &str| {
         let mut a = [0.0; 3];
+        let mut known = true;
+        let mut axes = 0;
         for (i, x) in v.split(',').take(3).enumerate() {
-            a[i] = x.parse().unwrap_or(0.0);
+            let value = x.parse::<f64>();
+            known &= value.as_ref().is_ok_and(|axis| axis.is_finite());
+            a[i] = value.unwrap_or(0.0);
+            axes += 1;
         }
-        a
+        (a, (known && axes >= 2).then_some(a))
     };
     let mut wpos = None;
+    let mut reported_wpos = None;
+    let mut reported_mpos = None;
     st.sd_progress = None;
     st.sd_active = false;
     for p in parts {
@@ -130,11 +144,15 @@ pub fn parse_status(line: &str, st: &mut Status) -> bool {
             continue;
         }
         if let Some(v) = p.strip_prefix("MPos:") {
-            st.mpos = triple(v);
+            (st.mpos, reported_mpos) = triple(v);
         } else if let Some(v) = p.strip_prefix("WPos:") {
-            wpos = Some(triple(v));
+            let (pos, reported) = triple(v);
+            wpos = Some(pos);
+            reported_wpos = reported;
         } else if let Some(v) = p.strip_prefix("WCO:") {
-            st.wco = triple(v);
+            let (pos, reported) = triple(v);
+            st.wco = pos;
+            st.has_wco = reported.is_some();
         } else if let Some(v) = p.strip_prefix("FS:") {
             let mut it = v.split(',');
             st.feed = it.next().and_then(|x| x.parse().ok()).unwrap_or(0.0);
@@ -148,6 +166,12 @@ pub fn parse_status(line: &str, st: &mut Status) -> bool {
             *m = w[i] + st.wco[i];
         }
     }
+    st.checkpoint_wpos = reported_wpos.map(|w| [w[0], w[1]]).or_else(|| {
+        reported_mpos.filter(|_| st.has_wco).map(|m| [m[0] - st.wco[0], m[1] - st.wco[1]])
+    }).filter(|w| w.iter().all(|axis| axis.is_finite()));
+    st.checkpoint_mpos = reported_mpos.or_else(|| {
+        reported_wpos.filter(|_| st.has_wco).map(|w| std::array::from_fn(|i| w[i] + st.wco[i]))
+    }).filter(|m| m.iter().all(|axis| axis.is_finite()));
     true
 }
 
@@ -466,6 +490,7 @@ impl Worker {
 
     fn attach_transport(&mut self, port: &str, transport: Box<dyn Transport>) {
         self.port = Some(transport);
+        self.status = Status::default();
         let now = Instant::now();
         self.link = LinkState::Booting { since: now, last_rx: now, probe_sent: false };
         self.log(LogKind::Info, format!("Opened {port}, waiting for controller…"));
@@ -495,6 +520,7 @@ impl Worker {
             if self.job_active && self.sd_job && self.status.sd_active && self.job.is_empty() {
                 self.sd_seen = true;
             }
+            self.status.stream_acked = (self.job_active && !self.sd_job).then_some(self.job_done);
             self.emit(DevEvent::Status(self.status.clone()));
             if let Some(t) = self.stop_at
                 && (self.status.state.starts_with("Hold:0") || Instant::now() > t)
@@ -2226,6 +2252,22 @@ mod tests {
         let body = bodies.recv_timeout(Duration::from_secs(1)).unwrap();
         assert!(body.contains("filename=\"/job.gcode\"") && body.contains("G1 X2 S5"));
         assert!(logs.iter().any(|l| l.contains("running /job.gcode from SD")), "{logs:?}");
+    }
+
+    #[test]
+    fn streamed_status_captures_exact_ack_count_and_known_positions() {
+        let (mut w, ev, _, _, _) = test_worker(vec![], false);
+        start_job(&mut w, 8);
+        w.feed_rx(b"ok\nok\n<Hold:0|MPos:3,4,0>\n<Hold:0|WPos:1.25,2.5,0|WCO:2,3,0>\n<Hold:0|WPos:bad,2,0>\n");
+        let positions: Vec<_> = ev.try_iter().filter_map(|event| match event {
+            DevEvent::Status(status) => Some((status.stream_acked, status.checkpoint_wpos, status.checkpoint_mpos)),
+            _ => None,
+        }).collect();
+        assert_eq!(positions, [
+            (Some(2), None, Some([3.0, 4.0, 0.0])),
+            (Some(2), Some([1.25, 2.5]), Some([3.25, 5.5, 0.0])),
+            (Some(2), None, None),
+        ]);
     }
 
     #[test]
