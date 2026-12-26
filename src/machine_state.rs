@@ -4,7 +4,7 @@
 //! applying [`DevEvent`] transitions and returning [`MachineEffect`] values so callers
 //! (GUI or headless) can react without duplicating state-machine logic.
 
-use std::time::Instant;
+use std::time::{Duration, Instant};
 
 use crate::device::{self, DevEvent, LogKind, Status};
 use crate::discover;
@@ -58,6 +58,67 @@ impl JobRun {
     pub fn elapsed_secs(&self) -> f64 {
         self.started.elapsed().as_secs_f64()
     }
+
+    fn stream_eta(&self, elapsed: f64, first_ack: Option<(usize, f64)>) -> Option<f64> {
+        // Acknowledged lines can still be executing in the planner.
+        if self.total == 0 || self.done >= self.total {
+            return None;
+        }
+        // Don't count the initial burst of acknowledgments as sustained throughput.
+        if let Some((done, at)) = first_ack {
+            let observed = self.done.saturating_sub(done) as f64;
+            let duration = elapsed - at;
+            if observed / self.total as f64 >= 0.01 && duration >= 1.0 {
+                return Some(duration * (self.total - self.done) as f64 / observed);
+            }
+        }
+        let remaining = self.estimate - elapsed;
+        (remaining.is_finite() && remaining > 0.0).then_some(remaining)
+    }
+}
+
+#[derive(Debug, PartialEq, Eq)]
+pub struct PlannerFill {
+    pub used: u32,
+    pub capacity: u32,
+    pub starved: bool,
+}
+
+pub struct StreamTelemetry {
+    pub feed: Option<f64>,
+    pub planner: Option<PlannerFill>,
+    pub eta: Option<f64>,
+}
+
+#[derive(Default)]
+struct StreamTiming {
+    first_ack: Option<(usize, f64)>,
+    pause_started: Option<Instant>,
+    paused: Duration,
+}
+
+impl StreamTiming {
+    fn update_hold(&mut self, held: bool, now: Instant) {
+        if held {
+            self.pause_started.get_or_insert(now);
+        } else if let Some(started) = self.pause_started.take() {
+            self.paused += now.saturating_duration_since(started);
+        }
+    }
+
+    fn active_elapsed(&self, job: &JobRun, now: Instant) -> f64 {
+        self.pause_started.unwrap_or(now).saturating_duration_since(job.started).saturating_sub(self.paused).as_secs_f64()
+    }
+
+    fn record_progress(&mut self, job: &JobRun, now: Instant) {
+        if job.done > 0 && job.done < job.total && self.first_ack.is_none() {
+            self.first_ack = Some((job.done, self.active_elapsed(job, now)));
+        }
+    }
+
+    fn eta(&self, job: &JobRun, now: Instant) -> Option<f64> {
+        if self.pause_started.is_some() { None } else { job.stream_eta(self.active_elapsed(job, now), self.first_ack) }
+    }
 }
 
 pub fn completion_message(name: &str, timing: Option<(f64, f64)>) -> String {
@@ -94,7 +155,9 @@ pub enum MachineEffect {
 pub struct MachineState {
     conn: Conn,
     status: Option<Status>,
+    planner_cap: u32,
     job: Option<JobRun>,
+    stream_timing: Option<StreamTiming>,
     upload: Option<(usize, usize)>,
     conn_port: String,
     detected_baud: Option<u32>,
@@ -149,6 +212,24 @@ impl MachineState {
         self.job.as_ref()
     }
 
+    pub fn stream_telemetry(&self) -> Option<StreamTelemetry> {
+        let job = self.job.as_ref()?;
+        let timing = self.stream_timing.as_ref()?;
+        let feed = self.status.as_ref().map(|s| s.feed).filter(|f| f.is_finite() && *f >= 0.0);
+        let planner = self.status.as_ref().and_then(|s| {
+            let avail = s.buf_planner?;
+            let capacity = self.planner_cap;
+            if capacity == 0 {
+                return None;
+            }
+            let used = capacity.saturating_sub(avail);
+            let starved = s.state == "Run" && job.fraction() < 0.95 && job.done < job.total && used <= capacity / 5;
+            Some(PlannerFill { used, capacity, starved })
+        });
+        let eta = if self.is_held() { None } else { timing.eta(job, Instant::now()) };
+        Some(StreamTelemetry { feed, planner, eta })
+    }
+
     pub fn upload(&self) -> Option<(usize, usize)> {
         self.upload
     }
@@ -186,14 +267,22 @@ impl MachineState {
 
     pub fn begin_job(&mut self, job: JobRun) {
         self.job = Some(job);
+        self.stream_timing = Some(StreamTiming::default());
+    }
+
+    pub fn begin_frame(&mut self, job: JobRun) {
+        self.job = Some(job);
+        self.stream_timing = None;
     }
 
     pub fn begin_sd_job(&mut self, job: JobRun) {
         self.upload = None;
         self.job = Some(job);
+        self.stream_timing = None;
     }
 
     pub fn take_job(&mut self) -> Option<JobRun> {
+        self.stream_timing = None;
         self.job.take()
     }
 
@@ -203,6 +292,7 @@ impl MachineState {
                 self.conn = Conn::Connecting;
                 self.conn_port = port.clone();
                 self.detected_baud = None;
+                self.planner_cap = 0;
                 MachineEffect::Connecting { port }
             }
             DevEvent::Connected(banner) => {
@@ -212,19 +302,27 @@ impl MachineState {
             DevEvent::Rehandshaking => {
                 self.conn = Conn::Rehandshaking;
                 self.status = None;
+                self.planner_cap = 0;
                 MachineEffect::Rehandshaking
             }
             DevEvent::Disconnected(error) => {
                 self.conn = Conn::Disconnected;
                 self.status = None;
+                self.planner_cap = 0;
                 self.upload = None;
-                let aborted_job = self.job.take();
+                let aborted_job = self.take_job();
                 MachineEffect::Disconnected { error, aborted_job }
             }
             DevEvent::Log(kind, msg) => MachineEffect::Log(kind, msg),
             DevEvent::Status(status) => {
                 if self.conn == Conn::Rehandshaking {
                     self.conn = Conn::Connected;
+                }
+                if let Some(avail) = status.buf_planner {
+                    self.planner_cap = self.planner_cap.max(avail);
+                }
+                if let Some(timing) = &mut self.stream_timing {
+                    timing.update_hold(status.state.starts_with("Hold"), Instant::now());
                 }
                 self.status = Some(status);
                 MachineEffect::None
@@ -246,12 +344,15 @@ impl MachineState {
                 if let Some(job) = &mut self.job {
                     job.done = done;
                     job.total = total;
+                    if let Some(timing) = &mut self.stream_timing {
+                        timing.record_progress(job, Instant::now());
+                    }
                 }
                 MachineEffect::None
             }
             DevEvent::JobFinished { ok, msg } => {
                 self.upload = None;
-                let job = self.job.take();
+                let job = self.take_job();
                 let (name, acked) = job.as_ref().map(|j| (j.name.clone(), j.done)).unwrap_or_default();
                 let last_pos = self.status.as_ref().map(|s| s.wpos());
                 let message = match job.as_ref() {
@@ -280,8 +381,9 @@ impl MachineState {
         }
         self.conn = Conn::Disconnected;
         self.status = None;
+        self.planner_cap = 0;
         self.upload = None;
-        let aborted_job = self.job.take();
+        let aborted_job = self.take_job();
         MachineEffect::WorkerStopped {
             message: "Connection worker stopped unexpectedly; restart RigelCut",
             aborted_job,
@@ -398,9 +500,91 @@ mod tests {
         st.apply_event(DevEvent::Connecting(device::SIMULATOR.into()));
         st.apply_event(DevEvent::Connected("Sim".into()));
         assert_eq!(st.connection_label("", false), "Simulator");
-        st.begin_job(JobRun::new("Frame", 4, 0.0, None));
+        st.begin_frame(JobRun::new("Frame", 4, 0.0, None));
         assert!(matches!(st.worker_disconnected(), MachineEffect::WorkerStopped { .. }));
         assert!(st.is_disconnected());
         assert!(!st.is_busy());
+    }
+
+    #[test]
+    fn stream_telemetry_exposes_planner_fill_and_warns_only_mid_stream() {
+        fn status(machine: &mut MachineState, state: &str, avail: Option<u32>) {
+            machine.apply_event(DevEvent::Status(Status { state: state.into(), buf_planner: avail, feed: 600.0, ..Default::default() }));
+        }
+
+        let mut st = MachineState::new();
+        assert!(st.stream_telemetry().is_none());
+        st.begin_frame(JobRun::new("Frame", 4, 0.0, None));
+        assert!(st.stream_telemetry().is_none());
+        st.begin_sd_job(JobRun::new("SD job", 1000, 50.0, None));
+        assert!(st.stream_telemetry().is_none());
+        st.begin_job(JobRun::new("Job", 100, 50.0, None));
+        assert!(st.stream_telemetry().unwrap().feed.is_none());
+        status(&mut st, "Run", Some(0));
+        assert!(st.stream_telemetry().unwrap().planner.is_none());
+        status(&mut st, "Idle", Some(16));
+        assert_eq!(st.stream_telemetry().unwrap().planner, Some(PlannerFill { used: 0, capacity: 16, starved: false }));
+        status(&mut st, "Run", Some(2));
+        let hud = st.stream_telemetry().unwrap();
+        assert_eq!(hud.feed, Some(600.0));
+        assert_eq!(hud.planner, Some(PlannerFill { used: 14, capacity: 16, starved: false }));
+        status(&mut st, "Run", Some(13));
+        assert_eq!(st.stream_telemetry().unwrap().planner, Some(PlannerFill { used: 3, capacity: 16, starved: true }));
+        status(&mut st, "Hold:0", Some(16));
+        let hud = st.stream_telemetry().unwrap();
+        assert!(!hud.planner.unwrap().starved);
+        assert!(hud.eta.is_none());
+        st.apply_event(DevEvent::Progress { done: 96, total: 100 });
+        status(&mut st, "Run", Some(15));
+        assert!(!st.stream_telemetry().unwrap().planner.unwrap().starved);
+        status(&mut st, "Run", None);
+        assert!(st.stream_telemetry().unwrap().planner.is_none());
+        st.apply_event(DevEvent::Rehandshaking);
+        status(&mut st, "Idle", Some(8));
+        assert_eq!(st.stream_telemetry().unwrap().planner, Some(PlannerFill { used: 0, capacity: 8, starved: false }));
+        st.apply_event(DevEvent::JobFinished { ok: true, msg: "Job complete".into() });
+        assert!(st.stream_telemetry().is_none());
+    }
+
+    #[test]
+    fn stream_eta_uses_ack_rate_with_a_static_startup_fallback() {
+        let mut job = JobRun::new("Job", 1000, 120.0, None);
+        assert_eq!(job.stream_eta(0.0, None), Some(120.0));
+        let first_ack = Some((100, 1.0));
+        job.done = 100;
+        assert_eq!(job.stream_eta(1.0, first_ack), Some(119.0));
+        job.done = 105;
+        assert_eq!(job.stream_eta(10.0, first_ack), Some(110.0));
+        job.done = 200;
+        assert_eq!(job.stream_eta(1.5, first_ack), Some(118.5));
+        assert_eq!(job.stream_eta(21.0, first_ack), Some(160.0));
+        job.done = 1000;
+        assert_eq!(job.stream_eta(80.0, first_ack), None);
+        assert_eq!(JobRun::new("Job", 0, 120.0, None).stream_eta(0.0, None), None);
+        assert_eq!(JobRun::new("Job", 100, 120.0, None).stream_eta(121.0, None), None);
+        assert_eq!(JobRun::new("Job", 100, 0.0, None).stream_eta(0.0, None), None);
+        assert_eq!(JobRun::new("Job", 100, f64::NAN, None).stream_eta(0.0, None), None);
+    }
+
+    #[test]
+    fn stream_eta_excludes_hold_duration_after_resume() {
+        let mut job = JobRun::new("Job", 1000, 120.0, None);
+        let start = job.started;
+        let at = |seconds| start + Duration::from_secs(seconds);
+        let mut timing = StreamTiming::default();
+
+        timing.update_hold(true, at(10));
+        timing.update_hold(true, at(20));
+        job.done = 100;
+        timing.record_progress(&job, at(60));
+        assert_eq!(timing.eta(&job, at(60)), None);
+        timing.update_hold(false, at(70));
+        assert_eq!(timing.eta(&job, at(70)), Some(110.0));
+
+        job.done = 200;
+        assert_eq!(timing.eta(&job, at(90)), Some(160.0));
+        timing.update_hold(true, at(90));
+        timing.update_hold(false, at(150));
+        assert_eq!(timing.eta(&job, at(150)), Some(160.0));
     }
 }
