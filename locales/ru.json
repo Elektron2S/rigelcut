@@ -56,6 +56,8 @@
     "menu.help.language_downloading": "Загрузка {language}…",
     "menu.help.language_applied": "Язык изменен на {language}.",
     "menu.help.language_download_failed": "Не удалось загрузить языковой пакет {language}: {error}",
+    "menu.help.copy_support_bundle": "Копировать данные для поддержки",
+    "menu.help.support_bundle_copied": "Данные для поддержки скопированы в буфер обмена.",
     "menu.help.about": "О RigelCut…",
     "toolbar.select": "↖ Выбрать",
     "toolbar.select_tip": "Выбрать / переместить (Esc)",

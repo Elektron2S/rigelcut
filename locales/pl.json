@@ -56,6 +56,8 @@
     "menu.help.language_downloading": "Pobieranie pakietu {language}…",
     "menu.help.language_applied": "Ustawiono język: {language}.",
     "menu.help.language_download_failed": "Nie można pobrać pakietu językowego {language}: {error}",
+    "menu.help.copy_support_bundle": "Kopiuj pakiet diagnostyczny",
+    "menu.help.support_bundle_copied": "Skopiowano pakiet diagnostyczny do schowka.",
     "menu.help.about": "Informacje o RigelCut…",
     "toolbar.select": "↖ Zaznacz",
     "toolbar.select_tip": "Zaznacz / przesuń (Esc)",

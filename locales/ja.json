@@ -56,6 +56,8 @@
     "menu.help.language_downloading": "{language} をダウンロード中…",
     "menu.help.language_applied": "言語を {language} に切り替えました。",
     "menu.help.language_download_failed": "{language} 言語パックのダウンロードに失敗しました: {error}",
+    "menu.help.copy_support_bundle": "サポート情報をコピー",
+    "menu.help.support_bundle_copied": "サポート情報をクリップボードにコピーしました。",
     "menu.help.about": "RigelCut について…",
     "toolbar.select": "↖ 選択",
     "toolbar.select_tip": "選択 / 移動 (Esc)",

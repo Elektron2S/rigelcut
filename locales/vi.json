@@ -56,6 +56,8 @@
     "menu.help.language_downloading": "Đang tải xuống {language}…",
     "menu.help.language_applied": "Đã chuyển ngôn ngữ sang {language}.",
     "menu.help.language_download_failed": "Không thể tải xuống gói ngôn ngữ {language}: {error}",
+    "menu.help.copy_support_bundle": "Sao chép gói thông tin hỗ trợ",
+    "menu.help.support_bundle_copied": "Đã sao chép gói thông tin hỗ trợ vào bảng tạm.",
     "menu.help.about": "Giới thiệu về RigelCut…",
     "toolbar.select": "↖ Chọn",
     "toolbar.select_tip": "Chọn / di chuyển (Esc)",

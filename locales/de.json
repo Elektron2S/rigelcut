@@ -56,6 +56,8 @@
     "menu.help.language_downloading": "{language} wird heruntergeladen…",
     "menu.help.language_applied": "Sprache auf {language} umgestellt.",
     "menu.help.language_download_failed": "Sprachpaket für {language} konnte nicht heruntergeladen werden: {error}",
+    "menu.help.copy_support_bundle": "Supportpaket kopieren",
+    "menu.help.support_bundle_copied": "Supportpaket wurde in die Zwischenablage kopiert.",
     "menu.help.about": "Über RigelCut…",
     "toolbar.select": "↖ Auswählen",
     "toolbar.select_tip": "Auswählen / verschieben (Esc)",

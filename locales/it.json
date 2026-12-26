@@ -56,6 +56,8 @@
     "menu.help.language_downloading": "Download di {language}…",
     "menu.help.language_applied": "Lingua impostata su {language}.",
     "menu.help.language_download_failed": "Impossibile scaricare il pacchetto lingua {language}: {error}",
+    "menu.help.copy_support_bundle": "Copia il pacchetto di supporto",
+    "menu.help.support_bundle_copied": "Pacchetto di supporto copiato negli appunti.",
     "menu.help.about": "Informazioni su RigelCut…",
     "toolbar.select": "↖ Seleziona",
     "toolbar.select_tip": "Seleziona / sposta (Esc)",

@@ -56,6 +56,8 @@
     "menu.help.language_downloading": "Téléchargement de {language}…",
     "menu.help.language_applied": "Langue définie sur {language}.",
     "menu.help.language_download_failed": "Impossible de télécharger le pack de langue {language} : {error}",
+    "menu.help.copy_support_bundle": "Copier le dossier de diagnostic",
+    "menu.help.support_bundle_copied": "Dossier de diagnostic copié dans le presse-papiers.",
     "menu.help.about": "À propos de RigelCut…",
     "toolbar.select": "↖ Sélection",
     "toolbar.select_tip": "Sélectionner / déplacer (Échap)",

@@ -56,6 +56,8 @@
     "menu.help.language_downloading": "جارٍ تنزيل {language}…",
     "menu.help.language_applied": "تم تغيير اللغة إلى {language}.",
     "menu.help.language_download_failed": "تعذر تنزيل حزمة اللغة {language}: {error}",
+    "menu.help.copy_support_bundle": "نسخ حزمة الدعم",
+    "menu.help.support_bundle_copied": "تم نسخ حزمة الدعم إلى الحافظة.",
     "menu.help.about": "حول RigelCut…",
     "toolbar.select": "↖ تحديد",
     "toolbar.select_tip": "تحديد / تحريك (Esc)",
