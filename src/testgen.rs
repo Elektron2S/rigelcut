@@ -711,25 +711,32 @@ impl Occupancy {
 /// rectangle drawn for the sheet does not make its inside count as taken.
 /// None when the bed has no room left.
 pub fn find_free_origin(project: &Project, t: &TestParams, bed: (f64, f64)) -> Option<P> {
-    find_free_rect_origin(project, t.origin, t.footprint(), bed)
+    find_free_rect_origin(project, t.origin, t.footprint(), bed, 0.0)
 }
 
-pub(crate) fn find_free_rect_origin(project: &Project, origin: P, (w, h): (f64, f64), bed: (f64, f64)) -> Option<P> {
-    if w > bed.0 || h > bed.1 {
+pub(crate) fn find_free_rect_origin(project: &Project, origin: P, (w, h): (f64, f64), bed: (f64, f64), x_margin: f64) -> Option<P> {
+    let (xmax, ymax) = (bed.0 - w - x_margin, bed.1 - h);
+    if xmax + 1e-9 < x_margin || ymax < 0.0 {
         return None;
     }
+    let xmax = xmax.max(x_margin);
     let occ = Occupancy::build(project, bed);
-    let fits = |x: f64, y: f64| x >= 0.0 && y >= 0.0 && x + w <= bed.0 + 1e-9 && y + h <= bed.1 + 1e-9 && occ.is_free(x, y, w, h, PLACE_CLEARANCE);
+    let fits = |x: f64, y: f64| x >= x_margin && y >= 0.0 && x <= xmax + 1e-9 && y <= ymax + 1e-9 && occ.is_free(x, y, w, h, PLACE_CLEARANCE);
     if fits(origin.x, origin.y) {
         return Some(origin);
     }
+    if x_margin > 0.0 {
+        let clamped = P::new(origin.x.clamp(x_margin, xmax), origin.y.clamp(0.0, ymax));
+        if fits(clamped.x, clamped.y) {
+            return Some(clamped);
+        }
+    }
     let mut best: Option<(f64, P)> = None;
-    let (xmax, ymax) = (bed.0 - w, bed.1 - h);
     let steps = |max: f64| (max / occ.res).floor() as usize;
     for iy in 0..=steps(ymax) {
         let y = iy as f64 * occ.res;
-        for ix in 0..=steps(xmax) {
-            let x = ix as f64 * occ.res;
+        let xs = (0..=steps(xmax - x_margin)).map(|ix| x_margin + ix as f64 * occ.res);
+        for x in xs.chain((x_margin > 0.0).then_some(xmax)) {
             let d = (x - origin.x).hypot(y - origin.y);
             if best.is_some_and(|(bd, _)| d >= bd) {
                 continue;

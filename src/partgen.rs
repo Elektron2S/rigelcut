@@ -3,7 +3,7 @@
 use anyhow::{Context, Result, ensure};
 
 use crate::geom::{Affine, P};
-use crate::model::{LayerMode, ObjKind, Object, PathData, Project};
+use crate::model::{Layer, LayerMode, ObjKind, Object, PathData, Project};
 use crate::{i18n, import, testgen};
 
 mod codes;
@@ -287,8 +287,15 @@ pub fn add_part(
     params.validate(bed, tol)?;
     let requested = params.origin();
     let (w, h) = params.footprint();
+    let geometry = match params.kind {
+        PartKind::FingerBox => params.finger_box.geometry(tol)?,
+        PartKind::KerfGauge => params.kerf_gauge.geometry(tol)?,
+        PartKind::QrBarcode => params.code.geometry(tol)?,
+        PartKind::SerialBatch => params.serial_batch.geometry(tol)?,
+    };
     let origin = if auto_place {
-        testgen::find_free_rect_origin(project, requested, (w, h), bed).with_context(|| {
+        let overscan = if geometry.fill.is_empty() { 0.0 } else { Layer::with_mode(0, [0, 0, 0], LayerMode::Fill).overscan };
+        testgen::find_free_rect_origin(project, requested, (w, h), bed, overscan).with_context(|| {
             format!("no free space for a {w:.1} × {h:.1} mm part on the {:.1} × {:.1} mm bed", bed.0, bed.1)
         })?
     } else {
@@ -303,12 +310,6 @@ pub fn add_part(
         requested
     };
 
-    let geometry = match params.kind {
-        PartKind::FingerBox => params.finger_box.geometry(tol)?,
-        PartKind::KerfGauge => params.kerf_gauge.geometry(tol)?,
-        PartKind::QrBarcode => params.code.geometry(tol)?,
-        PartKind::SerialBatch => params.serial_batch.geometry(tol)?,
-    };
     let ids = geometry.append_to(project, origin);
     Ok(AddedPart { ids, origin, moved: origin != requested })
 }
@@ -934,6 +935,32 @@ mod tests {
         p.serial_batch.count = 2;
         p.serial_batch.start = u32::MAX;
         assert!(generate(&mut project, &p, BED, TOL).unwrap_err().to_string().contains("supported range"));
+    }
+
+    #[test]
+    fn automatic_placement_reserves_overscan_only_for_engraving() {
+        let mut p = PartParams::defaults(PartKind::KerfGauge);
+        let (w, h) = p.footprint();
+        let bed = (w + 18.0, h);
+        for x in [0.0, bed.0 - w] {
+            p.set_origin(P::new(x, 0.0));
+            for include_labels in [true, false] {
+                p.kerf_gauge.include_labels = include_labels;
+                let mut project = Project::default();
+                let added = add_part(&mut project, &p, bed, TOL, true).unwrap();
+                assert_eq!(added.moved, include_labels);
+                if let Some(layer) = project.layers.iter().find(|layer| layer.mode == LayerMode::Fill) {
+                    assert!(added.origin.x >= layer.overscan);
+                    assert!(added.origin.x + w + layer.overscan <= bed.0 + 1e-9);
+                } else {
+                    assert_eq!(added.origin, p.origin());
+                }
+            }
+        }
+        p.kerf_gauge.include_labels = true;
+        let mut project = Project::default();
+        assert!(add_part(&mut project, &p, (w, h), TOL, true).unwrap_err().to_string().contains("no free space"));
+        assert!(project.objects.is_empty() && project.layers.is_empty());
     }
 
     #[test]
