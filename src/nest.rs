@@ -39,7 +39,7 @@
 use std::collections::{HashMap, HashSet};
 
 use crate::geom::{Affine, BBox, P, point_in_polygon, segments_touch};
-use crate::model::{LayerMode, ObjKind, Object, PathData, Project};
+use crate::model::{LayerMode, LeadKind, ObjKind, Object, PathData, Project};
 
 /// Largest number of copies a single fill may add.
 pub const MAX_COPIES: usize = 5000;
@@ -747,7 +747,15 @@ pub fn prepare_auto_nest(project: &Project, selected_ids: &[u64], bed: &BBox, op
             continue;
         }
         let shape = object_shape(o, layer.mode, true);
-        let kerf_expand = if input.opts.use_layer_kerf && layer.mode == LayerMode::Line { layer.kerf_offset.max(0.0) } else { 0.0 };
+        let kerf = if input.opts.use_layer_kerf && layer.mode == LayerMode::Line { layer.kerf_offset.max(0.0) } else { 0.0 };
+        let lead_in = if layer.mode == LayerMode::Line && shape.paths.iter().any(|p| p.closed) {
+            // A quarter-circle lead starts one radius away along each seam axis.
+            let reach = if layer.lead_in_kind == LeadKind::Arc { std::f64::consts::SQRT_2 } else { 1.0 };
+            layer.lead_in.max(0.0) * reach
+        } else {
+            0.0
+        };
+        let kerf_expand = kerf + lead_in;
         if selected.is_empty() || selected.contains(&o.id) {
             let bbox = shape.bbox();
             input.items.push(AutoNestItem { ids: vec![o.id], shapes: vec![shape], bbox, kerf_expand });
@@ -1088,6 +1096,26 @@ mod tests {
         assert_eq!(result.placements[0].angle, 90.0);
         assert!(b.contains_box(&result.after_bbox));
         assert!((result.after_bbox.height() - 18.0).abs() < 1e-9);
+    }
+
+    #[test]
+    fn auto_nest_reserves_bed_clearance_for_closed_cut_lead_ins() {
+        let mut p = Project::default();
+        p.layers.push(Layer::with_mode(0, [0, 0, 0], LayerMode::Line));
+        let id = add_rect(&mut p, 0, 15.0, 10.0, 8.0, 5.0);
+        let b = bed(40.0, 30.0);
+        let opts = AutoNestOptions { use_layer_kerf: false, ..auto_opts() };
+        let without_lead = auto_nest(&prepare_auto_nest(&p, &[id], &b, opts.clone()));
+        p.layers[0].lead_in = 2.0;
+        let with_lead = auto_nest(&prepare_auto_nest(&p, &[id], &b, opts.clone()));
+        assert_eq!(with_lead.unplaced, 0);
+        assert_eq!(with_lead.after_bbox.min.x - without_lead.after_bbox.min.x, 2.0);
+        assert_eq!(with_lead.after_bbox.min.y - without_lead.after_bbox.min.y, 2.0);
+        p.layers[0].lead_in_kind = LeadKind::Arc;
+        let with_arc = auto_nest(&prepare_auto_nest(&p, &[id], &b, opts));
+        assert_eq!(with_arc.unplaced, 0);
+        assert!(with_arc.after_bbox.min.x - without_lead.after_bbox.min.x >= 2.0 * std::f64::consts::SQRT_2);
+        assert!(with_arc.after_bbox.min.y - without_lead.after_bbox.min.y >= 2.0 * std::f64::consts::SQRT_2);
     }
 
     #[test]
