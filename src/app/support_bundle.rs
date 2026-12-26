@@ -61,7 +61,14 @@ fn redact_locations(mut line: &str) -> String {
                         .map(|end| end + 1)
                 });
             let end = quoted_end
-                .or_else(|| location.find(": "))
+                .or_else(|| {
+                    location
+                        .match_indices([':', '：'])
+                        .find_map(|(index, delimiter)| {
+                            (delimiter == "：" || location[index..].starts_with(": "))
+                                .then_some(index)
+                        })
+                })
                 .unwrap_or(location.len());
             redacted.push_str("[redacted path]");
             line = &location[end..];
@@ -271,6 +278,17 @@ mod tests {
                 "Reading project [redacted path]: Access denied\n",
                 "Controller /dev/ttyUSB0: Permission denied",
             )
+        );
+    }
+
+    #[test]
+    fn preserves_preset_read_failure_after_full_width_colon() {
+        assert_eq!(
+            error_text(Some(concat!(
+                "/Users/alice/presets.json を読み込めませんでした：Permission denied\n",
+                "无法读取 /home/alice/presets.json：Permission denied",
+            ))),
+            "[redacted path]：Permission denied\n无法读取 [redacted path]：Permission denied",
         );
     }
 }
