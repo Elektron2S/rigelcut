@@ -19,20 +19,74 @@ fn endpoint(port: &str) -> &str {
     port
 }
 
-fn error_text(error: Option<&str>, ports: [&str; 2]) -> String {
-    let mut error = error
-        .map(str::trim)
-        .filter(|error| !error.is_empty())
-        .unwrap_or("None")
-        .to_owned();
-    for port in ports {
-        if !port.is_empty() && endpoint(port) != port {
-            error = error.replace(port, endpoint(port));
+fn redact_locations(mut line: &str) -> String {
+    let mut redacted = String::with_capacity(line.len());
+    while let Some((start, path)) = line.char_indices().find_map(|(index, ch)| {
+        let tail = &line[index..];
+        let bytes = tail.as_bytes();
+        let scheme_char = |b: &u8| b.is_ascii_alphanumeric() || matches!(b, b'+' | b'-' | b'.');
+        if tail.starts_with("/home/")
+            || tail.starts_with("/Users/")
+            || (ch.is_ascii_alphabetic()
+                && matches!(bytes, [_, b':', b'/' | b'\\', ..])
+                && !matches!(bytes, [_, b':', b'/', b'/', ..]))
+        {
+            Some((index, true))
+        } else if ch.is_ascii_alphabetic()
+            && (index == 0 || !scheme_char(&line.as_bytes()[index - 1]))
+        {
+            let scheme_len = bytes.iter().take_while(|b| scheme_char(b)).count();
+            tail[scheme_len..]
+                .starts_with("://")
+                .then_some((index, false))
+        } else {
+            None
+        }
+    }) {
+        let (prefix, location) = line.split_at(start);
+        redacted.push_str(prefix);
+        if path {
+            let quoted_end = prefix
+                .chars()
+                .next_back()
+                .filter(|ch| matches!(ch, '"' | '\'' | '“' | '‘' | '«'))
+                .and_then(|quote| {
+                    location[1..]
+                        .find(match quote {
+                            '“' => '”',
+                            '‘' => '’',
+                            '«' => '»',
+                            other => other,
+                        })
+                        .map(|end| end + 1)
+                });
+            let end = quoted_end
+                .or_else(|| location.find(": "))
+                .unwrap_or(location.len());
+            redacted.push_str("[redacted path]");
+            line = &location[end..];
+        } else {
+            let end = location.find(char::is_whitespace).unwrap_or(location.len());
+            let end = location[..end]
+                .trim_end_matches([':', ',', ';', ')', ']', '"', '\''])
+                .len();
+            redacted.push_str(endpoint(&location[..end]));
+            line = &location[end..];
         }
     }
+    redacted.push_str(line);
+    redacted
+}
+
+fn error_text(error: Option<&str>) -> String {
+    let error = error
+        .map(str::trim)
+        .filter(|error| !error.is_empty())
+        .unwrap_or("None");
     error
         .lines()
         .map(|line| {
+            let line = redact_locations(line);
             let lower = line.to_ascii_lowercase();
             if ["password", "passwd", "token", "secret", "api_key"]
                 .iter()
@@ -44,7 +98,7 @@ fn error_text(error: Option<&str>, ports: [&str; 2]) -> String {
                     })
                 })
             {
-                "[redacted credential line]"
+                "[redacted credential line]".into()
             } else {
                 line
             }
@@ -72,7 +126,7 @@ pub(super) fn format(
     let detected_baud = machine
         .detected_baud()
         .map_or_else(|| "None".into(), |baud| baud.to_string());
-    let last_error = error_text(last_error, [&settings.port, machine.conn_port()]);
+    let last_error = error_text(last_error);
 
     format!(
         "RigelCut {VERSION} ({os}/{arch})\n\
@@ -173,5 +227,50 @@ mod tests {
         assert!(!text.contains("other-machine"));
         assert!(text.contains("Configured endpoint: [redacted endpoint]"));
         assert!(text.ends_with("Last error: Could not connect to [redacted endpoint]\n[redacted credential line]\n[redacted credential line]\n"));
+    }
+
+    #[test]
+    fn redacts_old_endpoints_after_switching_controllers() {
+        let settings = Settings {
+            port: "/dev/ttyUSB0".into(),
+            ..Settings::default()
+        };
+        let mut machine = MachineState::new();
+        machine.apply_event(DevEvent::Connecting(settings.port.clone()));
+        let text = format(
+            &settings,
+            &machine,
+            Some(concat!(
+                "Could not connect to telnet://operator:private-value@old-machine:23: timed out\n",
+                "Previous attempts: http://old-machine?key=private-query HTTPS://old-machine#private-fragment\n",
+                "Documentation: https://example.test/setup",
+            )),
+        );
+        assert!(text.ends_with(concat!(
+            "Last error: Could not connect to [redacted endpoint]: timed out\n",
+            "Previous attempts: [redacted endpoint] [redacted endpoint]\n",
+            "Documentation: https://example.test/setup\n",
+        )));
+    }
+
+    #[test]
+    fn redacts_local_file_paths_but_keeps_serial_devices() {
+        let error = concat!(
+            "Open failed: reading project /home/alice/My project.rcut: No such file or directory\n",
+            "Parsing project ‘/Users/alice/Private Design.rcut’ failed\n",
+            "Reading project C:\\Users\\alice\\My project.rcut: Access denied\n",
+            "Reading project D:/Projects/private.rcut: Access denied\n",
+            "Controller /dev/ttyUSB0: Permission denied",
+        );
+        assert_eq!(
+            error_text(Some(error)),
+            concat!(
+                "Open failed: reading project [redacted path]: No such file or directory\n",
+                "Parsing project ‘[redacted path]’ failed\n",
+                "Reading project [redacted path]: Access denied\n",
+                "Reading project [redacted path]: Access denied\n",
+                "Controller /dev/ttyUSB0: Permission denied",
+            )
+        );
     }
 }
