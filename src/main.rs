@@ -5,6 +5,7 @@
 mod app;
 #[cfg(target_os = "linux")]
 mod file_picker;
+mod icons;
 mod ipc;
 #[cfg(target_os = "macos")]
 mod macos_urls;

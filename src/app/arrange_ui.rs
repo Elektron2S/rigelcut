@@ -1,12 +1,14 @@
 //! Canvas UI for arrays, align / distribute and snap-to-grid. The maths lives
 //! in `crate::arrange`; this file only holds dialog state and egui code.
 
-use eframe::egui::{self, Color32, Painter, RichText, Shape, Stroke};
+use eframe::egui::{self, Color32, Painter, Rect, RichText, Shape, Stroke};
 
 use super::App;
 use crate::arrange::{self, CircleCentre, CircularArray, GridArray, HAlign, Spacing, VAlign, MAX_ARRAY_ITEMS};
 use crate::geom::{Affine, BBox, P};
 use crate::i18n;
+use crate::icons::{self, Icon, IconButton};
+use crate::uiutil::{self, Tone};
 use crate::model::ObjKind;
 
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -16,7 +18,7 @@ enum ArrayKind {
 }
 
 pub(super) struct ArrangeState {
-    show_array: bool,
+    pub(super) show_array: bool,
     kind: ArrayKind,
     grid: GridArray,
     circ: CircularArray,
@@ -93,7 +95,7 @@ impl App {
         }
     }
 
-    pub(super) fn array_window(&mut self, ctx: &egui::Context) {
+    pub(super) fn array_window(&mut self, ctx: &egui::Context, below_menu: Rect) {
         if !self.arrange.show_array {
             return;
         }
@@ -101,7 +103,7 @@ impl App {
         let mut open = true;
         let mut apply = false;
         let mut close = false;
-        egui::Window::new(i18n::t("dialog.array")).id(egui::Id::unique("arrange_array")).open(&mut open).resizable(false).default_width(300.0).show(ctx, |ui| {
+        egui::Window::new(i18n::t("dialog.array")).id(egui::Id::unique("arrange_array")).open(&mut open).resizable(false).default_width(300.0).constrain_to(below_menu).vscroll(true).show(ctx, |ui| {
             if bb.is_empty() {
                 ui.label(i18n::t("arrange.select_prompt"));
                 return;
@@ -200,7 +202,7 @@ impl App {
                 ],
             ));
             if !out.is_empty() && !self.bed_bbox().contains_box(&out) {
-                ui.label(RichText::new(i18n::t("arrange.outside_bed")).color(Color32::from_rgb(220, 120, 0)));
+                ui.label(RichText::new(i18n::t("arrange.outside_bed")).color(uiutil::tone(ui.visuals(), Tone::Warning)));
             }
             ui.horizontal(|ui| {
                 if ui.add_enabled(ts.len() > 1, egui::Button::new(RichText::new(i18n::t("arrange.apply")).strong())).clicked() {
@@ -339,14 +341,14 @@ impl App {
 
     /// Toolbar controls: Array… and the snap-to-grid toggle.
     pub(super) fn arrange_toolbar(&mut self, ui: &mut egui::Ui) {
-        if ui.add_enabled(!self.sel.is_empty(), egui::Button::new("▦")).on_hover_text(i18n::t("arrange.toolbar_array_tip")).clicked() {
+        if ui.add_enabled(!self.sel.is_empty(), IconButton::icon(Icon::Array, i18n::t("arrange.toolbar_array_tip"))).on_hover_text(i18n::t("arrange.toolbar_array_tip")).clicked() {
             self.open_array();
         }
-        if ui.button("▣").on_hover_text(i18n::t("arrange.toolbar_fill_tip")).clicked() {
+        if ui.add(IconButton::icon(Icon::Fill, i18n::t("arrange.toolbar_fill_tip"))).on_hover_text(i18n::t("arrange.toolbar_fill_tip")).clicked() {
             self.open_fill();
         }
         let s = &mut self.settings;
-        ui.toggle_value(&mut s.snap_grid, "🧲").on_hover_text(i18n::t("settings.snap_grid_tip"));
+        icons::toggle(ui, &mut s.snap_grid, IconButton::icon(Icon::Magnet, i18n::t("settings.snap_grid"))).on_hover_text(i18n::t("settings.snap_grid_tip"));
         if s.snap_grid {
             ui.add(egui::DragValue::new(&mut s.snap_size).speed(0.1).range(0.01..=100.0).max_decimals(2).suffix(" mm"))
                 .on_hover_text(i18n::t("settings.snap_size"));

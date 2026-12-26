@@ -8,6 +8,7 @@ use eframe::egui::{self, RichText};
 use crate::i18n;
 use crate::materials::{ImportPlan, MaterialStore, Preset};
 use crate::model::LayerMode;
+use crate::uiutil::{self, Tone, BLUE};
 
 /// What the caller should show in the status bar.
 pub enum Notice {
@@ -170,7 +171,7 @@ impl PresetsUi {
             });
             ui.separator();
             ui.horizontal(|ui| {
-                if ui.button(RichText::new(i18n::t("presets.apply_btn")).strong()).clicked() {
+                if ui.add(uiutil::primary_button(i18n::t("presets.apply_btn"), BLUE)).clicked() {
                     apply = true;
                 }
                 if ui.button(i18n::t("dialog.cancel")).clicked() {
@@ -199,13 +200,13 @@ impl PresetsUi {
     }
 
     /// Draw the save prompt and manager windows if open.
-    pub fn windows(&mut self, ctx: &egui::Context) -> Option<Notice> {
+    pub fn windows(&mut self, ctx: &egui::Context, below_menu: egui::Rect) -> Option<Notice> {
         let mut notice = None;
         if self.save.is_some() {
             notice = self.save_window(ctx);
         }
         if self.manage_open {
-            notice = self.manage_window(ctx).or(notice);
+            notice = self.manage_window(ctx, below_menu).or(notice);
         }
         if self.pending.is_some() {
             notice = self.import_window(ctx).or(notice);
@@ -238,10 +239,10 @@ impl PresetsUi {
             if d.confirm_overwrite {
                 ui.label(
                     RichText::new(i18n::tf("presets.overwrite", &[("name", taken.as_deref().unwrap_or(&name))]))
-                        .color(egui::Color32::from_rgb(220, 120, 0)),
+                        .color(uiutil::tone(ui.visuals(), Tone::Warning)),
                 );
                 ui.horizontal(|ui| {
-                    if ui.button(RichText::new(i18n::t("presets.replace")).strong()).clicked() || enter {
+                    if ui.add(uiutil::primary_button(i18n::t("presets.replace"), BLUE)).clicked() || enter {
                         commit = true;
                     }
                     if ui.button(i18n::t("dialog.cancel")).clicked() {
@@ -250,7 +251,7 @@ impl PresetsUi {
                 });
             } else {
                 ui.horizontal(|ui| {
-                    let ok = ui.add_enabled(!name.is_empty(), egui::Button::new(RichText::new(i18n::t("dialog.save")).strong())).clicked()
+                    let ok = ui.add_enabled(!name.is_empty(), uiutil::primary_button(i18n::t("dialog.save"), BLUE)).clicked()
                         || (enter && !name.is_empty());
                     if ok {
                         if taken.is_some() { d.confirm_overwrite = true } else { commit = true }
@@ -276,7 +277,7 @@ impl PresetsUi {
         None
     }
 
-    fn manage_window(&mut self, ctx: &egui::Context) -> Option<Notice> {
+    fn manage_window(&mut self, ctx: &egui::Context, below_menu: egui::Rect) -> Option<Notice> {
         let mut open = true;
         let mut notice = None;
         let mut start_rename: Option<String> = None;
@@ -285,7 +286,7 @@ impl PresetsUi {
         let mut ask_delete: Option<String> = None;
         let mut do_delete = false;
         let mut cancel_delete = false;
-        egui::Window::new(i18n::t("dialog.material_presets")).id(egui::Id::unique("material_presets")).resizable(true).default_width(420.0).open(&mut open).show(ctx, |ui| {
+        egui::Window::new(i18n::t("dialog.material_presets")).id(egui::Id::unique("material_presets")).resizable(true).default_width(420.0).default_height(240.0).constrain_to(below_menu).vscroll(true).open(&mut open).show(ctx, |ui| {
             if let Some(path) = &self.store.path {
                 ui.weak(i18n::tf("presets.stored_in", &[("path", &path.display().to_string())]));
             }
@@ -320,7 +321,7 @@ impl PresetsUi {
                                 ui.weak(summary(p));
                                 ui.horizontal(|ui| {
                                     if self.confirm_delete.as_deref() == Some(name.as_str()) {
-                                        if ui.small_button(RichText::new(i18n::t("presets.delete_confirm")).color(egui::Color32::from_rgb(220, 60, 60))).clicked() {
+                                        if ui.small_button(RichText::new(i18n::t("presets.delete_confirm")).color(uiutil::tone(ui.visuals(), Tone::Error))).clicked() {
                                             do_delete = true;
                                         }
                                         if ui.small_button(i18n::t("presets.keep")).clicked() {
