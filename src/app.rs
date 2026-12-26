@@ -33,6 +33,7 @@ mod about_ui;
 mod align_ui;
 mod arrange_ui;
 mod fill_ui;
+mod handles_ui;
 mod history_file;
 mod lang_ui;
 mod layers_ui;
@@ -68,8 +69,9 @@ enum Tab {
 
 enum Drag {
     None,
-    Move { start: P, start_bb: BBox, orig: Vec<(u64, Affine)> },
-    Scale { anchor: P, start_bb: BBox, corner: P, orig: Vec<(u64, Affine)> },
+    Move { start: P, start_bb: BBox, orig: Vec<(u64, Affine)>, targets: Vec<BBox> },
+    Scale { anchor: P, corner: P, size: (f64, f64), orig: Vec<(u64, Affine)>, targets: Vec<BBox>, snapped: [Option<f64>; 2] },
+    Rotate { center: P, from: f64, turned: f64, orig: Vec<(u64, Affine)> },
     Rubber { start: Pos2 },
     Create { start: P },
 }
@@ -1927,20 +1929,6 @@ impl App {
         None
     }
 
-    fn handle_at(&self, s: Pos2) -> Option<(P, P)> {
-        let bb = self.sel_bbox();
-        if bb.is_empty() {
-            return None;
-        }
-        let corners = [bb.min, P::new(bb.max.x, bb.min.y), bb.max, P::new(bb.min.x, bb.max.y)];
-        for (i, c) in corners.iter().enumerate() {
-            if self.to_screen(*c).distance(s) < 8.0 {
-                return Some((*c, corners[(i + 2) % 4]));
-            }
-        }
-        None
-    }
-
     // ------------------------------------------------------------ UI sections
 
     fn port_label(&self, p: &str) -> String {
@@ -3062,8 +3050,8 @@ impl App {
             self.drag = match self.tool {
                 Tool::Rect | Tool::Ellipse => Drag::Create { start: w },
                 Tool::Select => {
-                    if let Some((corner, anchor)) = self.handle_at(s) {
-                        Drag::Scale { anchor, start_bb: self.sel_bbox(), corner, orig: self.sel_transforms() }
+                    if let Some(handle) = self.handle_at(s) {
+                        self.handle_drag(handle, w)
                     } else if let Some(id) = self.hit(w) {
                         if !self.sel.contains(&id) {
                             if !shift {
@@ -3071,7 +3059,7 @@ impl App {
                             }
                             self.sel.insert(id);
                         }
-                        Drag::Move { start: w, start_bb: self.sel_bbox(), orig: self.sel_transforms() }
+                        Drag::Move { start: w, start_bb: self.sel_bbox(), orig: self.sel_transforms(), targets: self.snap_targets() }
                     } else {
                         Drag::Rubber { start: s }
                     }
@@ -3083,37 +3071,7 @@ impl App {
             && let Some(c) = cur
         {
             let w = self.to_world(c);
-            match &self.drag {
-                Drag::Move { start, start_bb, orig } => {
-                    let mut d = (w.x - start.x, w.y - start.y);
-                    if let (Some(g), false) = (snap, start_bb.is_empty()) {
-                        d = crate::arrange::snap_move(start_bb.min, d, g);
-                    }
-                    let (dx, dy) = d;
-                    let t = Affine::translate(dx, dy);
-                    let orig = orig.clone();
-                    self.apply_orig(&orig, t);
-                }
-                Drag::Scale { anchor, start_bb, corner, orig } => {
-                    let w = snap.map_or(w, |g| crate::arrange::snap_point(w, g));
-                    let (ow, oh) = ((corner.x - anchor.x), (corner.y - anchor.y));
-                    let (mut sx, mut sy) = (
-                        if ow.abs() > 1e-9 { (w.x - anchor.x) / ow } else { 1.0 },
-                        if oh.abs() > 1e-9 { (w.y - anchor.y) / oh } else { 1.0 },
-                    );
-                    if self.lock_ratio != shift {
-                        let s = sx.abs().max(sy.abs());
-                        sx = s;
-                        sy = s;
-                    }
-                    let _ = start_bb;
-                    let (sx, sy) = (sx.max(0.001), sy.max(0.001));
-                    let t = Affine::scale_about(sx, sy, *anchor);
-                    let orig = orig.clone();
-                    self.apply_orig(&orig, t);
-                }
-                _ => {}
-            }
+            self.drag_to(w, snap, modifiers);
         }
         if resp.drag_stopped_by(egui::PointerButton::Primary) {
             let end = cur.unwrap_or_default();
@@ -3139,6 +3097,7 @@ impl App {
         }
         if resp.clicked_by(egui::PointerButton::Primary) && self.tool == Tool::Select
             && let Some(c) = resp.interact_pointer_pos()
+            && !matches!(self.handle_at(c), Some(handles_ui::Handle::Rotate))
         {
             match self.hit(self.to_world(c)) {
                 Some(id) => {
@@ -3302,28 +3261,7 @@ impl App {
             }
         }
 
-        // selection box & handles
-        let sb = self.sel_bbox();
-        if !sb.is_empty() {
-            let r = Rect::from_two_pos(self.to_screen(sb.min), self.to_screen(sb.max)).expand(3.0);
-            let pts = [r.left_top(), r.right_top(), r.right_bottom(), r.left_bottom(), r.left_top()];
-            painter.extend(Shape::dashed_line(&pts, Stroke::new(1.0, accent), 5.0, 4.0));
-            if self.tool == Tool::Select {
-                for c in [sb.min, P::new(sb.max.x, sb.min.y), sb.max, P::new(sb.min.x, sb.max.y)] {
-                    let s = self.to_screen(c);
-                    let hr = Rect::from_center_size(s, Vec2::splat(8.0));
-                    painter.rect_filled(hr, 1.0, Color32::WHITE);
-                    painter.rect_stroke(hr, 1.0, Stroke::new(1.0, accent), StrokeKind::Middle);
-                }
-            }
-            painter.text(
-                r.center_top() - Vec2::new(0.0, 4.0),
-                Align2::CENTER_BOTTOM,
-                format!("{:.2} × {:.2} mm", sb.width(), sb.height()),
-                FontId::proportional(11.0),
-                accent,
-            );
-        }
+        self.draw_selection(&painter, accent, modifiers.alt);
 
         // rubber band / create preview
         if let (Some(c), true) = (cur, resp.dragged_by(egui::PointerButton::Primary)) {
@@ -3386,6 +3324,7 @@ impl App {
         if matches!(self.tool, Tool::Rect | Tool::Ellipse) && resp.hovered() {
             ctx.set_cursor_icon(egui::CursorIcon::Crosshair);
         }
+        self.handle_feedback(&ctx, resp);
     }
 
     fn sel_transforms(&self) -> Vec<(u64, Affine)> {
@@ -4016,6 +3955,9 @@ impl App {
                     ui.end_row();
                     ui.label(i18n::t("settings.snap_size"));
                     ui.add(egui::DragValue::new(&mut s.snap_size).speed(0.1).range(0.01..=100.0).max_decimals(2).suffix(" mm"));
+                    ui.end_row();
+                    ui.label(i18n::t("settings.smart_guides"));
+                    ui.checkbox(&mut s.smart_guides, "").on_hover_text(i18n::t("settings.smart_guides_tip"));
                     ui.end_row();
                 });
                 ui.separator();
@@ -5890,6 +5832,162 @@ mod tests {
 
             assert_eq!(app.project.objects[0].bbox(), expected);
         }
+    }
+
+    /// A 3 × 5 mm rectangle, selected, and a 4 × 3 mm one to align it with.
+    fn two_shapes() -> App {
+        let mut app = headless_app();
+        app.create_shape(P::new(10.0, 10.0), P::new(14.0, 13.0), false);
+        app.create_shape(P::new(2.0, 2.0), P::new(5.0, 7.0), false);
+        app.sel = BTreeSet::from([app.project.objects[1].id]);
+        setup_canvas(&mut app);
+        app
+    }
+
+    /// Presses at `from` and drags to `to` without releasing.
+    fn canvas_drag(app: &mut App, from: P, to: P, modifiers: Modifiers) {
+        let (start, end) = (app.to_screen(from), app.to_screen(to));
+        canvas_button_with_modifiers(app, start, true, modifiers);
+        canvas_frame_with_modifiers(app, vec![egui::Event::PointerMoved(end)], modifiers);
+    }
+
+    fn assert_box(b: BBox, x0: f64, y0: f64, x1: f64, y1: f64) {
+        assert!(b.min.dist(P::new(x0, y0)) < 1e-4 && b.max.dist(P::new(x1, y1)) < 1e-4, "{b:?}");
+    }
+
+    #[test]
+    fn canvas_move_snaps_to_other_objects_and_shows_a_guide() {
+        for (modifiers, enabled, snaps) in [(Modifiers::NONE, true, true), (Modifiers::ALT, true, false), (Modifiers::NONE, false, false)] {
+            let mut app = two_shapes();
+            app.settings.smart_guides = enabled;
+            canvas_drag(&mut app, P::new(3.5, 4.5), P::new(8.3, 4.5), modifiers);
+            let guides = app.drag_guides();
+            let right = if snaps { 10.0 } else { 9.8 };
+            assert_box(app.sel_bbox(), right - 3.0, 2.0, right, 7.0);
+            if snaps {
+                assert_eq!(guides.len(), 1);
+                assert!(guides[0].vertical && (guides[0].at - 10.0).abs() < 1e-9);
+                assert_eq!((guides[0].from, guides[0].to), (2.0, 13.0));
+            }
+        }
+    }
+
+    #[test]
+    fn canvas_move_snaps_centres_to_the_bed() {
+        let mut app = two_shapes();
+        app.settings.bed_width = 20.0;
+        canvas_drag(&mut app, P::new(3.5, 4.5), P::new(9.8, 4.5), Modifiers::NONE);
+        assert_box(app.sel_bbox(), 8.5, 2.0, 11.5, 7.0);
+    }
+
+    #[test]
+    fn canvas_rotate_handle_turns_about_the_centre_in_one_undo_step() {
+        for (modifiers, expected) in [(Modifiers::NONE, 90.0), (Modifiers::SHIFT, 90.0)] {
+            let mut app = two_shapes();
+            let undo = app.undo.len();
+            // the handle sits 24 px (1.2 mm) above the top edge
+            let to = if modifiers.shift { P::new(0.5, 4.8) } else { P::new(0.5, 4.5) };
+            canvas_drag(&mut app, P::new(3.5, 8.2), to, modifiers);
+            let Drag::Rotate { turned, .. } = app.drag else { panic!("expected a rotation") };
+            assert!((turned - expected).abs() < 1e-3, "{turned}");
+            assert_box(app.sel_bbox(), 1.0, 3.0, 6.0, 6.0);
+            let end = app.to_screen(to);
+            canvas_button_with_modifiers(&mut app, end, false, modifiers);
+            assert_eq!(app.undo.len(), undo + 1);
+            app.do_undo();
+            assert_box(app.project.objects[1].bbox(), 2.0, 2.0, 5.0, 7.0);
+        }
+    }
+
+    #[test]
+    fn canvas_edge_handle_scales_one_axis_unless_the_ratio_is_locked() {
+        for (lock, modifiers, expected) in [
+            (false, Modifiers::NONE, [2.0, 2.0, 8.0, 7.0]),
+            (true, Modifiers::NONE, [2.0, -0.5, 8.0, 9.5]),
+            (true, Modifiers::SHIFT, [2.0, 2.0, 8.0, 7.0]),
+        ] {
+            let mut app = two_shapes();
+            app.lock_ratio = lock;
+            canvas_drag(&mut app, P::new(5.0, 4.5), P::new(8.0, 6.0), modifiers);
+            let [x0, y0, x1, y1] = expected;
+            assert_box(app.sel_bbox(), x0, y0, x1, y1);
+        }
+        // shrinking with the ratio locked works from an edge too
+        let mut app = two_shapes();
+        canvas_drag(&mut app, P::new(5.0, 4.5), P::new(3.5, 4.5), Modifiers::NONE);
+        assert_box(app.sel_bbox(), 2.0, 3.25, 3.5, 5.75);
+    }
+
+    #[test]
+    fn canvas_scale_handle_snaps_to_other_objects() {
+        for lock in [false, true] {
+            let mut app = two_shapes();
+            app.lock_ratio = lock;
+            canvas_drag(&mut app, P::new(5.0, 4.5), P::new(9.85, 4.5), Modifiers::NONE);
+            assert!((app.sel_bbox().max.x - 10.0).abs() < 1e-9, "{:?}", app.sel_bbox());
+            assert!(app.drag_guides().iter().any(|g| g.vertical && (g.at - 10.0).abs() < 1e-9));
+        }
+    }
+
+    #[test]
+    fn small_selections_have_no_edge_handles_and_clicking_the_rotate_handle_keeps_them() {
+        let mut app = two_shapes();
+        assert_eq!(app.handles().len(), 9);
+        let pos = app.handles()[8].1;
+        canvas_button(&mut app, pos, true);
+        canvas_button(&mut app, pos, false);
+        assert_eq!(app.sel.len(), 1);
+        app.zoom = 5.0;
+        assert_eq!(app.handles().len(), 5);
+    }
+
+    #[test]
+    fn canvas_locked_corner_scale_ignores_a_guide_on_the_axis_not_driving_it() {
+        let mut app = two_shapes();
+        app.lock_ratio = true;
+        // x asks for 6×; y, near the other rectangle's bottom edge, only for 1.64×
+        canvas_drag(&mut app, P::new(5.0, 7.0), P::new(20.0, 10.2), Modifiers::NONE);
+        assert_box(app.sel_bbox(), 2.0, 2.0, 20.0, 32.0);
+    }
+
+    #[test]
+    fn narrow_selections_pick_the_nearest_handle() {
+        let mut app = two_shapes();
+        // 6 px wide: both side handles are within reach of either one
+        app.project.objects[1].transform =
+            Affine::scale_about(0.1, 1.0, P::new(2.0, 2.0)).then_after(&app.project.objects[1].transform);
+        for (handle, pos) in app.handles() {
+            if matches!(handle, handles_ui::Handle::Scale { corner, .. } if (corner.y - 4.5).abs() < 1e-6) {
+                assert_eq!(app.handle_at(pos), Some(handle));
+            }
+        }
+    }
+
+    #[test]
+    fn flat_selections_can_be_moved_by_their_midpoint() {
+        for (sx, sy) in [(1.0, 0.0), (0.0, 1.0)] {
+            let mut app = two_shapes();
+            app.project.objects[1].transform =
+                Affine::scale_about(sx, sy, P::new(2.0, 2.0)).then_after(&app.project.objects[1].transform);
+            let middle = app.sel_bbox().center();
+            assert_eq!(app.handle_at(app.to_screen(middle)), None);
+            canvas_drag(&mut app, middle, P::new(middle.x + 20.0, middle.y), Modifiers::ALT);
+            assert!(matches!(app.drag, Drag::Move { .. }));
+        }
+    }
+
+    #[test]
+    fn canvas_locked_scale_ignores_a_guide_that_would_drag_the_long_side_back() {
+        let mut app = two_shapes();
+        app.lock_ratio = true;
+        // 3 × 0.5 mm with its top on the other rectangle's bottom edge
+        app.project.objects[1].transform = Affine::translate(0.0, 7.5)
+            .then_after(&Affine::scale_about(1.0, 0.1, P::new(2.0, 2.0)))
+            .then_after(&app.project.objects[1].transform);
+        // 3 px up asks for 1.3×; snapping back would undo all of it
+        canvas_drag(&mut app, P::new(5.0, 10.0), P::new(5.5, 10.15), Modifiers::NONE);
+        assert_box(app.sel_bbox(), 2.0, 9.5, 5.9, 10.15);
+        assert!(app.drag_guides().is_empty());
     }
 
     #[test]

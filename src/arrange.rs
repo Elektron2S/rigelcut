@@ -239,6 +239,62 @@ pub fn snap_move(start_min: P, d: (f64, f64), grid: f64) -> (f64, f64) {
     (snap(start_min.x + d.0, grid) - start_min.x, snap(start_min.y + d.1, grid) - start_min.y)
 }
 
+/// A line along which something is aligned: at `at` on X (`vertical`) or Y,
+/// spanning `from`..`to` on the other axis.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct Guide {
+    pub vertical: bool,
+    pub at: f64,
+    pub from: f64,
+    pub to: f64,
+}
+
+/// Min edge, centre and max edge of `b` on X (`vertical` guides) or Y.
+fn lines(b: &BBox, vertical: bool) -> [f64; 3] {
+    let c = b.center();
+    if vertical { [b.min.x, c.x, b.max.x] } else { [b.min.y, c.y, b.max.y] }
+}
+
+/// Smallest shift within `threshold` that puts one of `values` on an edge or
+/// centre of one of `targets`.
+pub fn snap_shift(values: &[f64], targets: &[BBox], vertical: bool, threshold: f64) -> Option<f64> {
+    targets
+        .iter()
+        .flat_map(|t| lines(t, vertical))
+        .flat_map(|line| values.iter().map(move |v| line - v))
+        .filter(|d| d.abs() <= threshold)
+        .min_by(|a, b| a.abs().total_cmp(&b.abs()))
+}
+
+/// [snap_shift] of the edges and centre of `moving`, separately for X and Y.
+pub fn smart_snap(moving: &BBox, targets: &[BBox], threshold: f64) -> (Option<f64>, Option<f64>) {
+    let axis = |vertical| snap_shift(&lines(moving, vertical), targets, vertical, threshold);
+    (axis(true), axis(false))
+}
+
+/// Every line on which an edge or centre of `b` coincides with one of `targets`.
+pub fn alignment_guides(b: &BBox, targets: &[BBox]) -> Vec<Guide> {
+    const EPSILON: f64 = 1e-6;
+    let mut out: Vec<Guide> = Vec::new();
+    for vertical in [true, false] {
+        let extent = |b: &BBox| if vertical { (b.min.y, b.max.y) } else { (b.min.x, b.max.x) };
+        for at in lines(b, vertical) {
+            for t in targets {
+                if !lines(t, vertical).iter().any(|l| (l - at).abs() < EPSILON) {
+                    continue;
+                }
+                let ((a0, a1), (b0, b1)) = (extent(b), extent(t));
+                let (from, to) = (a0.min(b0), a1.max(b1));
+                match out.iter_mut().find(|g| g.vertical == vertical && (g.at - at).abs() < EPSILON) {
+                    Some(g) => (g.from, g.to) = (g.from.min(from), g.to.max(to)),
+                    None => out.push(Guide { vertical, at, from, to }),
+                }
+            }
+        }
+    }
+    out
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -249,6 +305,28 @@ mod tests {
     }
     fn close(a: f64, b: f64) -> bool {
         (a - b).abs() < 1e-9
+    }
+
+    #[test]
+    fn smart_snap_picks_the_nearest_edge_or_centre_per_axis() {
+        let targets = [bb(0.0, 0.0, 10.0, 10.0), bb(30.0, 40.0, 50.0, 60.0)];
+        // left edge 0.4 right of the first box's right edge, centre Y 0.3 below the second's
+        let moving = bb(10.4, 45.7, 14.4, 53.7);
+        let (dx, dy) = smart_snap(&moving, &targets, 0.5);
+        assert!(close(dx.unwrap(), -0.4) && close(dy.unwrap(), 0.3));
+        assert_eq!(smart_snap(&moving, &targets, 0.2), (None, None));
+        assert_eq!(smart_snap(&moving, &[], 100.0), (None, None));
+        // centre to centre beats a farther edge
+        let (dx, _) = smart_snap(&bb(3.1, 100.0, 7.1, 101.0), &targets, 3.5);
+        assert!(close(dx.unwrap(), -0.1));
+    }
+
+    #[test]
+    fn alignment_guides_span_all_boxes_on_the_same_line() {
+        let targets = [bb(0.0, 0.0, 10.0, 10.0), bb(0.0, 50.0, 4.0, 60.0)];
+        let g = alignment_guides(&bb(0.0, 20.0, 6.0, 30.0), &targets);
+        assert_eq!(g, vec![Guide { vertical: true, at: 0.0, from: 0.0, to: 60.0 }]);
+        assert!(alignment_guides(&bb(100.0, 100.0, 101.0, 101.0), &targets).is_empty());
     }
 
     #[test]
