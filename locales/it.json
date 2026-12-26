@@ -47,6 +47,9 @@
     "menu.view": "Visualizza",
     "menu.view.zoom_bed": "Adatta al piano",
     "menu.view.preview_toolpaths": "Anteprima percorsi",
+    "menu.view.canvas_focus": "Modalità focus area di lavoro (Ctrl+\\)",
+    "menu.view.show_sidebar": "Mostra barra laterale",
+    "menu.view.show_machine": "Mostra controlli macchina (Ctrl+Shift+M)",
     "menu.help": "Aiuto",
     "menu.help.language": "Lingua",
     "menu.help.language_builtin": "Integrata",
@@ -853,6 +856,20 @@
     "core.job.name_frame": "riquadro",
     "core.job.name_resumed": "lavoro (ripreso)",
     "core.job.disconnected": "Disconnesso",
-    "file.untitled": "senza titolo"
+    "file.untitled": "senza titolo",
+    "chrome.focus": "Focus",
+    "chrome.focus_tip": "Attiva/disattiva interfaccia minimale centrata sul disegno (Ctrl+\\)",
+    "chrome.exit_focus": "Esci dal focus",
+    "chrome.panels": "Pannelli",
+    "chrome.show_panels_tip": "Mostra Tagli / Livelli e controlli macchina",
+    "chrome.hide_sidebar_tip": "Comprimi barra laterale",
+    "chrome.machine_section": "Macchina",
+    "chrome.toggle_machine_tip": "Comprimi o espandi i controlli macchina (Ctrl+Shift+M)",
+    "chrome.mixed_layers": "Livelli misti",
+    "chrome.layer_color": "Livello e colore",
+    "chrome.layer_settings_tip": "Cambia colore, modalità, velocità e potenza del livello selezionato",
+    "chrome.open_layer_settings": "Tutte le impostazioni del livello…",
+    "chrome.duplicate": "Duplica (Ctrl+D)",
+    "chrome.weld": "Salda"
   }
 }

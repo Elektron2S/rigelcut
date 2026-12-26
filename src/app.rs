@@ -32,6 +32,7 @@ use crate::uiutil::{self, BLUE, COOL, ICE, MIDNIGHT, PAPER, SLATE};
 mod about_ui;
 mod align_ui;
 mod arrange_ui;
+mod chrome_ui;
 mod fill_ui;
 mod history_file;
 mod lang_ui;
@@ -350,6 +351,8 @@ pub struct App {
     presets: PresetsUi,
     /// Resume-after-interruption offer and dialog.
     resume: resume_ui::ResumeUi,
+    /// Ephemeral UI state for canvas-first minimal chrome overlays.
+    chrome: chrome_ui::ChromeState,
 }
 
 /// Whether a window of `window` points leaves too little room on a `monitor` of that
@@ -523,6 +526,7 @@ impl App {
             fill: Default::default(),
             presets: PresetsUi::new(materials),
             resume: Default::default(),
+            chrome: Default::default(),
         }
     }
 
@@ -1442,6 +1446,7 @@ impl App {
             vec![bb.min, P::new(bb.max.x, bb.min.y), bb.max, P::new(bb.min.x, bb.max.y), bb.min]
         };
         self.checkpoint();
+        self.sync_cur_layer();
         let lid = shape_layer(&mut self.project, self.cur_layer);
         let id = self.project.alloc_id();
         self.project.objects.push(Object { id, layer: lid, transform: Affine::IDENTITY, kind: ObjKind::Vector(vec![PathData { pts, closed: true }]), nonzero_fill: false, link_base: None });
@@ -1638,6 +1643,25 @@ impl App {
         let lines: Vec<String> = g.lines().map(str::to_string).collect();
         self.machine.begin_job(JobRun::new("Frame", lines.len(), 0.0, None));
         let _ = self.dev.send(DevCmd::StartJob { name: "frame".into(), lines });
+        self.reveal_laser_controls();
+    }
+
+    fn sync_cur_layer(&mut self) {
+        if self.cur_layer.is_none_or(|id| self.project.layer(id).is_none()) {
+            self.cur_layer = self.project.layers.first().map(|l| l.id);
+        }
+    }
+
+    fn reveal_laser_controls(&mut self) {
+        let chrome_changed = self.settings.minimal_chrome || !self.settings.show_sidebar || !self.settings.show_machine_panel;
+        if chrome_changed {
+            self.settings.minimal_chrome = false;
+            self.settings.show_sidebar = true;
+            self.settings.show_machine_panel = true;
+            self.chrome.layer_popover = false;
+            self.fitted = false;
+        }
+        self.tab = Tab::Laser;
     }
 
     /// 3×3 picker for which point of the job's bounding box sits at the head.
@@ -2234,6 +2258,21 @@ impl App {
                     self.fitted = false;
                 }
                 ui.checkbox(&mut self.show_preview, i18n::t("menu.view.preview_toolpaths"));
+                ui.separator();
+                let mut focus = self.settings.minimal_chrome;
+                if ui.checkbox(&mut focus, i18n::t("menu.view.canvas_focus")).changed() {
+                    self.toggle_minimal_chrome();
+                }
+                ui.add_enabled_ui(!self.settings.minimal_chrome, |ui| {
+                    let mut sidebar = self.settings.show_sidebar;
+                    if ui.checkbox(&mut sidebar, i18n::t("menu.view.show_sidebar")).changed() {
+                        self.toggle_sidebar();
+                    }
+                });
+                let mut machine = self.chrome_sidebar_visible() && self.settings.show_machine_panel;
+                if ui.checkbox(&mut machine, i18n::t("menu.view.show_machine")).changed() {
+                    self.toggle_machine_panel();
+                }
             });
             ui.menu_button(i18n::t("menu.help"), |ui| {
                 if let Some(lang) = self.lang_ui.menu(ui) {
@@ -2245,6 +2284,33 @@ impl App {
                 if ui.button(i18n::t("menu.help.about")).clicked() {
                     self.about.open(ui.ctx());
                     ui.close();
+                }
+            });
+            ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                if self.settings.minimal_chrome {
+                    if ui
+                        .button(i18n::t("chrome.exit_focus"))
+                        .on_hover_text(i18n::t("chrome.focus_tip"))
+                        .clicked()
+                    {
+                        self.toggle_minimal_chrome();
+                    }
+                    if !self.machine.is_disconnected() {
+                        let (state, color) = self.machine_status_summary();
+                        if ui
+                            .button(RichText::new(format!("● {state}")).color(color))
+                            .on_hover_text(i18n::t("chrome.toggle_machine_tip"))
+                            .clicked()
+                        {
+                            self.toggle_machine_panel();
+                        }
+                    }
+                } else if ui
+                    .button(format!("⛶ {}", i18n::t("chrome.focus")))
+                    .on_hover_text(i18n::t("chrome.focus_tip"))
+                    .clicked()
+                {
+                    self.toggle_minimal_chrome();
                 }
             });
         });
@@ -2309,39 +2375,7 @@ impl App {
         }
         ui.add_enabled_ui(true, |ui| {
             ui.horizontal(|ui| {
-                let (mut x, mut y, mut w, mut h) = if bb.is_empty() { (0.0, 0.0, 0.0, 0.0) } else { (bb.min.x, bb.min.y, bb.width(), bb.height()) };
-                let (ox, oy, ow, oh) = (x, y, w, h);
-                let mut edited = false;
-                ui.label("X");
-                edited |= ui.add(egui::DragValue::new(&mut x).speed(0.1).max_decimals(3).suffix(" mm")).changed();
-                ui.label("Y");
-                edited |= ui.add(egui::DragValue::new(&mut y).speed(0.1).max_decimals(3).suffix(" mm")).changed();
-                ui.separator();
-                ui.label("W");
-                let wc = ui.add(egui::DragValue::new(&mut w).speed(0.1).range(0.01..=10000.0).max_decimals(3).suffix(" mm")).changed();
-                ui.label("H");
-                let hc = ui.add(egui::DragValue::new(&mut h).speed(0.1).range(0.01..=10000.0).max_decimals(3).suffix(" mm")).changed();
-                ui.checkbox(&mut self.lock_ratio, "🔒").on_hover_text(i18n::t("toolbar.lock_ratio"));
-                ui.separator();
-                ui.add(egui::DragValue::new(&mut self.rotate_deg).speed(1.0).range(-360.0..=360.0).suffix("°"));
-                if ui.button(i18n::t("toolbar.rotate")).clicked() {
-                    self.rotate(self.rotate_deg);
-                }
-                if !bb.is_empty() && (edited || wc || hc) {
-                    if self.undo.last().is_none_or(|_| true) {
-                        self.checkpoint();
-                    }
-                    if edited {
-                        self.transform_selection(Affine::translate(x - ox, y - oy));
-                    }
-                    if (wc || hc) && ow > 1e-9 && oh > 1e-9 {
-                        let (mut sx, mut sy) = (w / ow, h / oh);
-                        if self.lock_ratio {
-                            if wc { sy = sx } else { sx = sy }
-                        }
-                        self.transform_selection(Affine::scale_about(sx, sy, bb.min));
-                    }
-                }
+                self.selection_transform_controls(ui, bb, true);
             });
         });
     }
@@ -2349,7 +2383,14 @@ impl App {
     /// The "Cuts / Layers" section: the scrollable layer list, then the selected layer's settings.
     /// panel_height is the side panel's height, used to bound the list (see layers_ui.rs).
     fn layers_panel(&mut self, ui: &mut egui::Ui, panel_height: f32) {
-        ui.heading(i18n::t("layers.heading"));
+        ui.horizontal(|ui| {
+            ui.heading(i18n::t("layers.heading"));
+            ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                if ui.small_button("▸").on_hover_text(i18n::t("chrome.hide_sidebar_tip")).clicked() {
+                    self.toggle_sidebar();
+                }
+            });
+        });
         if self.project.layers.is_empty() {
             ui.weak(i18n::t("layers.empty_hint"));
         }
@@ -2357,9 +2398,7 @@ impl App {
         if self.layer_list(ui, panel_height) {
             self.record_layer_edit(before_list);
         }
-        if self.cur_layer.is_none_or(|id| self.project.layer(id).is_none()) {
-            self.cur_layer = self.project.layers.first().map(|l| l.id);
-        }
+        self.sync_cur_layer();
         let Some(id) = self.cur_layer else {
             self.layer_edit_coalesce = None;
             return;
@@ -2556,6 +2595,27 @@ impl App {
         self.finish_layer_edits(id, before_layers, tracker);
     }
 
+    fn machine_status_summary(&self) -> (String, Color32) {
+        match (self.machine.conn(), self.machine.status()) {
+            (Conn::Disconnected, _) => (i18n::t("laser.state.disconnected"), Color32::GRAY),
+            (Conn::Connecting, _) => (i18n::t("laser.state.connecting"), Color32::from_rgb(200, 150, 0)),
+            (Conn::Rehandshaking, _) => (i18n::t("laser.state.rehandshaking"), Color32::from_rgb(200, 150, 0)),
+            (Conn::Connected, None) => (i18n::t("laser.state.connected"), Color32::from_rgb(0, 150, 0)),
+            (Conn::Connected, Some(s)) => {
+                let c = if s.state.starts_with("Alarm") {
+                    Color32::RED
+                } else if s.state.starts_with("Run") || s.state.starts_with("Jog") {
+                    Color32::from_rgb(0, 120, 220)
+                } else if s.state.starts_with("Hold") {
+                    Color32::from_rgb(220, 140, 0)
+                } else {
+                    Color32::from_rgb(0, 150, 0)
+                };
+                (s.state.clone(), c)
+            }
+        }
+    }
+
     fn laser_tab(&mut self, ui: &mut egui::Ui) {
         self.poll_search();
         ui.horizontal(|ui| {
@@ -2620,24 +2680,7 @@ impl App {
             ui.checkbox(&mut self.settings.sd_upload, i18n::t("laser.sd_upload"))
                 .on_hover_text(i18n::t("laser.sd_upload_tip"));
         }
-        let (state, color) = match (self.machine.conn(), self.machine.status()) {
-            (Conn::Disconnected, _) => (i18n::t("laser.state.disconnected"), Color32::GRAY),
-            (Conn::Connecting, _) => (i18n::t("laser.state.connecting"), Color32::from_rgb(200, 150, 0)),
-            (Conn::Rehandshaking, _) => (i18n::t("laser.state.rehandshaking"), Color32::from_rgb(200, 150, 0)),
-            (Conn::Connected, None) => (i18n::t("laser.state.connected"), Color32::from_rgb(0, 150, 0)),
-            (Conn::Connected, Some(s)) => {
-                let c = if s.state.starts_with("Alarm") {
-                    Color32::RED
-                } else if s.state.starts_with("Run") || s.state.starts_with("Jog") {
-                    Color32::from_rgb(0, 120, 220)
-                } else if s.state.starts_with("Hold") {
-                    Color32::from_rgb(220, 140, 0)
-                } else {
-                    Color32::from_rgb(0, 150, 0)
-                };
-                (s.state.clone(), c)
-            }
-        };
+        let (state, color) = self.machine_status_summary();
         ui.horizontal(|ui| {
             ui.label(RichText::new(format!("● {state}")).color(color).strong());
             if let Some(s) = self.machine.status() {
@@ -3450,8 +3493,15 @@ impl App {
         if ctx.input_mut(|i| i.consume_key(Modifiers::NONE, Key::Delete) || i.consume_key(Modifiers::NONE, Key::Backspace)) {
             self.delete_selection();
         }
+        if ctx.input_mut(|i| i.consume_key(cmd, Key::Backslash)) {
+            self.toggle_minimal_chrome();
+        }
+        if ctx.input_mut(|i| i.consume_key(shift_cmd, Key::M)) {
+            self.toggle_machine_panel();
+        }
         if ctx.input_mut(|i| i.consume_key(Modifiers::NONE, Key::Escape)) {
             self.sel.clear();
+            self.chrome.layer_popover = false;
             self.tool = Tool::Select;
         }
         let mut nudge = (0.0, 0.0);
@@ -4444,35 +4494,61 @@ impl eframe::App for App {
 
         egui::Panel::top("menu").show(ui, |ui| {
             self.menu_bar(ui);
-            self.toolbar(ui);
+            if !self.settings.minimal_chrome {
+                self.toolbar(ui);
+            }
         });
         let below_menu = ui.available_rect_before_wrap();
-        egui::Panel::bottom("palette").show(ui, |ui| {
-            self.palette(ui);
-        });
-        egui::Panel::right("side").default_size(400.0).min_size(320.0).show(ui, |ui| {
-            let panel_h = ui.available_height();
-            // One scroll area for the whole panel: the layer list scrolls on its own inside it, and
-            // when the window is short (or the layer settings are tall) the rest stays reachable.
-            egui::ScrollArea::vertical().id_salt("side_scroll").auto_shrink([false, false]).show(ui, |ui| {
-                self.layers_panel(ui, panel_h);
-                ui.separator();
-                ui.horizontal(|ui| {
-                    ui.selectable_value(&mut self.tab, Tab::Laser, i18n::t("tab.laser"));
-                    ui.selectable_value(&mut self.tab, Tab::Move, i18n::t("tab.move"));
-                    ui.selectable_value(&mut self.tab, Tab::Console, i18n::t("tab.console"));
-                });
-                ui.separator();
-                match self.tab {
-                    Tab::Laser => self.laser_tab(ui),
-                    Tab::Move => self.move_tab(ui),
-                    Tab::Console => self.console_tab(ui, (panel_h * 0.5).clamp(160.0, 420.0)),
-                }
+        if !self.settings.minimal_chrome {
+            egui::Panel::bottom("palette").show(ui, |ui| {
+                self.palette(ui);
             });
-        });
+        }
+        self.sync_cur_layer();
+        if self.chrome_sidebar_visible() {
+            egui::Panel::right("side").default_size(400.0).min_size(320.0).show(ui, |ui| {
+                let panel_h = ui.available_height();
+                // One scroll area for the whole panel: the layer list scrolls on its own inside it, and
+                // when the window is short (or the layer settings are tall) the rest stays reachable.
+                egui::ScrollArea::vertical().id_salt("side_scroll").auto_shrink([false, false]).show(ui, |ui| {
+                    self.layers_panel(ui, panel_h);
+                    ui.separator();
+                    let (state, color) = self.machine_status_summary();
+                    let arrow = if self.settings.show_machine_panel { "▾" } else { "▸" };
+                    ui.horizontal(|ui| {
+                        if ui
+                            .selectable_label(false, RichText::new(format!("{arrow} {}", i18n::t("chrome.machine_section"))).strong())
+                            .on_hover_text(i18n::t("chrome.toggle_machine_tip"))
+                            .clicked()
+                        {
+                            self.toggle_machine_panel();
+                        }
+                        ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                            ui.label(RichText::new(format!("● {state}")).color(color).small());
+                        });
+                    });
+                    if self.settings.show_machine_panel {
+                        ui.horizontal(|ui| {
+                            ui.selectable_value(&mut self.tab, Tab::Laser, i18n::t("tab.laser"));
+                            ui.selectable_value(&mut self.tab, Tab::Move, i18n::t("tab.move"));
+                            ui.selectable_value(&mut self.tab, Tab::Console, i18n::t("tab.console"));
+                        });
+                        ui.separator();
+                        match self.tab {
+                            Tab::Laser => self.laser_tab(ui),
+                            Tab::Move => self.move_tab(ui),
+                            Tab::Console => self.console_tab(ui, (panel_h * 0.5).clamp(160.0, 420.0)),
+                        }
+                    }
+                });
+            });
+        }
+        let mut canvas_rect = Rect::NOTHING;
         egui::CentralPanel::no_frame().show(ui, |ui| {
+            canvas_rect = ui.available_rect_before_wrap();
             self.canvas(ui);
         });
+        self.canvas_overlays(&ctx, canvas_rect);
         self.windows(&ctx, below_menu);
         crate::uiutil::set_title_if_changed(&ctx, &self.window_title());
         self.update_generation(&ctx);
@@ -6715,5 +6791,255 @@ mod tests {
         assert_eq!(app.project.layer(lid).unwrap().power, 100.0, "ArrowUp must not exceed power range 0..=100");
         assert!(app.undo.is_empty());
         assert!(!app.is_dirty());
+    }
+
+    fn workspace_frame(app: &mut App, events: Vec<egui::Event>) -> (Rect, Vec<(String, Rect)>) {
+        let mut canvas_rect = Rect::NOTHING;
+        let input = egui::RawInput {
+            screen_rect: Some(Rect::from_min_size(Pos2::ZERO, Vec2::new(1400.0, 900.0))),
+            events,
+            ..Default::default()
+        };
+        let out = app.egui_ctx.clone().run_ui(input, |ui| {
+            let ctx = ui.ctx().clone();
+            app.shortcuts(&ctx);
+            egui::Panel::top("menu").show(ui, |ui| {
+                app.menu_bar(ui);
+                if !app.settings.minimal_chrome {
+                    app.toolbar(ui);
+                }
+            });
+            if !app.settings.minimal_chrome {
+                egui::Panel::bottom("palette").show(ui, |ui| {
+                    app.palette(ui);
+                });
+            }
+            app.sync_cur_layer();
+            if app.chrome_sidebar_visible() {
+                egui::Panel::right("side").default_size(400.0).min_size(320.0).show(ui, |ui| {
+                    let panel_h = ui.available_height();
+                    egui::ScrollArea::vertical().id_salt("side_scroll").auto_shrink([false, false]).show(ui, |ui| {
+                        app.layers_panel(ui, panel_h);
+                        ui.separator();
+                        let (state, color) = app.machine_status_summary();
+                        let arrow = if app.settings.show_machine_panel { "▾" } else { "▸" };
+                        ui.horizontal(|ui| {
+                            if ui
+                                .selectable_label(false, RichText::new(format!("{arrow} {}", i18n::t("chrome.machine_section"))).strong())
+                                .clicked()
+                            {
+                                app.toggle_machine_panel();
+                            }
+                            ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                                ui.label(RichText::new(format!("● {state}")).color(color).small());
+                            });
+                        });
+                        if app.settings.show_machine_panel {
+                            ui.horizontal(|ui| {
+                                ui.selectable_value(&mut app.tab, Tab::Laser, i18n::t("tab.laser"));
+                                ui.selectable_value(&mut app.tab, Tab::Move, i18n::t("tab.move"));
+                                ui.selectable_value(&mut app.tab, Tab::Console, i18n::t("tab.console"));
+                            });
+                            ui.separator();
+                            match app.tab {
+                                Tab::Laser => app.laser_tab(ui),
+                                Tab::Move => app.move_tab(ui),
+                                Tab::Console => app.console_tab(ui, (panel_h * 0.5).clamp(160.0, 420.0)),
+                            }
+                        }
+                    });
+                });
+            }
+            egui::CentralPanel::no_frame().show(ui, |ui| {
+                canvas_rect = ui.available_rect_before_wrap();
+                app.canvas(ui);
+            });
+            app.canvas_overlays(&ctx, canvas_rect);
+        });
+        let mut texts = Vec::new();
+        fn collect(shape: &egui::Shape, out: &mut Vec<(String, Rect)>) {
+            match shape {
+                egui::Shape::Text(t) => out.push((t.galley.text().to_string(), t.visual_bounding_rect())),
+                egui::Shape::Vec(v) => v.iter().for_each(|s| collect(s, out)),
+                _ => {}
+            }
+        }
+        for cs in &out.shapes {
+            collect(&cs.shape, &mut texts);
+        }
+        out.drop_without_applying_deltas();
+        (canvas_rect, texts)
+    }
+
+    fn click_workspace(app: &mut App, pos: Pos2) -> (Rect, Vec<(String, Rect)>) {
+        let btn = |pressed| egui::Event::PointerButton {
+            pos,
+            button: egui::PointerButton::Primary,
+            pressed,
+            modifiers: egui::Modifiers::NONE,
+        };
+        workspace_frame(app, vec![egui::Event::PointerMoved(pos)]);
+        workspace_frame(app, vec![btn(true)]);
+        workspace_frame(app, vec![btn(false)]);
+        workspace_frame(app, vec![])
+    }
+
+    #[test]
+    fn chrome_settings_default_and_backward_compatible() {
+        let legacy: Settings = serde_json::from_str("{}").expect("empty settings JSON should deserialize");
+        assert!(!legacy.minimal_chrome);
+        assert!(legacy.show_sidebar);
+        assert!(legacy.show_machine_panel);
+
+        let custom = Settings {
+            minimal_chrome: true,
+            show_sidebar: false,
+            show_machine_panel: false,
+            ..Settings::default()
+        };
+        let json = serde_json::to_string(&custom).expect("serialize settings");
+        let back: Settings = serde_json::from_str(&json).expect("deserialize settings");
+        assert!(back.minimal_chrome);
+        assert!(!back.show_sidebar);
+        assert!(!back.show_machine_panel);
+    }
+
+    #[test]
+    fn minimal_chrome_and_collapsible_panels_expand_canvas() {
+        let mut app = headless_app();
+        app.settings_load_failed = true; // avoid writing settings.json during test
+        let (normal_rect, normal_texts) = workspace_frame(&mut app, vec![]);
+        assert!(normal_texts.iter().any(|(t, _)| t.contains("Cuts / Layers")));
+        assert!(normal_texts.iter().any(|(t, _)| t == "Laser"));
+
+        // Collapsing machine controls hides the Laser/Move/Console tabs while keeping Cuts / Layers.
+        app.toggle_machine_panel();
+        let (_, collapsed_machine_texts) = workspace_frame(&mut app, vec![]);
+        assert!(collapsed_machine_texts.iter().any(|(t, _)| t.contains("Cuts / Layers")));
+        assert!(!collapsed_machine_texts.iter().any(|(t, _)| t == "Console"));
+
+        // Collapsing the sidebar widens the canvas and surfaces the floating Panels button.
+        app.toggle_sidebar();
+        workspace_frame(&mut app, vec![]);
+        let (no_sidebar_rect, no_sidebar_texts) = workspace_frame(&mut app, vec![]);
+        assert!(
+            no_sidebar_rect.width() > normal_rect.width() + 300.0,
+            "hiding sidebar should widen canvas: {} vs {}",
+            no_sidebar_rect.width(),
+            normal_rect.width()
+        );
+        assert!(no_sidebar_texts.iter().any(|(t, _)| t.contains("Panels")));
+
+        // Ctrl+\ toggles minimal chrome (Canvas focus), expanding canvas vertically too.
+        app.toggle_sidebar(); // restore normal mode first
+        workspace_frame(&mut app, vec![]);
+        let ctrl_backslash = egui::Event::Key {
+            key: Key::Backslash,
+            physical_key: None,
+            pressed: true,
+            repeat: false,
+            modifiers: Modifiers::COMMAND,
+        };
+        workspace_frame(&mut app, vec![ctrl_backslash]);
+        assert!(app.settings.minimal_chrome);
+        let (focus_rect, focus_texts) = workspace_frame(&mut app, vec![]);
+        assert!(focus_rect.width() > normal_rect.width() + 300.0);
+        assert!(
+            focus_rect.height() > normal_rect.height() + 40.0,
+            "minimal chrome should reclaim toolbar & palette height: {} vs {}",
+            focus_rect.height(),
+            normal_rect.height()
+        );
+        assert!(focus_texts.iter().any(|(t, _)| t.contains("Exit focus")));
+        assert!(!focus_texts.iter().any(|(t, _)| t.contains("Cuts / Layers")));
+        assert!(!focus_texts.iter().any(|(t, _)| t == "W"), "contextual bar must stay hidden with nothing selected");
+    }
+
+    #[test]
+    fn minimal_chrome_contextual_bar_tracks_selection_and_layer_popover() {
+        let mut app = headless_app();
+        app.settings_load_failed = true;
+        app.settings.minimal_chrome = true;
+
+        // Add a rectangle on a layer and select it.
+        app.create_shape(P::new(50.0, 50.0), P::new(150.0, 120.0), false);
+        assert_eq!(app.sel.len(), 1);
+        let obj_id = *app.sel.iter().next().unwrap();
+        let layer_id = app.project.objects.iter().find(|o| o.id == obj_id).unwrap().layer;
+
+        // Contextual selection bar should appear with layer summary and X/Y/W/H controls.
+        workspace_frame(&mut app, vec![]);
+        let (_, texts) = workspace_frame(&mut app, vec![]);
+        assert!(texts.iter().any(|(t, _)| t == "W"), "contextual bar should show W control");
+        let layer_pill = texts
+            .iter()
+            .find(|(t, _)| t.contains('▾'))
+            .map(|(_, r)| *r)
+            .expect("layer summary pill should be visible");
+
+        // Clicking the layer pill opens the popover without deselecting the object on the canvas.
+        let (_, pop_texts) = click_workspace(&mut app, layer_pill.center());
+        assert!(app.chrome.layer_popover, "layer popover should open when pill is clicked");
+        assert!(app.sel.contains(&obj_id), "clicking floating bar must not deselect canvas object");
+        assert!(pop_texts.iter().any(|(t, _)| t.contains("Layer & colour")));
+
+        // Clicking "Full layer settings…" exits minimal chrome, opens sidebar, and selects that layer.
+        let full_btn = find_text(&pop_texts, "Full layer settings…");
+        click_workspace(&mut app, full_btn.center());
+        assert!(!app.settings.minimal_chrome);
+        assert!(app.settings.show_sidebar);
+        assert_eq!(app.cur_layer, Some(layer_id));
+
+        // Ctrl+Shift+M from minimal chrome restores sidebar + machine controls.
+        app.toggle_minimal_chrome();
+        app.settings.show_machine_panel = false;
+        assert!(app.settings.minimal_chrome);
+        let ctrl_shift_m = egui::Event::Key {
+            key: Key::M,
+            physical_key: None,
+            pressed: true,
+            repeat: false,
+            modifiers: Modifiers::COMMAND | Modifiers::SHIFT,
+        };
+        workspace_frame(&mut app, vec![ctrl_shift_m]);
+        assert!(!app.settings.minimal_chrome);
+        assert!(app.settings.show_sidebar);
+        assert!(app.settings.show_machine_panel);
+    }
+
+    #[test]
+    fn start_frame_reveals_laser_stop_controls_from_focus_mode() {
+        let mut app = headless_app();
+        app.settings_load_failed = true;
+        app.settings.minimal_chrome = true;
+        app.settings.show_sidebar = false;
+        app.settings.show_machine_panel = false;
+        app.tab = Tab::Console;
+
+        app.start_frame("G0 X0 Y0\nG0 X10 Y10\n");
+
+        assert!(!app.settings.minimal_chrome);
+        assert!(app.settings.show_sidebar);
+        assert!(app.settings.show_machine_panel);
+        assert!(app.tab == Tab::Laser);
+    }
+
+    #[test]
+    fn create_shape_with_hidden_sidebar_uses_existing_fill_layer() {
+        let mut app = headless_app();
+        app.settings_load_failed = true;
+        app.settings.minimal_chrome = true;
+        app.settings.show_sidebar = false;
+        let fill_id = app.project.layer_for_color([0, 0, 255], LayerMode::Fill);
+        app.cur_layer = None;
+
+        workspace_frame(&mut app, vec![]);
+        assert_eq!(app.cur_layer, Some(fill_id));
+
+        // Even without a preceding UI frame, create_shape syncs cur_layer before drawing.
+        app.cur_layer = None;
+        app.create_shape(P::new(10.0, 10.0), P::new(40.0, 30.0), false);
+        assert_eq!(app.project.layers.len(), 1, "should not create an extra Cut layer");
+        assert_eq!(app.project.objects.last().map(|o| o.layer), Some(fill_id));
     }
 }

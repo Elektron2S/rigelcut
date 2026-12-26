@@ -912,6 +912,12 @@ pub struct Settings {
     pub snap_size: f64,
     /// UI language code (e.g. `"en"`, `"pt"`, `"fr"`, `"it"`, `"ar"`, `"ja"`, `"zh"`).
     pub language: String,
+    /// Canvas-first minimal chrome (focus) mode: hides toolbar, sidebars, and palette so artwork owns the screen.
+    pub minimal_chrome: bool,
+    /// Whether the right sidebar (Cuts / Layers + Machine) is expanded in normal mode.
+    pub show_sidebar: bool,
+    /// Whether the Machine controls section inside the right sidebar is expanded.
+    pub show_machine_panel: bool,
 }
 
 impl Default for Settings {
@@ -954,6 +960,9 @@ impl Default for Settings {
             snap_grid: false,
             snap_size: 1.0,
             language: crate::i18n::Language::En.code().into(),
+            minimal_chrome: false,
+            show_sidebar: true,
+            show_machine_panel: true,
         }
     }
 }

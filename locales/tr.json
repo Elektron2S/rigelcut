@@ -47,6 +47,9 @@
     "menu.view": "Görünüm",
     "menu.view.zoom_bed": "Çalışma tablasını ekrana sığdır",
     "menu.view.preview_toolpaths": "Takım yollarını önizle",
+    "menu.view.canvas_focus": "Tuval odağı (Ctrl+\\)",
+    "menu.view.show_sidebar": "Kenar çubuğunu göster",
+    "menu.view.show_machine": "Makine kontrollerini göster (Ctrl+Shift+M)",
     "menu.help": "Yardım",
     "menu.help.language": "Dil",
     "menu.help.language_builtin": "Yerleşik",
@@ -853,6 +856,20 @@
     "core.job.name_frame": "çerçeve",
     "core.job.name_resumed": "iş (sürdürülen)",
     "core.job.disconnected": "Bağlantı kesildi",
-    "file.untitled": "adsız"
+    "file.untitled": "adsız",
+    "chrome.focus": "Odak",
+    "chrome.focus_tip": "Tuval odaklı sade arayüzü aç/kapat (Ctrl+\\)",
+    "chrome.exit_focus": "Odaktan çık",
+    "chrome.panels": "Paneller",
+    "chrome.show_panels_tip": "Kesimler / Katmanlar ve makine kontrollerini göster",
+    "chrome.hide_sidebar_tip": "Kenar çubuğunu daralt",
+    "chrome.machine_section": "Makine",
+    "chrome.toggle_machine_tip": "Makine kontrollerini daralt veya genişlet (Ctrl+Shift+M)",
+    "chrome.mixed_layers": "Karma katmanlar",
+    "chrome.layer_color": "Katman ve renk",
+    "chrome.layer_settings_tip": "Seçili nesne için katman rengini, modunu, hızını ve gücünü değiştir",
+    "chrome.open_layer_settings": "Tüm katman ayarları…",
+    "chrome.duplicate": "Çoğalt (Ctrl+D)",
+    "chrome.weld": "Birleştir"
   }
 }

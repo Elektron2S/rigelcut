@@ -47,6 +47,9 @@
     "menu.view": "View",
     "menu.view.zoom_bed": "Zoom to bed",
     "menu.view.preview_toolpaths": "Preview toolpaths",
+    "menu.view.canvas_focus": "Canvas focus (Ctrl+\\)",
+    "menu.view.show_sidebar": "Show sidebar",
+    "menu.view.show_machine": "Show machine controls (Ctrl+Shift+M)",
     "menu.help": "Help",
     "menu.help.language": "Language",
     "menu.help.language_builtin": "Built-in",
@@ -853,6 +856,20 @@
     "core.job.name_frame": "frame",
     "core.job.name_resumed": "job (resumed)",
     "core.job.disconnected": "Disconnected",
-    "file.untitled": "untitled"
+    "file.untitled": "untitled",
+    "chrome.focus": "Focus",
+    "chrome.focus_tip": "Toggle canvas-first minimal chrome (Ctrl+\\)",
+    "chrome.exit_focus": "Exit focus",
+    "chrome.panels": "Panels",
+    "chrome.show_panels_tip": "Show Cuts / Layers and machine controls",
+    "chrome.hide_sidebar_tip": "Collapse sidebar",
+    "chrome.machine_section": "Machine",
+    "chrome.toggle_machine_tip": "Collapse or expand machine controls (Ctrl+Shift+M)",
+    "chrome.mixed_layers": "Mixed layers",
+    "chrome.layer_color": "Layer & colour",
+    "chrome.layer_settings_tip": "Change layer colour, mode, speed, and power for the selected object",
+    "chrome.open_layer_settings": "Full layer settings…",
+    "chrome.duplicate": "Duplicate (Ctrl+D)",
+    "chrome.weld": "Weld"
   }
 }

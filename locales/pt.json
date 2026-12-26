@@ -47,6 +47,9 @@
     "menu.view": "Exibir",
     "menu.view.zoom_bed": "Ajustar à mesa",
     "menu.view.preview_toolpaths": "Visualizar trajetórias",
+    "menu.view.canvas_focus": "Foco na tela (Ctrl+\\)",
+    "menu.view.show_sidebar": "Mostrar barra lateral",
+    "menu.view.show_machine": "Mostrar controles da máquina (Ctrl+Shift+M)",
     "menu.help": "Ajuda",
     "menu.help.language": "Idioma",
     "menu.help.language_builtin": "Integrado",
@@ -853,6 +856,20 @@
     "core.job.name_frame": "contorno",
     "core.job.name_resumed": "trabalho (retomado)",
     "core.job.disconnected": "Desconectado",
-    "file.untitled": "sem título"
+    "file.untitled": "sem título",
+    "chrome.focus": "Foco",
+    "chrome.focus_tip": "Alternar modo minimalista com foco na tela (Ctrl+\\)",
+    "chrome.exit_focus": "Sair do foco",
+    "chrome.panels": "Painéis",
+    "chrome.show_panels_tip": "Mostrar Cortes / Camadas e controles da máquina",
+    "chrome.hide_sidebar_tip": "Recolher barra lateral",
+    "chrome.machine_section": "Máquina",
+    "chrome.toggle_machine_tip": "Recolher ou expandir controles da máquina (Ctrl+Shift+M)",
+    "chrome.mixed_layers": "Camadas mistas",
+    "chrome.layer_color": "Camada e cor",
+    "chrome.layer_settings_tip": "Alterar cor, modo, velocidade e potência da camada do objeto selecionado",
+    "chrome.open_layer_settings": "Todas as configurações da camada…",
+    "chrome.duplicate": "Duplicar (Ctrl+D)",
+    "chrome.weld": "Soldar"
   }
 }

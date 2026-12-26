@@ -47,6 +47,9 @@
     "menu.view": "दृश्य",
     "menu.view.zoom_bed": "पूरी कार्य मेज़ दिखाएँ",
     "menu.view.preview_toolpaths": "उपकरण पथों का पूर्वावलोकन",
+    "menu.view.canvas_focus": "कैनवास फ़ोकस (Ctrl+\\)",
+    "menu.view.show_sidebar": "साइडबार दिखाएँ",
+    "menu.view.show_machine": "मशीन नियंत्रण दिखाएँ (Ctrl+Shift+M)",
     "menu.help": "मदद",
     "menu.help.language": "भाषा",
     "menu.help.language_builtin": "अंतर्निहित",
@@ -853,6 +856,20 @@
     "core.job.name_frame": "फ़्रेम",
     "core.job.name_resumed": "जॉब (पुनः आरंभ)",
     "core.job.disconnected": "कनेक्शन नहीं है",
-    "file.untitled": "शीर्षकहीन"
+    "file.untitled": "शीर्षकहीन",
+    "chrome.focus": "फ़ोकस",
+    "chrome.focus_tip": "कैनवास-केंद्रित न्यूनतम इंटरफ़ेस टॉगल करें (Ctrl+\\)",
+    "chrome.exit_focus": "फ़ोकस बंद करें",
+    "chrome.panels": "पैनल",
+    "chrome.show_panels_tip": "कट / लेयर और मशीन नियंत्रण दिखाएँ",
+    "chrome.hide_sidebar_tip": "साइडबार समेटें",
+    "chrome.machine_section": "मशीन",
+    "chrome.toggle_machine_tip": "मशीन नियंत्रण समेटें या फैलाएँ (Ctrl+Shift+M)",
+    "chrome.mixed_layers": "मिश्रित लेयर",
+    "chrome.layer_color": "लेयर और रंग",
+    "chrome.layer_settings_tip": "चयनित ऑब्जेक्ट के लिए लेयर का रंग, मोड, गति और पावर बदलें",
+    "chrome.open_layer_settings": "पूर्ण लेयर सेटिंग्स…",
+    "chrome.duplicate": "डुप्लिकेट (Ctrl+D)",
+    "chrome.weld": "वेल्ड"
   }
 }
