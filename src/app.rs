@@ -271,6 +271,7 @@ const GEN_BAR_DELAY: std::time::Duration = std::time::Duration::from_millis(150)
 struct PendingStart {
     rev: u64,
     placement: JobPlacement,
+    stream_only: bool,
     gcode: String,
     stats: Stats,
     segs: Vec<Seg>,
@@ -1712,7 +1713,7 @@ impl App {
             }
         }
         match action {
-            MotionAction::Start => self.confirm_start(out, placement, warning),
+            MotionAction::Start => self.confirm_start(out, placement, warning, wizard),
             MotionAction::Frame if !bounds.frame_fits(&bed) => {
                 self.error(i18n::t("msg.frame_outside"));
             }
@@ -1739,7 +1740,7 @@ impl App {
         self.send(if at_head { "G10 L20 P1 X0 Y0" } else { "G10 L2 P1 X0 Y0" });
     }
 
-    fn confirm_start(&mut self, out: GenOutput, placement: JobPlacement, warning: Option<&str>) {
+    fn confirm_start(&mut self, out: GenOutput, placement: JobPlacement, warning: Option<&str>, stream_only: bool) {
         let GenOutput { gcode: g, stats, notices, segs } = out;
         let mut warnings = Vec::new();
         if let Some(warning) = warning {
@@ -1748,7 +1749,7 @@ impl App {
         warnings.extend(notices.iter().map(|notice| i18n::core(&notice.to_string())));
         let checklist = self.machine.start_checklist(&self.settings.checklist, self.project.air_assist_layer().as_deref());
         let ticks = vec![false; checklist.len()];
-        self.pending_start = Some(PendingStart { rev: self.rev, placement, gcode: g, stats, segs, warnings, checklist, ticks });
+        self.pending_start = Some(PendingStart { rev: self.rev, placement, stream_only, gcode: g, stats, segs, warnings, checklist, ticks });
     }
 
     fn over_wifi(&self) -> bool {
@@ -1768,23 +1769,24 @@ impl App {
             self.error(i18n::t("msg.placement_review"));
             return;
         }
-        let sd = self.over_wifi() && self.settings.sd_upload;
+        let sd = !p.stream_only && self.over_wifi() && self.settings.sd_upload;
         let (seconds, commands) = (p.stats.seconds, p.stats.lines);
         self.begin_live_preview(p.segs, p.stats, sd);
         self.resume.started(&p.gcode, sd, self.machine.conn_port(), self.machine.status());
         self.log_checkpoint_warning();
+        let log = Some(self.job_log_start(seconds, sd));
         if sd {
-            self.machine.begin_sd_job(JobRun::new("SD job", 1000, seconds, Some(self.job_log_start(seconds))));
+            self.machine.begin_sd_job(JobRun::new("SD job", 1000, seconds, log));
             let _ = self.dev.send(DevCmd::UploadAndRun { name: "rigelcut.gcode".into(), gcode: p.gcode, http_port: self.settings.http_port });
             return;
         }
         let lines: Vec<String> = p.gcode.lines().map(str::to_string).collect();
-        self.machine.begin_job(JobRun::new("Job", commands, seconds, Some(self.job_log_start(seconds))));
+        self.machine.begin_job(JobRun::new("Job", commands, seconds, log));
         let _ = self.dev.send(DevCmd::StartJob { name: "job".into(), lines });
     }
 
-    fn job_log_start(&self, estimate: f64) -> JobStart {
-        let conn = self.machine.connection_label(&self.settings.port, self.settings.sd_upload);
+    fn job_log_start(&self, estimate: f64, sd: bool) -> JobStart {
+        let conn = self.machine.connection_label(&self.settings.port, sd);
         let file = self.project_path.as_ref().or(self.project.linked_file.as_ref()).and_then(|p| p.file_name()).map(|n| n.to_string_lossy().into_owned()).unwrap_or_else(|| "(unsaved)".into());
         JobStart::new(&self.project, file, conn, estimate)
     }
@@ -7432,6 +7434,36 @@ mod tests {
             app.finish_job_gen(generation.purpose, result);
             assert!(app.pending_start.is_none());
             assert!(commands.try_recv().is_err());
+        }
+    }
+
+    #[test]
+    fn wizard_test_streams_over_wifi_without_changing_normal_sd_uploads() {
+        for wizard in [true, false] {
+            let (mut app, commands) = prepared_start(StartFrom::Absolute);
+            app.pending_start = None;
+            app.settings.sd_upload = true;
+            app.machine.apply_event(DevEvent::Connecting("telnet://laser.local".into()));
+            app.machine.apply_event(DevEvent::Connected("Grbl 1.1h".into()));
+            app.machine.apply_event(DevEvent::Status(device::Status { state: "Idle".into(), ..device::Status::default() }));
+            assert!(app.over_wifi());
+
+            app.prepare_motion_for(MotionAction::Start, wizard);
+            let generation = app.job_gen.take().unwrap();
+            let result = generation.task.wait(app.rev);
+            app.finish_job_gen(generation.purpose, result);
+            assert!(commands.try_recv().is_err(), "must not dispatch before confirmation");
+            let pending = app.pending_start.take().unwrap();
+            app.start_job(pending);
+
+            let command = commands.try_recv().unwrap();
+            if wizard {
+                assert!(matches!(command, DevCmd::StartJob { lines, .. } if !lines.is_empty()));
+            } else {
+                assert!(matches!(command, DevCmd::UploadAndRun { .. }));
+            }
+            assert_eq!(app.machine.job().unwrap().log.as_ref().unwrap().connection, if wizard { "WiFi" } else { "SD" });
+            assert!(app.settings.sd_upload);
         }
     }
 
