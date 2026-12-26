@@ -99,7 +99,7 @@ struct History {
     sort_col: usize,
     sort_desc: bool,
     filtered_idx: Vec<usize>,
-    index_key: Option<(String, usize, bool)>,
+    index_key: Option<(String, usize, bool, i18n::Language)>,
     confirm_clear: bool,
     open_error_tx: Sender<String>,
     open_error_rx: Receiver<String>,
@@ -107,8 +107,9 @@ struct History {
 
 impl History {
     fn refresh_index(&mut self) {
-        if self.index_key.as_ref().is_some_and(|(filter, col, desc)| {
-            (filter, *col, *desc) == (&self.filter, self.sort_col, self.sort_desc)
+        let language = i18n::current_language();
+        if self.index_key.as_ref().is_some_and(|(filter, col, desc, lang)| {
+            (filter, *col, *desc, *lang) == (&self.filter, self.sort_col, self.sort_desc, language)
         }) {
             return;
         }
@@ -116,19 +117,23 @@ impl History {
             .filter(|&i| joblog::matches_filter(&self.rows[i], &self.filter))
             .collect();
         idx.sort_by(|&a, &b| {
-            let (x, y) = (&self.rows[a], &self.rows[b]);
-            let order = match self.sort_col {
-                1 => x.file.to_lowercase().cmp(&y.file.to_lowercase()),
-                2 => x.connection.cmp(&y.connection),
-                3 => x.estimate_s.total_cmp(&y.estimate_s),
-                4 => x.duration_s.total_cmp(&y.duration_s),
-                5 => x.result.cmp(&y.result),
-                _ => x.start.cmp(&y.start),
-            };
+            let order = compare_records(&self.rows[a], &self.rows[b], self.sort_col, i18n::core);
             if self.sort_desc { order.reverse() } else { order }
         });
         self.filtered_idx = idx;
-        self.index_key = Some((self.filter.clone(), self.sort_col, self.sort_desc));
+        self.index_key = Some((self.filter.clone(), self.sort_col, self.sort_desc, language));
+    }
+}
+
+fn compare_records(x: &joblog::JobRecord, y: &joblog::JobRecord, col: usize, translate: impl Fn(&str) -> String) -> std::cmp::Ordering {
+    let shown = |value: &str| translate(value).to_lowercase();
+    match col {
+        1 => shown(&x.file).cmp(&shown(&y.file)),
+        2 => shown(&x.connection).cmp(&shown(&y.connection)),
+        3 => x.estimate_s.total_cmp(&y.estimate_s),
+        4 => x.duration_s.total_cmp(&y.duration_s),
+        5 => shown(&x.result).cmp(&shown(&y.result)),
+        _ => x.start.cmp(&y.start),
     }
 }
 
@@ -5136,6 +5141,24 @@ mod tests {
             written == original,
             "export did not write the original project"
         );
+    }
+
+    #[test]
+    fn history_sorts_by_translated_values() {
+        let record = |value: &str| joblog::JobRecord {
+            start: String::new(),
+            end: String::new(),
+            file: value.into(),
+            connection: value.into(),
+            estimate_s: 0.0,
+            duration_s: 0.0,
+            result: value.into(),
+            layers: Vec::new(),
+        };
+        let translate = |s: &str| if s == "alpha" { "Zulu".to_string() } else { s.to_string() };
+        for col in [1, 2, 5] {
+            assert_eq!(compare_records(&record("alpha"), &record("mike"), col, translate), std::cmp::Ordering::Greater);
+        }
     }
 
     #[test]
