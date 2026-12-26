@@ -149,6 +149,13 @@ struct PreviewTexture {
     key: preview_raster::CacheKey,
 }
 
+#[derive(PartialEq)]
+struct PreflightKey {
+    doc_rev: u64,
+    bed_and_travel: [u64; 3],
+    shift: P,
+}
+
 #[derive(Clone, Copy)]
 enum MotionAction {
     Start,
@@ -303,7 +310,7 @@ pub struct App {
     preview: Option<Preview>,
     show_preview: bool,
     show_preflight: bool,
-    preflight: Option<((u64, [u64; 3]), PreflightReport)>,
+    preflight: Option<(PreflightKey, PreflightReport)>,
     preview_t: f32,
     cur_layer: Option<u32>,
     project_path: Option<PathBuf>,
@@ -3364,13 +3371,16 @@ impl App {
         }
 
         // where the job will land when starting from the current position
-        if self.settings.start_from == StartFrom::CurrentPosition
+        let placement = if self.settings.start_from == StartFrom::CurrentPosition
             && let Some(st) = self.machine.status()
             && let ob = self.geom.output_bbox(&self.project)
             && !ob.is_empty()
         {
-            // the offset lives in controller coordinates (see gcode::placement_offset)
-            let off = gcode::placement_offset(&ob, self.settings.start_anchor, st.wpos(), &self.settings);
+            Some((ob, gcode::placement_offset(&ob, self.settings.start_anchor, st.wpos(), &self.settings)))
+        } else {
+            None
+        };
+        if let Some((ob, off)) = placement {
             // the hull is cached per project state; skip it while dragging to stay responsive
             let shape = if matches!(self.drag, Drag::None) { self.settings.frame_shape } else { FrameShape::Box };
             self.geom.ensure_outline(&self.project, shape);
@@ -3391,7 +3401,11 @@ impl App {
         }
 
         if self.show_preflight {
-            self.draw_preflight(ui, &painter, rect);
+            let shift = placement.map_or(P::default(), |(_, off)| {
+                let (x, y) = self.settings.machine_origin.jog_vector(off.x, off.y);
+                P::new(x, y)
+            });
+            self.draw_preflight(ui, &painter, rect, shift);
         }
 
         if matches!(self.tool, Tool::Rect | Tool::Ellipse) && resp.hovered() {
@@ -3399,11 +3413,16 @@ impl App {
         }
     }
 
-    fn draw_preflight(&mut self, ui: &mut egui::Ui, painter: &egui::Painter, rect: Rect) {
+    fn draw_preflight(&mut self, ui: &mut egui::Ui, painter: &egui::Painter, rect: Rect, shift: P) {
         let settings = &self.settings;
-        let key = (self.doc_rev, [settings.bed_width, settings.bed_height, settings.travel_speed].map(f64::to_bits));
+        // The bed-space shift captures the start mode, anchor, machine origin, and work position.
+        let key = PreflightKey {
+            doc_rev: self.doc_rev,
+            bed_and_travel: [settings.bed_width, settings.bed_height, settings.travel_speed].map(f64::to_bits),
+            shift,
+        };
         if self.preflight.as_ref().is_none_or(|(cached, _)| *cached != key) {
-            self.preflight = Some((key, PreflightReport::analyze(&self.project, settings)));
+            self.preflight = Some((key, PreflightReport::analyze(&self.project, settings, shift)));
         }
         let (_, report) = self.preflight.as_ref().expect("preflight was refreshed");
 
