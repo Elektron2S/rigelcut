@@ -17,6 +17,7 @@ const USER_AGENT: &str = concat!("RigelCut/", env!("CARGO_PKG_VERSION"));
 const ACCEPT: &str = "application/vnd.github+json";
 const PYTHON_TRANSFER: &str = r#"
 import sys
+from pathlib import Path
 from urllib.parse import urlsplit
 from urllib.request import HTTPSHandler, HTTPRedirectHandler, Request, build_opener
 
@@ -32,17 +33,36 @@ if urlsplit(url).scheme != "https":
 headers = {"User-Agent": agent}
 if accept:
     headers["Accept"] = accept
+
+def copy_response(response, output, remaining):
+    received = 0
+    while chunk := response.read(65536 if remaining is None else min(65536, remaining + 1)):
+        if remaining is not None:
+            remaining -= len(chunk)
+            if remaining < 0:
+                raise ValueError("Installer exceeds its expected size")
+        output.write(chunk)
+        received += len(chunk)
+    return received
+
 with build_opener(HTTPSHandler(), HTTPSRedirects()).open(Request(url, headers=headers), timeout=int(timeout)) as response:
+    expected = None
+    if not (response.headers.get("Content-Encoding") or "").strip():
+        length = response.headers.get("Content-Length", "").strip()
+        if length.isascii() and length.isdecimal():
+            try:
+                expected = int(length)
+            except ValueError:
+                pass
     if not dest:
-        sys.stdout.buffer.write(response.read())
+        received = copy_response(response, sys.stdout.buffer, None)
     else:
-        remaining = int(limit)
         with open(dest, "wb") as output:
-            while chunk := response.read(min(65536, remaining + 1)):
-                remaining -= len(chunk)
-                if remaining < 0:
-                    raise ValueError("Installer exceeds its expected size")
-                output.write(chunk)
+            received = copy_response(response, output, int(limit))
+    if expected is not None and received < expected:
+        if dest:
+            Path(dest).unlink()
+        sys.exit(f"Incomplete download: expected {expected} bytes, received {received}")
 "#;
 
 #[derive(Debug, Deserialize)]
@@ -207,13 +227,23 @@ pub(crate) fn parse_release(bytes: &[u8]) -> Result<Release, String> {
 pub(crate) fn transfer(
     url: &str,
     download: Option<(&Path, u64)>,
-    mut run: impl FnMut(&mut Command) -> io::Result<Output>,
+    run: impl FnMut(&mut Command) -> io::Result<Output>,
 ) -> Result<Vec<u8>, String> {
     let (seconds, accept) = if download.is_some() {
         ("300", "")
     } else {
         ("15", ACCEPT)
     };
+    transfer_with(url, download, seconds, accept, run)
+}
+
+fn transfer_with(
+    url: &str,
+    download: Option<(&Path, u64)>,
+    seconds: &str,
+    accept: &str,
+    mut run: impl FnMut(&mut Command) -> io::Result<Output>,
+) -> Result<Vec<u8>, String> {
     for program in ["curl", "wget", "python3"] {
         match run_transfer(program, url, download, seconds, accept, &mut run) {
             Err(error) if error.kind() == ErrorKind::NotFound => continue,
@@ -304,6 +334,7 @@ fn transfer_command(
             command.args([
                 "--disable",
                 "-fSLs",
+                "--globoff",
                 "--proto",
                 "=https",
                 "--proto-redir",
@@ -317,7 +348,7 @@ fn transfer_command(
                 command
                     .args(["--max-filesize", &size.to_string(), "-o"])
                     .arg(path);
-            } else {
+            } else if !accept.is_empty() {
                 command.args(["--header", &format!("Accept: {accept}")]);
             }
             command.args(["--", url]);
@@ -337,7 +368,10 @@ fn transfer_command(
             if let Some((path, _)) = download {
                 command.arg("-O").arg(path);
             } else {
-                command.args(["-O", "-", "--header", &format!("Accept: {accept}")]);
+                command.args(["-O", "-"]);
+                if !accept.is_empty() {
+                    command.args(["--header", &format!("Accept: {accept}")]);
+                }
             }
             command.args(["--", url]);
         }
@@ -366,7 +400,7 @@ fn transfer_command(
     command
 }
 
-pub(crate) fn worker<T: Send + 'static>(
+pub fn worker<T: Send + 'static>(
     work: impl FnOnce() -> Result<T, String> + Send + 'static,
     repaint: impl FnOnce() + Send + 'static,
 ) -> Receiver<Result<T, String>> {
@@ -592,6 +626,71 @@ mod tests {
                 });
                 assert_eq!(result.unwrap(), b"response");
                 assert_eq!(seen, programs[..=available]);
+            }
+        }
+    }
+
+    #[test]
+    fn python_transfer_rejects_truncated_responses() {
+        let Some(python) = ["python3", "python"].into_iter().find(|program| {
+            Command::new(program)
+                .args(["-I", "-c", "import sys; sys.exit(sys.version_info < (3, 8))"])
+                .output()
+                .is_ok_and(|output| output.status.success())
+        }) else {
+            eprintln!("Skipping Python transfer test: Python 3.8+ is unavailable");
+            return;
+        };
+        let mock_response = r#"
+import io
+import urllib.request
+from http.client import HTTPResponse
+from types import SimpleNamespace
+
+header = sys.argv.pop(1).encode()
+
+class Socket:
+    def makefile(self, *args):
+        return io.BytesIO(b"HTTP/1.1 200 OK\r\n" + header + b"\r\n\r\nabc")
+
+def open_response(*args, **kwargs):
+    response = HTTPResponse(Socket())
+    response.begin()
+    return response
+
+urllib.request.build_opener = lambda *args: SimpleNamespace(open=open_response)
+"#;
+        let script = format!("import sys\n{mock_response}\n{PYTHON_TRANSFER}");
+        let dir = tempfile::tempdir().unwrap();
+        let dest = dir.path().join("download.dxf");
+        for header in [
+            "Connection: close",
+            "Content-Length: 5",
+            "Content-Length: 3",
+            "Content-Length: invalid",
+            "Content-Length: -1",
+            "Content-Length: 5\r\nContent-Encoding: gzip",
+        ] {
+            let truncated = header == "Content-Length: 5";
+            for path in [Path::new(""), dest.as_path()] {
+                let output = Command::new(python)
+                    .args(["-I", "-c", &script, header, "https://example.com/download.dxf", "15", USER_AGENT, "", "100"])
+                    .arg(path)
+                    .output()
+                    .unwrap();
+                if truncated {
+                    assert!(!output.status.success());
+                    assert!(String::from_utf8_lossy(&output.stderr).contains("Incomplete download: expected 5 bytes, received 3"));
+                    assert!(!dest.exists());
+                } else {
+                    assert!(output.status.success(), "{}", String::from_utf8_lossy(&output.stderr));
+                    if path.as_os_str().is_empty() {
+                        assert_eq!(output.stdout, b"abc");
+                    } else {
+                        assert_eq!(fs::read(path).unwrap(), b"abc");
+                        fs::remove_file(path).unwrap();
+                    }
+                }
             }
         }
     }

@@ -13,6 +13,12 @@ ext="$root/Library/Application Support/org.inkscape.Inkscape/config/inkscape/ext
 resources="$work/resources"
 mkdir -p "$root/Applications" "$ext" "$resources"
 ditto "$stage/RigelCut.app" "$root/Applications/RigelCut.app"
+scheme=$(/usr/libexec/PlistBuddy -c 'Print :CFBundleURLTypes:0:CFBundleURLSchemes:0' \
+  "$root/Applications/RigelCut.app/Contents/Info.plist")
+if [ "$scheme" != rigelcut ]; then
+  printf 'RigelCut.app does not declare the rigelcut URL scheme.\n' >&2
+  exit 1
+fi
 install -m 644 "$stage/inkscape/rigelcut_send.inx" "$stage/inkscape/rigelcut_send.py" "$ext/"
 install -m 644 "$src/macos-welcome.html" "$src/macos-conclusion.html" "$resources/"
 
