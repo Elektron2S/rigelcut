@@ -44,7 +44,7 @@ impl PreflightReport {
                 continue;
             };
             for object in objects {
-                let bbox = object.bbox();
+                let bbox = object.output_bbox();
                 if bbox.is_empty() {
                     continue;
                 }
@@ -121,9 +121,14 @@ fn output_distance(
             let scans = if layer.crosshatch { 2.0 } else { 1.0 };
             bbox.width() * bbox.height() / layer.interval * scans
         }
-        (LayerMode::Image, ObjKind::Image(_)) => {
-            let t = object.transform;
-            (t.a * t.d - t.b * t.c).abs() / layer.interval
+        (LayerMode::Image, ObjKind::Image(image)) => {
+            let area = if image.clip.is_some() {
+                bbox.width() * bbox.height()
+            } else {
+                let t = object.transform;
+                (t.a * t.d - t.b * t.c).abs()
+            };
+            area / layer.interval
         }
         _ => 0.0,
     }
@@ -334,6 +339,42 @@ mod tests {
         assert_eq!(shifted.out_of_bounds.len(), 1);
         assert_eq!(shifted.out_of_bounds[0].object_id, 1);
         assert_eq!(shifted.out_of_bounds[0].bbox.max, P::new(5.0, 5.0));
+    }
+
+    #[test]
+    fn clipped_image_uses_only_its_visible_bounds_and_area() {
+        let layer = Layer {
+            speed: 60.0,
+            interval: 1.0,
+            ..Layer::with_mode(1, [0, 0, 0], LayerMode::Image)
+        };
+        let mut image = RasterImage::new(1, 1, vec![0]);
+        image.clip = Some(vec![vec![
+            P::new(0.5, 0.0),
+            P::new(1.0, 0.0),
+            P::new(1.0, 0.5),
+            P::new(0.5, 0.5),
+        ]]);
+        let project = Project {
+            layers: vec![layer],
+            objects: vec![Object {
+                id: 1,
+                layer: 1,
+                transform: Affine {
+                    e: -10.0,
+                    f: 5.0,
+                    ..Affine::scale(20.0, 10.0)
+                },
+                kind: ObjKind::Image(Arc::new(image)),
+                nonzero_fill: false,
+                link_base: None,
+            }],
+            ..Project::default()
+        };
+        assert!(project.objects[0].bbox().min.x < 0.0);
+        let report = PreflightReport::analyze(&project, &Settings::default(), P::default());
+        assert!(report.out_of_bounds.is_empty());
+        assert_eq!(report.seconds, Some(50.0));
     }
 
     #[test]
