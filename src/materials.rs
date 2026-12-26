@@ -111,6 +111,80 @@ impl Preset {
     }
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum LaserPower {
+    Diode5W,
+    Diode10W,
+    Diode20W,
+    Co2_40W,
+    Co2_60W,
+}
+
+impl LaserPower {
+    pub const ALL: &'static [Self] = &[Self::Diode5W, Self::Diode10W, Self::Diode20W, Self::Co2_40W, Self::Co2_60W];
+
+    pub fn label_key(self) -> &'static str {
+        match self {
+            Self::Diode5W => "presets.starter.diode_5w",
+            Self::Diode10W => "presets.starter.diode_10w",
+            Self::Diode20W => "presets.starter.diode_20w",
+            Self::Co2_40W => "presets.starter.co2_40w",
+            Self::Co2_60W => "presets.starter.co2_60w",
+        }
+    }
+
+    pub fn starter_presets(self) -> Vec<Preset> {
+        let profiles = [
+            ("3 mm plywood – cut", LayerMode::Line),
+            ("3 mm plywood – engrave", LayerMode::Fill),
+            ("6 mm plywood – cut", LayerMode::Line),
+            ("3 mm dark opaque acrylic – cut", LayerMode::Line),
+            ("3 mm dark opaque acrylic – engrave", LayerMode::Fill),
+            ("3 mm cardboard – cut", LayerMode::Line),
+            ("3 mm cardboard – engrave", LayerMode::Fill),
+        ];
+        // Speed (mm/min), power (%), and passes, in profile order.
+        let settings = match self {
+            Self::Diode5W => [
+                (180.0, 100.0, 3), (2000.0, 35.0, 1), (150.0, 100.0, 8), (120.0, 95.0, 4),
+                (1500.0, 30.0, 1), (550.0, 75.0, 1), (2500.0, 15.0, 1),
+            ],
+            Self::Diode10W => [
+                (260.0, 100.0, 2), (3000.0, 30.0, 1), (180.0, 100.0, 5), (200.0, 95.0, 3),
+                (2200.0, 25.0, 1), (900.0, 65.0, 1), (3300.0, 12.0, 1),
+            ],
+            Self::Diode20W => [
+                (420.0, 95.0, 1), (4200.0, 25.0, 1), (250.0, 100.0, 2), (310.0, 95.0, 2),
+                (3200.0, 20.0, 1), (1400.0, 55.0, 1), (4500.0, 10.0, 1),
+            ],
+            Self::Co2_40W => [
+                (600.0, 55.0, 1), (9000.0, 18.0, 1), (300.0, 60.0, 1), (480.0, 55.0, 1),
+                (7500.0, 16.0, 1), (1800.0, 22.0, 1), (10000.0, 12.0, 1),
+            ],
+            Self::Co2_60W => [
+                (900.0, 50.0, 1), (12000.0, 15.0, 1), (480.0, 55.0, 1), (660.0, 50.0, 1),
+                (10000.0, 14.0, 1), (2500.0, 18.0, 1), (14000.0, 10.0, 1),
+            ],
+        };
+        profiles
+            .into_iter()
+            .zip(settings)
+            .map(|((name, mode), (speed, power, passes))| Preset {
+                name: name.into(),
+                mode,
+                speed,
+                power,
+                passes,
+                air_assist: mode == LayerMode::Line,
+                interval: 0.1,
+                bidirectional: true,
+                overscan: 2.5,
+                ..Preset::default()
+            })
+            .collect()
+    }
+}
+
 /// One setting that differs between two presets, ready to show.
 #[derive(Clone, Debug, PartialEq)]
 pub struct FieldDiff {
@@ -361,6 +435,70 @@ mod tests {
 
     fn preset(name: &str, mode: LayerMode, speed: f64) -> Preset {
         Preset { name: name.into(), mode, speed, ..Preset::default() }
+    }
+
+    #[test]
+    fn starter_packs_cover_materials_and_use_valid_settings() {
+        let coverage = [
+            ("3 mm plywood", LayerMode::Line),
+            ("3 mm plywood", LayerMode::Fill),
+            ("6 mm plywood", LayerMode::Line),
+            ("3 mm dark opaque acrylic", LayerMode::Line),
+            ("3 mm dark opaque acrylic", LayerMode::Fill),
+            ("3 mm cardboard", LayerMode::Line),
+            ("3 mm cardboard", LayerMode::Fill),
+        ];
+        for &laser in LaserPower::ALL {
+            let presets = laser.starter_presets();
+            assert_eq!(presets.len(), coverage.len(), "{laser:?}");
+            for (material, mode) in coverage {
+                assert_eq!(presets.iter().filter(|p| p.name.starts_with(material) && p.mode == mode).count(), 1, "{laser:?}: {material} {mode:?}");
+            }
+            for (i, p) in presets.iter().enumerate() {
+                assert!(!p.name.trim().is_empty());
+                assert!(!presets[..i].iter().any(|q| same_name(&p.name, &q.name)));
+                assert!((1.0..=crate::gcode::EST_MAX_RATE).contains(&p.speed));
+                assert!(p.power > 0.0 && p.power <= 100.0);
+                assert!((0.0..=p.power).contains(&p.min_power));
+                assert!((1..=50).contains(&p.passes));
+                assert_eq!(p.air_assist, p.mode == LayerMode::Line);
+                assert!(p.bidirectional);
+                if p.mode == LayerMode::Fill {
+                    assert_eq!((p.interval, p.overscan), (0.1, 2.5));
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn higher_wattage_cuts_3mm_plywood_faster_or_in_fewer_passes() {
+        let cut = |power: LaserPower| power.starter_presets().into_iter().find(|p| p.name == "3 mm plywood – cut").unwrap();
+        for pair in LaserPower::ALL.windows(2) {
+            let (lower, higher) = (cut(pair[0]), cut(pair[1]));
+            assert!(higher.speed >= lower.speed && higher.passes <= lower.passes);
+            assert!(higher.speed > lower.speed || higher.passes < lower.passes);
+        }
+    }
+
+    #[test]
+    fn starter_packs_import_and_conflict_by_name() {
+        let mut store = MaterialStore::default();
+        let first = LaserPower::Diode5W.starter_presets();
+        let plan = store.plan_import(first.clone());
+        assert_eq!(plan.added, first);
+        assert!(plan.conflicts.is_empty());
+        assert_eq!(store.apply_import(plan, &[]), ImportResult { added: first.len(), ..Default::default() });
+        assert_eq!(store.presets, first);
+
+        let same = store.plan_import(first);
+        assert_eq!(same, ImportPlan { unchanged: store.presets.len(), ..Default::default() });
+
+        let second = LaserPower::Diode10W.starter_presets();
+        let plan = store.plan_import(second.clone());
+        assert!(plan.added.is_empty());
+        assert_eq!(plan.conflicts.len(), second.len());
+        assert_eq!(store.apply_import(plan, &vec![true; second.len()]), ImportResult { replaced: second.len(), ..Default::default() });
+        assert_eq!(store.presets, second);
     }
 
     #[test]

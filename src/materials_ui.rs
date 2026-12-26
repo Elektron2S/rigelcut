@@ -6,7 +6,7 @@
 use eframe::egui::{self, RichText};
 
 use crate::i18n;
-use crate::materials::{ImportPlan, MaterialStore, Preset};
+use crate::materials::{ImportPlan, LaserPower, MaterialStore, Preset};
 use crate::model::LayerMode;
 use crate::uiutil::{self, Tone, BLUE};
 
@@ -42,6 +42,7 @@ pub struct PresetsUi {
     pending: Option<PendingImport>,
     pub store: MaterialStore,
     save: Option<SaveDialog>,
+    starter: Option<LaserPower>,
     manage_open: bool,
     /// (preset being renamed, edit buffer)
     renaming: Option<(String, String)>,
@@ -52,7 +53,7 @@ pub struct PresetsUi {
 
 impl PresetsUi {
     pub fn new(store: MaterialStore) -> Self {
-        PresetsUi { store, pending: None, save: None, manage_open: false, renaming: None, confirm_delete: None, test_cell: (1, 1) }
+        PresetsUi { store, pending: None, save: None, starter: None, manage_open: false, renaming: None, confirm_delete: None, test_cell: (1, 1) }
     }
 
     /// Open the name prompt for saving `preset` (its name is the suggestion).
@@ -66,6 +67,7 @@ impl PresetsUi {
     pub fn apply_combo(&mut self, ui: &mut egui::Ui, mode: LayerMode) -> Option<Preset> {
         let mut picked = None;
         let mut manage = false;
+        let mut starter = false;
         egui::ComboBox::from_id_salt("apply_preset").selected_text(i18n::t("presets.apply")).width(130.0).show_ui(ui, |ui| {
             ui.set_min_width(260.0);
             let list = self.store.ordered_for(mode);
@@ -84,6 +86,9 @@ impl PresetsUi {
                 }
             }
             ui.separator();
+            if ui.selectable_label(false, i18n::t("menu.materials.starter")).clicked() {
+                starter = true;
+            }
             if ui.selectable_label(false, i18n::t("presets.manage")).clicked() {
                 manage = true;
             }
@@ -91,12 +96,19 @@ impl PresetsUi {
         if manage {
             self.manage_open = true;
         }
+        if starter {
+            self.open_starter();
+        }
         picked
     }
 
     /// Open the "Manage presets" window.
     pub fn open_manager(&mut self) {
         self.manage_open = true;
+    }
+
+    pub fn open_starter(&mut self) {
+        self.starter = Some(LaserPower::Diode5W);
     }
 
     /// Merge presets read from `source` into the library. Without conflicts
@@ -199,7 +211,7 @@ impl PresetsUi {
         }
     }
 
-    /// Draw the save prompt and manager windows if open.
+    /// Draw the material library windows if open.
     pub fn windows(&mut self, ctx: &egui::Context, below_menu: egui::Rect) -> Option<Notice> {
         let mut notice = None;
         if self.save.is_some() {
@@ -210,8 +222,58 @@ impl PresetsUi {
         }
         if self.pending.is_some() {
             notice = self.import_window(ctx).or(notice);
+        } else if self.starter.is_some() {
+            notice = self.starter_window(ctx, below_menu).or(notice);
         }
         notice
+    }
+
+    fn starter_window(&mut self, ctx: &egui::Context, below_menu: egui::Rect) -> Option<Notice> {
+        let laser = self.starter.as_mut()?;
+        let mut load = None;
+        let mut cancel = false;
+        let mut open = true;
+        egui::Window::new(i18n::t("presets.starter.title"))
+            .id(egui::Id::unique("starter_presets"))
+            .default_size([460.0, 420.0])
+            .collapsible(false)
+            .resizable(false)
+            .constrain_to(below_menu)
+            .vscroll(true)
+            .open(&mut open)
+            .show(ctx, |ui| {
+                ui.horizontal(|ui| {
+                    ui.label(i18n::t("presets.starter.power"));
+                    egui::ComboBox::from_id_salt("starter_laser_power").selected_text(i18n::t(laser.label_key())).show_ui(ui, |ui| {
+                        for &power in LaserPower::ALL {
+                            ui.selectable_value(laser, power, i18n::t(power.label_key()));
+                        }
+                    });
+                });
+                ui.label(i18n::t("presets.starter.note"));
+                ui.separator();
+                let presets = laser.starter_presets();
+                for p in &presets {
+                    ui.label(&p.name);
+                    ui.weak(summary(p));
+                }
+                ui.separator();
+                ui.horizontal(|ui| {
+                    if ui.button(RichText::new(i18n::t("presets.starter.load")).strong()).clicked() {
+                        let source = i18n::tf("presets.starter.source", &[("laser", &i18n::t(laser.label_key()))]);
+                        load = Some((presets, source));
+                    }
+                    cancel = ui.button(i18n::t("dialog.cancel")).clicked();
+                });
+            });
+        if let Some((presets, source)) = load {
+            self.starter = None;
+            return self.import(presets, &source);
+        }
+        if cancel || !open {
+            self.starter = None;
+        }
+        None
     }
 
     fn save_window(&mut self, ctx: &egui::Context) -> Option<Notice> {
@@ -292,6 +354,9 @@ impl PresetsUi {
             }
             if self.store.presets.is_empty() {
                 ui.label(i18n::t("presets.empty"));
+            }
+            if ui.button(i18n::t("menu.materials.starter")).clicked() {
+                self.open_starter();
             }
             egui::ScrollArea::vertical().max_height(360.0).show(ui, |ui| {
                 egui::Grid::new("presets_grid").striped(true).num_columns(3).show(ui, |ui| {
@@ -376,5 +441,81 @@ impl PresetsUi {
             self.confirm_delete = None;
         }
         notice
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn text_rect(shape: &egui::Shape, label: &str) -> Option<egui::Rect> {
+        match shape {
+            egui::Shape::Text(text) if text.galley.text() == label => Some(text.visual_bounding_rect()),
+            egui::Shape::Vec(shapes) => shapes.iter().find_map(|s| text_rect(s, label)),
+            _ => None,
+        }
+    }
+
+    fn starter_frame(presets: &mut PresetsUi, ctx: &egui::Context, events: Vec<egui::Event>) -> egui::FullOutput {
+        ctx.run_ui(egui::RawInput {
+            screen_rect: Some(egui::Rect::from_min_size(egui::Pos2::ZERO, egui::vec2(720.0, 640.0))),
+            events,
+            ..Default::default()
+        }, |ui| {
+            egui::Panel::top("test_menu").show(ui, |ui| ui.set_min_height(64.0));
+            presets.windows(ui.ctx(), ui.available_rect_before_wrap());
+        })
+    }
+
+    fn click_label(presets: &mut PresetsUi, ctx: &egui::Context, label: &str) {
+        let output = starter_frame(presets, ctx, vec![]);
+        let rect = output.shapes.iter().find_map(|s| text_rect(&s.shape, label).filter(|rect| s.clip_rect.contains(rect.center())));
+        output.drop_without_applying_deltas();
+        let rect = rect.unwrap_or_else(|| panic!("Missing {label:?}"));
+        assert!(rect.top() > 64.0, "{label:?} overlaps the menu bar");
+        let pos = rect.center();
+        starter_frame(presets, ctx, vec![egui::Event::PointerMoved(pos)]).drop_without_applying_deltas();
+        for pressed in [true, false] {
+            starter_frame(presets, ctx, vec![egui::Event::PointerButton {
+                pos,
+                button: egui::PointerButton::Primary,
+                pressed,
+                modifiers: egui::Modifiers::NONE,
+            }]).drop_without_applying_deltas();
+        }
+        starter_frame(presets, ctx, vec![]).drop_without_applying_deltas();
+    }
+
+    #[test]
+    fn starter_wattage_picker_works_after_import_and_conflicts() {
+        let ctx = egui::Context::default();
+        let mut presets = PresetsUi::new(MaterialStore::default());
+        let pick = |presets: &mut PresetsUi, laser: LaserPower| {
+            presets.open_starter();
+            starter_frame(presets, &ctx, vec![]).drop_without_applying_deltas();
+            click_label(presets, &ctx, &i18n::t(LaserPower::Diode5W.label_key()));
+            click_label(presets, &ctx, &i18n::t(laser.label_key()));
+            assert_eq!(presets.starter, Some(laser));
+        };
+
+        pick(&mut presets, LaserPower::Diode10W);
+        click_label(&mut presets, &ctx, &i18n::t("presets.starter.load"));
+        assert_eq!(presets.store.presets, LaserPower::Diode10W.starter_presets());
+        assert!(presets.starter.is_none());
+
+        pick(&mut presets, LaserPower::Diode20W);
+        click_label(&mut presets, &ctx, &i18n::t("presets.starter.load"));
+        assert!(presets.pending.is_some());
+        starter_frame(&mut presets, &ctx, vec![]).drop_without_applying_deltas();
+        click_label(&mut presets, &ctx, &i18n::t("presets.replace_all"));
+        assert!(presets.pending.as_ref().unwrap().replace.iter().all(|&replace| replace));
+        click_label(&mut presets, &ctx, &i18n::t("presets.apply_btn"));
+        assert_eq!(presets.store.presets, LaserPower::Diode20W.starter_presets());
+        assert!(presets.pending.is_none());
+
+        pick(&mut presets, LaserPower::Co2_40W);
+        click_label(&mut presets, &ctx, &i18n::t("dialog.cancel"));
+        assert!(presets.starter.is_none());
+        assert_eq!(presets.store.presets, LaserPower::Diode20W.starter_presets());
     }
 }
