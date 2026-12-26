@@ -38,7 +38,7 @@
 
 use std::collections::{HashMap, HashSet};
 
-use crate::geom::{Affine, BBox, P};
+use crate::geom::{Affine, BBox, P, point_in_polygon, segments_touch};
 use crate::model::{LayerMode, ObjKind, Object, PathData, Project};
 
 /// Largest number of copies a single fill may add.
@@ -676,6 +676,67 @@ impl AutoNestResult {
     }
 }
 
+fn path_segments(path: &PathData) -> impl Iterator<Item = (P, P)> + '_ {
+    let end = (path.closed || path.pts.len() == 1)
+        .then(|| path.pts.last().copied().zip(path.pts.first().copied()))
+        .flatten();
+    path.pts.windows(2).map(|p| (p[0], p[1])).chain(end)
+}
+
+fn paths_connected(a: &PathData, b: &PathData) -> bool {
+    let (Some(&p), Some(&q)) = (a.pts.first(), b.pts.first()) else { return false };
+    (a.closed && point_in_polygon(q, &a.pts))
+        || (b.closed && point_in_polygon(p, &b.pts))
+        || path_segments(a).any(|(p, q)| path_segments(b).any(|(r, s)| segments_touch(p, q, r, s)))
+}
+
+fn component_root(parents: &mut [usize], mut i: usize) -> usize {
+    while parents[i] != i {
+        parents[i] = parents[parents[i]];
+        i = parents[i];
+    }
+    i
+}
+
+fn group_auto_nest_items(items: Vec<AutoNestItem>) -> Vec<AutoNestItem> {
+    let mut parents: Vec<_> = (0..items.len()).collect();
+    let mut by_x: Vec<_> = (0..items.len()).filter(|&i| !items[i].bbox.is_empty()).collect();
+    by_x.sort_by(|&a, &b| items[a].bbox.min.x.total_cmp(&items[b].bbox.min.x));
+    for (pos, &i) in by_x.iter().enumerate() {
+        let a = &items[i];
+        for &j in &by_x[pos + 1..] {
+            let b = &items[j];
+            if b.bbox.min.x > a.bbox.max.x {
+                break;
+            }
+            if b.bbox.min.y > a.bbox.max.y || b.bbox.max.y < a.bbox.min.y {
+                continue;
+            }
+            let (ri, rj) = (component_root(&mut parents, i), component_root(&mut parents, j));
+            if ri != rj && a.shapes.iter().flat_map(|s| &s.paths).any(|p| {
+                b.shapes.iter().flat_map(|s| &s.paths).any(|q| paths_connected(p, q))
+            }) {
+                parents[rj] = ri;
+            }
+        }
+    }
+    let mut group_by_root: HashMap<usize, usize> = HashMap::new();
+    let mut groups: Vec<AutoNestItem> = Vec::new();
+    for (i, item) in items.into_iter().enumerate() {
+        let root = component_root(&mut parents, i);
+        let group = *group_by_root.entry(root).or_insert(groups.len());
+        if let Some(existing) = groups.get_mut(group) {
+            existing.ids.extend(item.ids);
+            existing.shapes.extend(item.shapes);
+            existing.bbox.union(&item.bbox);
+            existing.kerf_expand = existing.kerf_expand.max(item.kerf_expand);
+        } else {
+            groups.push(item);
+        }
+    }
+    groups
+}
+
 /// With no explicit selection, pack all objects on output layers.
 pub fn prepare_auto_nest(project: &Project, selected_ids: &[u64], bed: &BBox, opts: AutoNestOptions) -> AutoNestInput {
     let selected: HashSet<_> = selected_ids.iter().copied().collect();
@@ -695,6 +756,7 @@ pub fn prepare_auto_nest(project: &Project, selected_ids: &[u64], bed: &BBox, op
             input.obstacle_kerfs.push(kerf_expand);
         }
     }
+    input.items = group_auto_nest_items(input.items);
     input
 }
 
@@ -961,6 +1023,31 @@ mod tests {
             assert!(pair[1].bbox().min.x - pair[0].bbox().max.x >= 2.2 - 1e-9);
         }
         assert!(p.objects.iter().all(|o| o.link_base == Some(Affine::IDENTITY)));
+    }
+
+    #[test]
+    fn auto_nest_keeps_separate_holes_and_overlapping_shapes_with_their_part() {
+        let mut p = Project::default();
+        p.layers.push(Layer::with_mode(0, [0, 0, 0], LayerMode::Line));
+        let outer = add_rect(&mut p, 0, 15.0, 10.0, 10.0, 10.0);
+        let hole = add_rect(&mut p, 0, 17.0, 12.0, 3.0, 3.0);
+        let overlap = add_rect(&mut p, 0, 24.0, 14.0, 4.0, 4.0);
+        let chain = add_rect(&mut p, 0, 27.0, 16.0, 4.0, 4.0);
+        let separate = add_rect(&mut p, 0, 27.0, 10.0, 3.0, 3.0);
+        let before: Vec<_> = p.objects.iter().map(|o| o.transform).collect();
+        let input = prepare_auto_nest(&p, &[], &bed(40.0, 30.0), auto_opts());
+        assert_eq!(input.items.len(), 2);
+        assert_eq!(input.items[0].ids, [outer, hole, overlap, chain]);
+        assert_eq!(input.items[1].ids, [separate]);
+        let result = auto_nest(&input);
+        assert_eq!(result.unplaced, 0);
+        assert_eq!(result.placements[0].ids, [outer, hole, overlap, chain]);
+        let transform = result.placements[0].transform;
+        assert_ne!(transform, Affine::IDENTITY);
+        commit_auto_nest(&mut p, &result.placements);
+        for (o, old) in p.objects[..4].iter().zip(before) {
+            assert_eq!(o.transform, transform.then_after(&old));
+        }
     }
 
     #[test]
