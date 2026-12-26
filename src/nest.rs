@@ -748,15 +748,14 @@ pub fn prepare_auto_nest(project: &Project, selected_ids: &[u64], bed: &BBox, op
         }
         let movable = selected.is_empty() || selected.contains(&o.id);
         let shape = object_shape(o, layer.mode, movable);
-        let kerf = if input.opts.use_layer_kerf && layer.mode == LayerMode::Line { layer.kerf_offset.max(0.0) } else { 0.0 };
-        let lead_in = if layer.mode == LayerMode::Line && shape.paths.iter().any(|p| p.closed) {
+        let kerf_expand = if layer.mode == LayerMode::Line && shape.paths.iter().any(|p| p.closed) {
+            let kerf = if input.opts.use_layer_kerf { layer.kerf_offset.max(0.0) } else { 0.0 };
             // A quarter-circle lead starts one radius away along each seam axis.
             let reach = if layer.lead_in_kind == LeadKind::Arc { std::f64::consts::SQRT_2 } else { 1.0 };
-            layer.lead_in.max(0.0) * reach
+            kerf + layer.lead_in.max(0.0) * reach
         } else {
             0.0
         };
-        let kerf_expand = kerf + lead_in;
         if movable {
             let bbox = shape.bbox();
             input.items.push(AutoNestItem { ids: vec![o.id], shapes: vec![shape], bbox, kerf_expand });
@@ -1187,6 +1186,28 @@ mod tests {
         assert_eq!(result.unplaced, 0);
         commit_auto_nest(&mut p, &result.placements);
         assert!(p.objects[1].bbox().min.y > p.objects[0].bbox().min.y);
+    }
+
+    #[test]
+    fn auto_nest_does_not_apply_layer_compensation_to_open_cuts() {
+        let mut p = Project::default();
+        p.layers.push(Layer::with_mode(0, [0, 0, 0], LayerMode::Line));
+        p.layers[0].kerf_offset = 1.0;
+        p.layers[0].lead_in = 2.0;
+        let id = p.alloc_id();
+        p.objects.push(Object {
+            id, layer: 0, transform: Affine::IDENTITY,
+            kind: ObjKind::Vector(vec![PathData { pts: vec![P::new(0.0, 5.0), P::new(10.0, 5.0)], closed: false }]),
+            nonzero_fill: false, link_base: None,
+        });
+        let b = bed(15.0, 8.0);
+        let input = prepare_auto_nest(&p, &[id], &b, auto_opts());
+        assert_eq!(input.items[0].kerf_expand, 0.0);
+        let result = auto_nest(&input);
+        assert_eq!(result.unplaced, 0);
+        assert_eq!(result.placements[0].ids, [id]);
+        let as_obstacle = prepare_auto_nest(&p, &[id + 1], &b, auto_opts());
+        assert_eq!(as_obstacle.obstacle_kerfs, [0.0]);
     }
 
     fn placed(filler: &[Shape], t: &Affine) -> Vec<Vec<P>> {
