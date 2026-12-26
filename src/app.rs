@@ -304,6 +304,7 @@ pub struct App {
     show_preview: bool,
     preview_t: f32,
     preview_playing: bool,
+    preview_started_frame: Option<u64>,
     preview_speed: u32,
     cur_layer: Option<u32>,
     project_path: Option<PathBuf>,
@@ -474,6 +475,7 @@ impl App {
             show_preview: false,
             preview_t: 1.0,
             preview_playing: false,
+            preview_started_frame: None,
             preview_speed: 1,
             cur_layer: None,
             project_path: None,
@@ -5708,6 +5710,42 @@ mod tests {
             }
         }).drop_without_applying_deltas();
         assert!(!app.show_preview && !app.preview_playing);
+    }
+
+    #[test]
+    fn canvas_playback_shortcut_does_not_advance_on_start_or_resume_frame() {
+        let mut app = playback_app();
+        app.preview_speed = 50;
+        let ctx = app.egui_ctx.clone();
+        let frame = |app: &mut App, time, space: Option<bool>| {
+            let events = space.into_iter().map(|pressed| egui::Event::Key {
+                key: Key::Space, physical_key: None, pressed, repeat: false, modifiers: Modifiers::NONE,
+            }).collect();
+            ctx.run_ui(egui::RawInput {
+                screen_rect: Some(Rect::from_min_size(Pos2::ZERO, Vec2::new(640.0, 480.0))),
+                time: Some(time),
+                events,
+                ..Default::default()
+            }, |ui| {
+                app.playback_shortcut(ui.ctx());
+                app.canvas(ui);
+            }).drop_without_applying_deltas();
+        };
+        frame(&mut app, 1.0, None);
+        frame(&mut app, 2.0, Some(true));
+        assert!(app.preview_playing);
+        assert_eq!(app.preview_t, 0.0, "starting at 50x must not use the idle time");
+        frame(&mut app, 2.02, Some(false));
+        assert!((app.preview_t - 0.01).abs() < 1e-6);
+        frame(&mut app, 2.04, Some(true));
+        assert!(!app.preview_playing);
+        let paused_at = app.preview_t;
+        frame(&mut app, 2.06, Some(false));
+        frame(&mut app, 3.0, Some(true));
+        assert!(app.preview_playing);
+        assert_eq!(app.preview_t, paused_at, "resuming must not use the idle time");
+        frame(&mut app, 3.02, Some(false));
+        assert!((app.preview_t - paused_at - 0.01).abs() < 1e-6);
     }
 
     fn canvas_button_with_modifiers(app: &mut App, pos: Pos2, pressed: bool, modifiers: Modifiers) {

@@ -116,6 +116,10 @@ impl App {
         });
         if pressed {
             self.toggle_playback();
+            if self.preview_playing {
+                self.preview_started_frame = Some(ctx.cumulative_frame_nr());
+                ctx.request_repaint();
+            }
         }
     }
 
@@ -125,7 +129,7 @@ impl App {
             return;
         }
         let duration = self.ready_playback().map(|p| p.stats.seconds);
-        if self.preview_playing {
+        if self.preview_playing && self.preview_started_frame != Some(ctx.cumulative_frame_nr()) {
             let dt = ctx.input(|input| input.unstable_dt.min(0.1));
             (self.preview_t, self.preview_playing) = advance_playback(
                 self.preview_t,
