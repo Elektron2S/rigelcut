@@ -20,6 +20,7 @@ pub mod materials;
 pub mod model;
 pub mod nest;
 pub mod partgen;
+pub mod preflight;
 pub mod preview_png;
 pub mod pulse;
 pub mod resume;
