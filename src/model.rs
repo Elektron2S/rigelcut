@@ -910,6 +910,8 @@ pub struct Settings {
     pub snap_grid: bool,
     /// Snap grid size in mm.
     pub snap_size: f64,
+    /// Snap move / scale drags to the edges and centres of other objects and the bed.
+    pub smart_guides: bool,
     /// UI language code (e.g. `"en"`, `"pt"`, `"fr"`, `"it"`, `"ar"`, `"ja"`, `"zh"`).
     pub language: String,
 }
@@ -953,6 +955,7 @@ impl Default for Settings {
             rapid_gap_min: 0.0,
             snap_grid: false,
             snap_size: 1.0,
+            smart_guides: true,
             language: crate::i18n::Language::En.code().into(),
         }
     }
