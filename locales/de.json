@@ -707,6 +707,8 @@
     "laser.telemetry.planner_low": "Der Planerpuffer ist fast leer. Ein Engpass bei USB oder WLAN ist eine mögliche Ursache.",
     "laser.telemetry.eta": "Restzeit",
     "laser.telemetry.eta_tip": "Schätzung anhand bestätigter Zeilen. Bewegungen in der Warteschlange können auch nach Bestätigung aller Zeilen weiterlaufen.",
+    "laser.telemetry.expand": "Telemetrie anzeigen",
+    "laser.telemetry.collapse": "Telemetrie ausblenden",
     "msg.wifi_sent": "WLAN-Einstellungen gesendet; der Controller startet neu. Danach WLAN durchsuchen.",
     "laser.preview_stats": "Vorschau: ca. {time} · Gravur {burn} mm · Leerweg {travel} mm · {lines} Zeilen",
     "laser.preview_updating": " (wird aktualisiert…)",

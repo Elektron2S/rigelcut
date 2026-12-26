@@ -707,6 +707,8 @@
     "laser.telemetry.planner_low": "プランナーバッファーが空に近づいています。USB や Wi-Fi の通信がボトルネックになっている可能性があります。",
     "laser.telemetry.eta": "残り時間",
     "laser.telemetry.eta_tip": "受理済みの行数に基づく推定です。すべての行が受理された後も、キュー内の動作が続く場合があります。",
+    "laser.telemetry.expand": "テレメトリを表示",
+    "laser.telemetry.collapse": "テレメトリを非表示",
     "msg.wifi_sent": "WiFi 設定を送信しました。コントローラーは再起動中です。その後 WiFi 検索を使ってください。",
     "laser.preview_stats": "プレビュー：推定 {time} · 加工 {burn} mm · 移動 {travel} mm · {lines} 行",
     "laser.preview_updating": " （更新中…）",

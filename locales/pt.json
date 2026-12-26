@@ -707,6 +707,8 @@
     "laser.telemetry.planner_low": "O buffer do planejador está quase vazio. Um gargalo na conexão USB ou Wi-Fi é uma causa possível.",
     "laser.telemetry.eta": "Tempo restante",
     "laser.telemetry.eta_tip": "Estimativa baseada nas linhas confirmadas. Os movimentos na fila podem continuar após a confirmação de todas as linhas.",
+    "laser.telemetry.expand": "Mostrar telemetria",
+    "laser.telemetry.collapse": "Ocultar telemetria",
     "msg.wifi_sent": "Configurações de WiFi enviadas; o controlador está reiniciando. Depois use Buscar WiFi.",
     "laser.preview_stats": "Prévia: est. {time} · queima {burn} mm · deslocamento {travel} mm · {lines} linhas",
     "laser.preview_updating": " (atualizando…)",

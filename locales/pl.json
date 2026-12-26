@@ -707,6 +707,8 @@
     "laser.telemetry.planner_low": "Bufor planisty jest prawie pusty. Jedną z możliwych przyczyn jest ograniczona przepustowość USB lub Wi-Fi.",
     "laser.telemetry.eta": "Pozostały czas",
     "laser.telemetry.eta_tip": "Szacunek na podstawie potwierdzonych wierszy. Ruchy w kolejce mogą nadal trwać po potwierdzeniu wszystkich wierszy.",
+    "laser.telemetry.expand": "Pokaż telemetrię",
+    "laser.telemetry.collapse": "Ukryj telemetrię",
     "msg.wifi_sent": "Wysłano ustawienia WiFi; kontroler uruchamia się ponownie. Potem użyj Szukaj WiFi.",
     "laser.preview_stats": "Podgląd: szac. {time} · wypalanie {burn} mm · dojazdy {travel} mm · linie: {lines}",
     "laser.preview_updating": " (aktualizowanie…)",

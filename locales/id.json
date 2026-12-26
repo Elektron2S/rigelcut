@@ -707,6 +707,8 @@
     "laser.telemetry.planner_low": "Buffer perencana gerak hampir kosong. Hambatan pada koneksi USB atau Wi-Fi bisa menjadi penyebabnya.",
     "laser.telemetry.eta": "Perkiraan waktu tersisa",
     "laser.telemetry.eta_tip": "Perkiraan berdasarkan baris yang telah dikonfirmasi. Gerakan dalam antrean masih dapat berjalan setelah semua baris dikonfirmasi.",
+    "laser.telemetry.expand": "Tampilkan telemetri",
+    "laser.telemetry.collapse": "Sembunyikan telemetri",
     "msg.wifi_sent": "Pengaturan WiFi terkirim; pengontrol memulai ulang. Lalu gunakan Cari WiFi.",
     "laser.preview_stats": "Pratinjau: perk. {time} · bakar {burn} mm · gerak {travel} mm · {lines} baris",
     "laser.preview_updating": " (memperbarui…)",

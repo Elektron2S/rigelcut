@@ -20,7 +20,7 @@ use crate::i18n;
 use crate::icons::{self, Icon, IconButton};
 use crate::import;
 use crate::joblog::{self, JobStart};
-use crate::machine_state::{Conn, JobRun, MachineEffect, MachineState};
+use crate::machine_state::{Conn, JobRun, MachineEffect, MachineState, StreamTelemetry};
 use crate::jobgen::{GenOutput, GenTask, Limits, Poll};
 use crate::testgen::{self, CellShape, RowVar, TestKind, TestParams};
 use crate::ipc;
@@ -265,6 +265,25 @@ enum PendingUnsaved {
     Quit,
 }
 
+const STREAM_HUD_AUTO_SECS: f64 = 5.0;
+
+#[derive(Default)]
+struct StreamHud {
+    pinned: bool,
+    dismissed_job: Option<Instant>,
+}
+
+impl StreamHud {
+    fn is_open(&self, started: Instant, elapsed: f64) -> bool {
+        self.pinned || (self.dismissed_job != Some(started) && elapsed < STREAM_HUD_AUTO_SECS)
+    }
+
+    fn toggle(&mut self, started: Instant, elapsed: f64) {
+        self.pinned = !self.is_open(started, elapsed);
+        self.dismissed_job = (!self.pinned).then_some(started);
+    }
+}
+
 pub struct App {
     /// Set once the first frame has checked the window against the monitor size.
     window_fitted: bool,
@@ -291,6 +310,7 @@ pub struct App {
     events: Receiver<DevEvent>,
     /// Connection, controller status and active job lifecycle.
     machine: MachineState,
+    stream_hud: StreamHud,
     log: VecDeque<(LogKind, String)>,
     console_in: String,
     ports: Vec<String>,
@@ -465,6 +485,7 @@ impl App {
             dev,
             events,
             machine: MachineState::new(),
+            stream_hud: StreamHud::default(),
             log: VecDeque::new(),
             console_in: String::new(),
             ports,
@@ -2602,35 +2623,64 @@ impl App {
         self.finish_layer_edits(id, before_layers, tracker);
     }
 
-    fn stream_hud(&self, ui: &mut egui::Ui) {
-        let Some(hud) = self.machine.stream_telemetry() else { return };
+    fn stream_progress(&mut self, ui: &mut egui::Ui, progress: egui::ProgressBar, hud: StreamTelemetry, started: Instant, elapsed: f64) {
+        let open = self.stream_hud.is_open(started, elapsed);
         egui::Frame::group(ui.style()).show(ui, |ui| {
-            egui::Grid::new("stream_hud").num_columns(2).show(ui, |ui| {
-                ui.label(i18n::t("laser.telemetry.feed"));
-                ui.label(hud.feed.map_or_else(|| "—".into(), |f| i18n::tf("laser.telemetry.feed_value", &[("value", &format!("{f:.0}"))])));
-                ui.end_row();
-                ui.label(i18n::t("laser.telemetry.planner"));
-                if let Some(fill) = hud.planner {
-                    let color = match (fill.starved, fill.used) {
-                        (true, 0) => ui.visuals().error_fg_color,
-                        (true, _) => ui.visuals().warn_fg_color,
-                        _ => ui.visuals().selection.bg_fill,
-                    };
-                    let tip = i18n::t(if fill.starved { "laser.telemetry.planner_low" } else { "laser.telemetry.planner_tip" });
-                    ui.horizontal(|ui| {
-                        let fill_text = RichText::new(format!("{}/{}", fill.used, fill.capacity)).monospace();
-                        ui.label(if fill.starved { fill_text.color(color).strong() } else { fill_text }).on_hover_text(&tip);
-                        ui.add(egui::ProgressBar::new(fill.used as f32 / fill.capacity as f32).desired_width(60.0).desired_height(8.0).corner_radius(0).fill(color))
-                            .on_hover_text(&tip);
-                    });
+            let row_size = egui::vec2(ui.available_width(), ui.spacing().interact_size.y);
+            ui.allocate_ui_with_layout(row_size, egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                let (icon, label) = if open {
+                    (Icon::ChevronUp, i18n::t("laser.telemetry.collapse"))
                 } else {
-                    ui.label("—").on_hover_text(i18n::t("laser.telemetry.planner_unavailable"));
+                    (Icon::ChevronDown, i18n::t("laser.telemetry.expand"))
+                };
+                let mut toggle = IconButton::icon(icon, &label).selected(open);
+                let tip = if !open && let Some(fill) = hud.planner.as_ref().filter(|fill| fill.starved) {
+                    let color = if fill.used == 0 { ui.visuals().error_fg_color } else { ui.visuals().warn_fg_color };
+                    toggle = toggle.solid(ui.visuals().widgets.inactive.weak_bg_fill, color);
+                    format!("{}\n{}", label, i18n::t("laser.telemetry.planner_low"))
+                } else {
+                    label
+                };
+                if ui.add(toggle).on_hover_text(tip).clicked() {
+                    self.stream_hud.toggle(started, elapsed);
                 }
-                ui.end_row();
-                ui.label(i18n::t("laser.telemetry.eta"));
-                ui.label(hud.eta.map_or_else(|| "—".into(), gcode::fmt_duration)).on_hover_text(i18n::t("laser.telemetry.eta_tip"));
-                ui.end_row();
+                ui.add(progress);
             });
+            if self.stream_hud.is_open(started, elapsed) {
+                Self::stream_hud_rows(ui, hud);
+                if !self.stream_hud.pinned {
+                    ui.ctx().request_repaint_after(std::time::Duration::from_secs_f64(STREAM_HUD_AUTO_SECS - elapsed));
+                }
+            }
+        });
+    }
+
+    fn stream_hud_rows(ui: &mut egui::Ui, hud: StreamTelemetry) {
+        egui::Grid::new("stream_hud").num_columns(2).show(ui, |ui| {
+            ui.label(i18n::t("laser.telemetry.feed"));
+            ui.label(hud.feed.map_or_else(|| "—".into(), |f| i18n::tf("laser.telemetry.feed_value", &[("value", &format!("{f:.0}"))])));
+            ui.end_row();
+            ui.label(i18n::t("laser.telemetry.planner"));
+            if let Some(fill) = hud.planner {
+                let color = match (fill.starved, fill.used) {
+                    (true, 0) => ui.visuals().error_fg_color,
+                    (true, _) => ui.visuals().warn_fg_color,
+                    _ => ui.visuals().selection.bg_fill,
+                };
+                let tip = i18n::t(if fill.starved { "laser.telemetry.planner_low" } else { "laser.telemetry.planner_tip" });
+                ui.horizontal(|ui| {
+                    let fill_text = RichText::new(format!("{}/{}", fill.used, fill.capacity)).monospace();
+                    ui.label(if fill.starved { fill_text.color(color).strong() } else { fill_text }).on_hover_text(&tip);
+                    ui.add(egui::ProgressBar::new(fill.used as f32 / fill.capacity as f32).desired_width(60.0).desired_height(8.0).corner_radius(0).fill(color))
+                        .on_hover_text(&tip);
+                });
+            } else {
+                ui.label("—").on_hover_text(i18n::t("laser.telemetry.planner_unavailable"));
+            }
+            ui.end_row();
+            ui.label(i18n::t("laser.telemetry.eta"));
+            ui.label(hud.eta.map_or_else(|| "—".into(), gcode::fmt_duration)).on_hover_text(i18n::t("laser.telemetry.eta_tip"));
+            ui.end_row();
         });
     }
 
@@ -2800,8 +2850,12 @@ impl App {
             } else {
                 format!("{} {:.0}%", i18n::core(&j.name), f * 100.0)
             };
-            ui.add(egui::ProgressBar::new(f).text(text));
-            self.stream_hud(ui);
+            let progress = egui::ProgressBar::new(f).text(text);
+            if let Some(hud) = self.machine.stream_telemetry() {
+                self.stream_progress(ui, progress, hud, j.started, el);
+            } else {
+                ui.add(progress);
+            }
         }
         if self.machine.can_setup_usb_wifi() {
             egui::CollapsingHeader::new(i18n::t("laser.wifi_setup")).id_salt("wifi_setup").show(ui, |ui| {
@@ -4627,6 +4681,26 @@ impl eframe::App for App {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn stream_hud_auto_collapses_and_can_be_pinned_or_dismissed() {
+        let mut hud = StreamHud::default();
+        let first = Instant::now();
+        let next = first + std::time::Duration::from_secs(10);
+        let later = next + std::time::Duration::from_secs(10);
+
+        assert!(hud.is_open(first, 0.0));
+        assert!(hud.is_open(first, 4.9));
+        assert!(!hud.is_open(first, 5.0));
+        hud.toggle(first, 6.0);
+        assert!(hud.is_open(first, 8.0));
+        assert!(hud.is_open(next, 8.0));
+        hud.toggle(next, 1.0);
+        assert!(!hud.is_open(next, 2.0));
+        assert!(hud.is_open(later, 0.0));
+        hud.toggle(later, 1.0);
+        assert!(!hud.is_open(later, 2.0));
+    }
 
     #[test]
     fn default_window_does_not_fit_1080p_at_125_percent() {

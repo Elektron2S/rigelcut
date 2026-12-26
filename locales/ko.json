@@ -707,6 +707,8 @@
     "laser.telemetry.planner_low": "플래너 버퍼가 거의 비었습니다. USB 또는 Wi-Fi 연결의 병목이 원인일 수 있습니다.",
     "laser.telemetry.eta": "남은 시간",
     "laser.telemetry.eta_tip": "수신이 확인된 줄을 기준으로 한 추정치입니다. 모든 줄이 확인된 후에도 대기 중인 이동이 계속될 수 있습니다.",
+    "laser.telemetry.expand": "텔레메트리 표시",
+    "laser.telemetry.collapse": "텔레메트리 숨기기",
     "msg.wifi_sent": "WiFi 설정을 보냈습니다. 컨트롤러가 다시 시작됩니다. 그런 다음 WiFi 찾기를 사용하세요.",
     "laser.preview_stats": "미리보기: 예상 {time} · 가공 {burn} mm · 이동 {travel} mm · {lines}줄",
     "laser.preview_updating": " (업데이트 중…)",

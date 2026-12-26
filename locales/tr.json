@@ -707,6 +707,8 @@
     "laser.telemetry.planner_low": "Planlayıcı tamponu neredeyse boş. USB veya Wi-Fi bağlantısındaki bir darboğaz olası nedenlerden biridir.",
     "laser.telemetry.eta": "Kalan süre",
     "laser.telemetry.eta_tip": "Onaylanan satırlara dayalı tahmin. Tüm satırlar onaylandıktan sonra da kuyruktaki hareketler sürebilir.",
+    "laser.telemetry.expand": "Telemetriyi göster",
+    "laser.telemetry.collapse": "Telemetriyi gizle",
     "msg.wifi_sent": "WiFi ayarları gönderildi; denetleyici yeniden başlıyor. Ardından WiFi Ara'yı kullanın.",
     "laser.preview_stats": "Önizleme: tahm. {time} · yakma {burn} mm · boşta hareket {travel} mm · {lines} satır",
     "laser.preview_updating": " (güncelleniyor…)",

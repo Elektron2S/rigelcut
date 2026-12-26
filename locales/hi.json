@@ -707,6 +707,8 @@
     "laser.telemetry.planner_low": "मोशन प्लानर बफ़र लगभग खाली है। USB या Wi-Fi की धीमी गति एक संभावित कारण है।",
     "laser.telemetry.eta": "शेष समय",
     "laser.telemetry.eta_tip": "कंट्रोलर द्वारा स्वीकार की गई पंक्तियों के आधार पर अनुमान। सभी पंक्तियाँ स्वीकार होने के बाद भी कतार में मौजूद गति जारी रह सकती है।",
+    "laser.telemetry.expand": "टेलीमेट्री दिखाएँ",
+    "laser.telemetry.collapse": "टेलीमेट्री छिपाएँ",
     "msg.wifi_sent": "WiFi सेटिंग्स भेजी गईं; कंट्रोलर पुनः चालू हो रहा है। फिर WiFi खोजें उपयोग करें।",
     "laser.preview_stats": "पूर्वावलोकन: अनु. {time} · जलाना {burn} मिमी · चाल {travel} मिमी · {lines} पंक्तियाँ",
     "laser.preview_updating": " (अपडेट हो रहा है…)",

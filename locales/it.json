@@ -707,6 +707,8 @@
     "laser.telemetry.planner_low": "Il buffer del pianificatore è quasi vuoto. Un collo di bottiglia USB o Wi-Fi è una possibile causa.",
     "laser.telemetry.eta": "Tempo rimanente",
     "laser.telemetry.eta_tip": "Stima basata sulle righe confermate. I movimenti in coda possono proseguire dopo la conferma di tutte le righe.",
+    "laser.telemetry.expand": "Mostra telemetria",
+    "laser.telemetry.collapse": "Nascondi telemetria",
     "msg.wifi_sent": "Impostazioni WiFi inviate; il controller si sta riavviando. Poi usa Cerca WiFi.",
     "laser.preview_stats": "Anteprima: stima {time} · incisione {burn} mm · spostamenti {travel} mm · {lines} righe",
     "laser.preview_updating": " (aggiornamento…)",

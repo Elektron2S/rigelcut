@@ -707,6 +707,8 @@
     "laser.telemetry.planner_low": "De plannerbuffer is bijna leeg. Een knelpunt in de USB- of wifi-verbinding is een mogelijke oorzaak.",
     "laser.telemetry.eta": "Resterende tijd",
     "laser.telemetry.eta_tip": "Schatting op basis van bevestigde regels. Bewegingen in de wachtrij kunnen doorgaan nadat alle regels zijn bevestigd.",
+    "laser.telemetry.expand": "Telemetrie tonen",
+    "laser.telemetry.collapse": "Telemetrie verbergen",
     "msg.wifi_sent": "Wifi-instellingen verzonden; de controller start opnieuw. Gebruik daarna Wifi zoeken.",
     "laser.preview_stats": "Voorbeeld: gesch. {time} · branden {burn} mm · verplaatsen {travel} mm · {lines} regels",
     "laser.preview_updating": " (bijwerken…)",
