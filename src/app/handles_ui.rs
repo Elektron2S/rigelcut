@@ -43,7 +43,8 @@ impl App {
     }
 
     pub(super) fn handle_at(&self, s: Pos2) -> Option<Handle> {
-        self.handles().into_iter().find(|(_, p)| p.distance(s) < HANDLE_HIT_PX).map(|(h, _)| h)
+        let near = self.handles().into_iter().map(|(h, p)| (h, p.distance(s))).filter(|(_, d)| *d < HANDLE_HIT_PX);
+        near.min_by(|a, b| a.1.total_cmp(&b.1)).map(|(h, _)| h)
     }
 
     /// Boxes a dragged selection can align with: the other visible objects and the bed.

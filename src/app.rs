@@ -5951,6 +5951,19 @@ mod tests {
     }
 
     #[test]
+    fn narrow_selections_pick_the_nearest_handle() {
+        let mut app = two_shapes();
+        // 6 px wide: both side handles are within reach of either one
+        app.project.objects[1].transform =
+            Affine::scale_about(0.1, 1.0, P::new(2.0, 2.0)).then_after(&app.project.objects[1].transform);
+        for (handle, pos) in app.handles() {
+            if matches!(handle, handles_ui::Handle::Scale { corner, .. } if (corner.y - 4.5).abs() < 1e-6) {
+                assert_eq!(app.handle_at(pos), Some(handle));
+            }
+        }
+    }
+
+    #[test]
     fn canvas_shape_drag_changes_revision_only_if_it_creates_a_shape() {
         let mut app = headless_app();
         app.tool = Tool::Rect;
