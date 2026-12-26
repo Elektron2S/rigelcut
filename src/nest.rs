@@ -36,8 +36,10 @@
 //!
 //! The filler itself is always treated as solid (its own holes are not used).
 
-use crate::geom::{Affine, BBox, P};
-use crate::model::{LayerMode, ObjKind, Object, PathData, Project};
+use std::collections::{HashMap, HashSet};
+
+use crate::geom::{Affine, BBox, P, point_in_polygon, segments_touch};
+use crate::model::{LayerMode, LeadKind, ObjKind, Object, PathData, Project};
 
 /// Largest number of copies a single fill may add.
 pub const MAX_COPIES: usize = 5000;
@@ -284,9 +286,18 @@ impl Grid {
     /// Mark every cell whose square comes within `d` of the shape (cells with the centre inside
     /// count too, so this is every cell the shape grown by `d` overlaps).
     fn mark_shape(&mut self, s: &Shape, d: f64) {
+        self.mark_shape_with_open_pad(s, d, 0.0);
+    }
+
+    fn mark_auto_shape(&mut self, s: &Shape, d: f64) {
+        self.mark_shape_with_open_pad(s, d, (0.5 - HALF + FOOT_EPS) * self.res);
+    }
+
+    fn mark_shape_with_open_pad(&mut self, s: &Shape, d: f64, open_pad: f64) {
         let loops: Vec<&[P]> = s.paths.iter().filter(|p| p.closed && p.pts.len() >= 3).map(|p| p.pts.as_slice()).collect();
         self.fill_loops(&loops, s.rule);
         for p in &s.paths {
+            let d = if p.closed && p.pts.len() >= 3 { d } else { d.max(open_pad) };
             if p.pts.len() == 1 {
                 self.stroke_segment(p.pts[0], p.pts[0], d);
             }
@@ -297,6 +308,75 @@ impl Grid {
                 self.stroke_segment(*p.pts.last().unwrap(), p.pts[0], d);
             }
         }
+    }
+
+    fn blocked_area(area: &[Vec<P>], margin: f64, w: usize, h: usize, ox: f64, oy: f64, res: f64) -> Grid {
+        let mut grid = Grid::new(w, h, ox, oy, res);
+        let loops: Vec<&[P]> = area.iter().filter(|l| l.len() >= 3).map(|l| l.as_slice()).collect();
+        grid.fill_loops(&loops, FillRule::EvenOdd);
+        for cell in &mut grid.cells {
+            *cell = !*cell;
+        }
+        for l in loops {
+            for k in 0..l.len() {
+                grid.stroke_segment(l[k], l[(k + 1) % l.len()], margin);
+            }
+        }
+        grid
+    }
+
+    fn rebuild_row(&self, pre: &mut [u32], j: usize) {
+        let base = j * (self.w + 1);
+        let row = &self.cells[j * self.w..(j + 1) * self.w];
+        let mut acc = 0;
+        pre[base] = 0;
+        for (i, c) in row.iter().enumerate() {
+            acc += *c as u32;
+            pre[base + i + 1] = acc;
+        }
+    }
+
+    fn prefix(&self) -> Vec<u32> {
+        let mut pre = vec![0; self.h * (self.w + 1)];
+        for j in 0..self.h {
+            self.rebuild_row(&mut pre, j);
+        }
+        pre
+    }
+
+    fn fits(&self, pre: &[u32], v: &Variant, i: i64, j: i64) -> bool {
+        if i + (v.u_lo as i64) < 0 || j + (v.v_lo as i64) < 0 || i + v.u_hi as i64 >= self.w as i64 || j + v.v_hi as i64 >= self.h as i64 {
+            return false;
+        }
+        v.spans.iter().all(|&(r, a, b)| {
+            let base = (j + r as i64) as usize * (self.w + 1);
+            let (a, b) = ((i + a as i64) as usize, (i + b as i64) as usize);
+            pre[base + b + 1] == pre[base + a]
+        })
+    }
+
+    fn stamp(&mut self, pre: &mut [u32], v: &Variant, i: i64, j: i64) -> Affine {
+        let mut row = None;
+        for &(r, a, b) in &v.stamp {
+            let gj = j + r as i64;
+            let lo = (i + a as i64).max(0);
+            let hi = (i + b as i64).min(self.w as i64 - 1);
+            if gj < 0 || gj >= self.h as i64 || lo > hi {
+                continue;
+            }
+            let gj = gj as usize;
+            if row != Some(gj) {
+                if let Some(prev) = row {
+                    self.rebuild_row(pre, prev);
+                }
+                row = Some(gj);
+            }
+            self.cells[gj * self.w + lo as usize..=gj * self.w + hi as usize].fill(true);
+        }
+        if let Some(last) = row {
+            self.rebuild_row(pre, last);
+        }
+        Affine::translate(self.ox + i as f64 * self.res, self.oy + j as f64 * self.res).then_after(&v.local)
     }
 }
 
@@ -415,18 +495,22 @@ fn spans_of(g: &Grid) -> Vec<(usize, usize, usize)> {
     v
 }
 
-fn make_variant(filler: &[Shape], fb: &BBox, angle: f64, res: f64, gap: f64) -> Option<Variant> {
+fn make_variant(
+    filler: &[Shape], fb: &BBox, angle: f64, res: f64, footprint_pad: f64, stamp_pad: f64, limit: Option<(f64, f64)>,
+) -> Option<Variant> {
     let rot = Affine::rotate_about(angle, fb.center());
     let shapes: Vec<Shape> = filler.iter().map(|s| s.transformed(&rot)).collect();
     let mut rb = BBox::empty();
     for s in &shapes {
         rb.union(&s.bbox());
     }
-    if rb.is_empty() {
+    if rb.is_empty() || limit.is_some_and(|(w, h)| {
+        rb.width() + 2.0 * footprint_pad > w + res * FOOT_EPS || rb.height() + 2.0 * footprint_pad > h + res * FOOT_EPS
+    }) {
         return None;
     }
     // whole cells, so axis-aligned edges land on grid lines (no wasted cell)
-    let pad = ((gap / res).ceil() + 2.0) * res;
+    let pad = ((stamp_pad / res).ceil() + 2.0) * res;
     let shift = Affine::translate(pad - rb.min.x, pad - rb.min.y);
     let local = shift.then_after(&rot);
     let shapes: Vec<Shape> = shapes.iter().map(|s| s.transformed(&shift)).collect();
@@ -435,8 +519,13 @@ fn make_variant(filler: &[Shape], fb: &BBox, angle: f64, res: f64, gap: f64) -> 
     let mut foot = Grid::new(w, h, 0.0, 0.0, res);
     let mut stamp = Grid::new(w, h, 0.0, 0.0, res);
     for s in &shapes {
-        foot.mark_shape(s, FOOT_EPS * res);
-        stamp.mark_shape(s, gap);
+        if limit.is_some() {
+            foot.mark_auto_shape(s, footprint_pad + FOOT_EPS * res);
+            stamp.mark_auto_shape(s, stamp_pad);
+        } else {
+            foot.mark_shape(s, footprint_pad + FOOT_EPS * res);
+            stamp.mark_shape(s, stamp_pad);
+        }
     }
     let spans = spans_of(&foot);
     if spans.is_empty() {
@@ -474,37 +563,12 @@ pub fn nest(input: &NestInput) -> NestResult {
     let h = ((ab.max.y - oy) / res).ceil() as usize + 1;
 
     // Blocked = outside the area (grown by margin) ∪ obstacles (grown by gap).
-    let mut inside = Grid::new(w, h, ox, oy, res);
-    let loops: Vec<&[P]> = input.area.iter().filter(|l| l.len() >= 3).map(|l| l.as_slice()).collect();
-    inside.fill_loops(&loops, FillRule::EvenOdd);
-    let mut grid = Grid::new(w, h, ox, oy, res);
-    for (c, v) in grid.cells.iter_mut().zip(&inside.cells) {
-        *c = !*v;
-    }
-    for l in &loops {
-        for k in 0..l.len() {
-            grid.stroke_segment(l[k], l[(k + 1) % l.len()], margin);
-        }
-    }
+    let mut grid = Grid::blocked_area(&input.area, margin, w, h, ox, oy, res);
     for s in &input.obstacles {
         grid.mark_shape(s, gap);
     }
 
-    // Row prefix sums of blocked cells: pre[j*(w+1) + i] = blocked count in row j before column i.
-    let mut pre = vec![0u32; h * (w + 1)];
-    let rebuild = |pre: &mut Vec<u32>, grid: &Grid, j: usize| {
-        let base = j * (w + 1);
-        let row = &grid.cells[j * w..(j + 1) * w];
-        let mut acc = 0;
-        pre[base] = 0;
-        for (i, c) in row.iter().enumerate() {
-            acc += *c as u32;
-            pre[base + i + 1] = acc;
-        }
-    };
-    for j in 0..h {
-        rebuild(&mut pre, &grid, j);
-    }
+    let mut pre = grid.prefix();
 
     let variants: Vec<Variant> = {
         let mut seen: Vec<f64> = Vec::new();
@@ -515,7 +579,7 @@ pub fn nest(input: &NestInput) -> NestResult {
                 continue;
             }
             seen.push(a);
-            if let Some(x) = make_variant(&input.filler, &fb, a, res, gap) {
+            if let Some(x) = make_variant(&input.filler, &fb, a, res, 0.0, gap, None) {
                 v.push(x);
             }
         }
@@ -528,22 +592,12 @@ pub fn nest(input: &NestInput) -> NestResult {
     }
     // Positions are the local grid origin in global cells; it may sit left of / below the
     // grid since the footprint starts a few cells into the local grid.
-    let fits = |pre: &Vec<u32>, v: &Variant, i: i64, j: i64| -> bool {
-        if i + (v.u_lo as i64) < 0 || j + (v.v_lo as i64) < 0 || i + v.u_hi as i64 >= w as i64 || j + v.v_hi as i64 >= h as i64 {
-            return false;
-        }
-        v.spans.iter().all(|&(r, a, b)| {
-            let base = (j + r as i64) as usize * (w + 1);
-            let (a, b) = ((i + a as i64) as usize, (i + b as i64) as usize);
-            pre[base + b + 1] == pre[base + a]
-        })
-    };
     let lead = variants.iter().map(|v| v.u_lo.max(v.v_lo)).max().unwrap() as i64;
     'scan: for j in -lead..h as i64 {
         for i in -lead..w as i64 {
             let mut best: Option<(i64, i64, usize)> = None; // (top, right, index)
             for (k, v) in variants.iter().enumerate() {
-                if fits(&pre, v, i, j) {
+                if grid.fits(&pre, v, i, j) {
                     let key = (j + v.v_hi as i64, i + v.u_hi as i64, k);
                     if best.is_none_or(|b| key < b) {
                         best = Some(key);
@@ -552,27 +606,7 @@ pub fn nest(input: &NestInput) -> NestResult {
             }
             let Some((_, _, k)) = best else { continue };
             let v = &variants[k];
-            let mut rows: Vec<usize> = Vec::new();
-            for &(r, a, b) in &v.stamp {
-                let gj = j + r as i64;
-                if gj < 0 || gj >= h as i64 {
-                    continue;
-                }
-                let gj = gj as usize;
-                for u in a..=b {
-                    let gi = i + u as i64;
-                    if gi >= 0 && gi < w as i64 {
-                        grid.cells[gj * w + gi as usize] = true;
-                    }
-                }
-                if rows.last() != Some(&gj) {
-                    rows.push(gj);
-                }
-            }
-            for gj in rows {
-                rebuild(&mut pre, &grid, gj);
-            }
-            out.placements.push(Affine::translate(ox + i as f64 * res, oy + j as f64 * res).then_after(&v.local));
+            out.placements.push(grid.stamp(&mut pre, v, i, j));
             out.angles.push(v.angle);
             if out.placements.len() >= limit {
                 break 'scan;
@@ -580,6 +614,281 @@ pub fn nest(input: &NestInput) -> NestResult {
         }
     }
     out
+}
+
+#[derive(Clone, Debug, PartialEq)]
+pub struct AutoNestOptions {
+    pub gap: f64,
+    pub margin: f64,
+    pub kerf: f64,
+    pub use_layer_kerf: bool,
+    pub rotations: Vec<f64>,
+    pub resolution: Option<f64>,
+}
+
+impl Default for AutoNestOptions {
+    fn default() -> Self {
+        Self { gap: 2.0, margin: 2.0, kerf: 0.2, use_layer_kerf: true, rotations: rotation_steps(90.0), resolution: None }
+    }
+}
+
+#[derive(Clone, Debug)]
+pub struct AutoNestItem {
+    pub ids: Vec<u64>,
+    pub shapes: Vec<Shape>,
+    pub bbox: BBox,
+    pub kerf_expand: f64,
+}
+
+#[derive(Clone, Debug)]
+pub struct AutoNestInput {
+    pub area: Vec<Vec<P>>,
+    pub obstacles: Vec<Shape>,
+    pub obstacle_kerfs: Vec<f64>,
+    pub items: Vec<AutoNestItem>,
+    pub opts: AutoNestOptions,
+}
+
+#[derive(Clone, Debug, PartialEq)]
+pub struct AutoNestPlacement {
+    pub ids: Vec<u64>,
+    pub transform: Affine,
+    pub angle: f64,
+}
+
+#[derive(Clone, Debug)]
+pub struct AutoNestResult {
+    pub placements: Vec<AutoNestPlacement>,
+    pub unplaced: usize,
+    pub before_bbox: BBox,
+    pub after_bbox: BBox,
+    pub resolution: f64,
+}
+
+impl AutoNestResult {
+    pub fn area_saved_pct(&self) -> f64 {
+        let before = self.before_bbox.width() * self.before_bbox.height();
+        if before <= 0.0 {
+            return 0.0;
+        }
+        let after = self.after_bbox.width() * self.after_bbox.height();
+        (100.0 * (1.0 - after / before)).clamp(0.0, 100.0)
+    }
+}
+
+fn path_segments(path: &PathData) -> impl Iterator<Item = (P, P)> + '_ {
+    let end = (path.closed || path.pts.len() == 1)
+        .then(|| path.pts.last().copied().zip(path.pts.first().copied()))
+        .flatten();
+    path.pts.windows(2).map(|p| (p[0], p[1])).chain(end)
+}
+
+fn paths_connected(a: &PathData, b: &PathData) -> bool {
+    let (Some(&p), Some(&q)) = (a.pts.first(), b.pts.first()) else { return false };
+    (a.closed && point_in_polygon(q, &a.pts))
+        || (b.closed && point_in_polygon(p, &b.pts))
+        || path_segments(a).any(|(p, q)| path_segments(b).any(|(r, s)| segments_touch(p, q, r, s)))
+}
+
+fn component_root(parents: &mut [usize], mut i: usize) -> usize {
+    while parents[i] != i {
+        parents[i] = parents[parents[i]];
+        i = parents[i];
+    }
+    i
+}
+
+fn group_auto_nest_items(items: Vec<AutoNestItem>) -> Vec<AutoNestItem> {
+    let mut parents: Vec<_> = (0..items.len()).collect();
+    let mut by_x: Vec<_> = (0..items.len()).filter(|&i| !items[i].bbox.is_empty()).collect();
+    by_x.sort_by(|&a, &b| items[a].bbox.min.x.total_cmp(&items[b].bbox.min.x));
+    for (pos, &i) in by_x.iter().enumerate() {
+        let a = &items[i];
+        for &j in &by_x[pos + 1..] {
+            let b = &items[j];
+            if b.bbox.min.x > a.bbox.max.x {
+                break;
+            }
+            if b.bbox.min.y > a.bbox.max.y || b.bbox.max.y < a.bbox.min.y {
+                continue;
+            }
+            let (ri, rj) = (component_root(&mut parents, i), component_root(&mut parents, j));
+            if ri != rj && a.shapes.iter().flat_map(|s| &s.paths).any(|p| {
+                b.shapes.iter().flat_map(|s| &s.paths).any(|q| paths_connected(p, q))
+            }) {
+                parents[rj] = ri;
+            }
+        }
+    }
+    let mut group_by_root: HashMap<usize, usize> = HashMap::new();
+    let mut groups: Vec<AutoNestItem> = Vec::new();
+    for (i, item) in items.into_iter().enumerate() {
+        let root = component_root(&mut parents, i);
+        let group = *group_by_root.entry(root).or_insert(groups.len());
+        if let Some(existing) = groups.get_mut(group) {
+            existing.ids.extend(item.ids);
+            existing.shapes.extend(item.shapes);
+            existing.bbox.union(&item.bbox);
+            existing.kerf_expand = existing.kerf_expand.max(item.kerf_expand);
+        } else {
+            groups.push(item);
+        }
+    }
+    groups
+}
+
+/// With no explicit selection, pack all objects on output layers.
+pub fn prepare_auto_nest(project: &Project, selected_ids: &[u64], bed: &BBox, opts: AutoNestOptions) -> AutoNestInput {
+    let selected: HashSet<_> = selected_ids.iter().copied().collect();
+    let mut input = AutoNestInput { area: rect_area(bed), obstacles: Vec::new(), obstacle_kerfs: Vec::new(), items: Vec::new(), opts };
+    for o in &project.objects {
+        let Some(layer) = project.layer(o.layer) else { continue };
+        if !layer.output && !selected.contains(&o.id) {
+            continue;
+        }
+        let movable = selected.is_empty() || selected.contains(&o.id);
+        let shape = object_shape(o, layer.mode, movable);
+        let kerf_expand = if layer.mode == LayerMode::Line && shape.paths.iter().any(|p| p.closed) {
+            let kerf = if input.opts.use_layer_kerf { layer.kerf_offset.max(0.0) } else { 0.0 };
+            // A quarter-circle lead starts one radius away along each seam axis.
+            let reach = if layer.lead_in_kind == LeadKind::Arc { std::f64::consts::SQRT_2 } else { 1.0 };
+            kerf + layer.lead_in.max(0.0) * reach
+        } else {
+            0.0
+        };
+        if movable {
+            let bbox = shape.bbox();
+            input.items.push(AutoNestItem { ids: vec![o.id], shapes: vec![shape], bbox, kerf_expand });
+        } else {
+            input.obstacles.push(shape);
+            input.obstacle_kerfs.push(kerf_expand);
+        }
+    }
+    input.items = group_auto_nest_items(input.items);
+    input
+}
+
+fn best_auto_position(grid: &Grid, pre: &[u32], variants: &[Variant]) -> Option<(i64, i64, usize)> {
+    let mut best = None;
+    for (k, v) in variants.iter().enumerate() {
+        let mut top_limit = grid.h as i64 - 1;
+        if let Some((top, _, _)) = best {
+            top_limit = top;
+        }
+        // Each variant's first fit is its lowest top edge, then leftmost right edge.
+        'rows: for top in (v.v_hi - v.v_lo) as i64..=top_limit {
+            let j = top - v.v_hi as i64;
+            for right in (v.u_hi - v.u_lo) as i64..grid.w as i64 {
+                let key = (top, right, k);
+                if best.is_some_and(|b| key >= b) {
+                    break;
+                }
+                if grid.fits(pre, v, right - v.u_hi as i64, j) {
+                    best = Some(key);
+                    break 'rows;
+                }
+            }
+        }
+    }
+    let (top, right, k) = best?;
+    let v = &variants[k];
+    Some((right - v.u_hi as i64, top - v.v_hi as i64, k))
+}
+
+pub fn auto_nest(input: &AutoNestInput) -> AutoNestResult {
+    let mut result = AutoNestResult {
+        placements: Vec::new(), unplaced: input.items.len(), before_bbox: BBox::empty(), after_bbox: BBox::empty(), resolution: 0.0,
+    };
+    let ab = BBox::of_points(input.area.iter().flatten());
+    if input.items.is_empty() || !ab.width().is_finite() || !ab.height().is_finite() || ab.width() <= 0.0 || ab.height() <= 0.0 {
+        return result;
+    }
+    let o = &input.opts;
+    let margin = o.margin.max(0.0);
+    let clearance = o.gap.max(0.0) + o.kerf.max(0.0);
+    let res = o.resolution.unwrap_or_else(|| (ab.width() * ab.height() / TARGET_CELLS).sqrt()).clamp(0.05, 5.0);
+    result.resolution = res;
+    let ox = (ab.min.x / res).floor() * res;
+    let oy = (ab.min.y / res).floor() * res;
+    let w = ((ab.max.x - ox) / res).ceil() as usize + 1;
+    let h = ((ab.max.y - oy) / res).ceil() as usize + 1;
+    let mut base = Grid::blocked_area(&input.area, margin, w, h, ox, oy, res);
+    for (index, shape) in input.obstacles.iter().enumerate() {
+        base.mark_auto_shape(shape, clearance + input.obstacle_kerfs.get(index).copied().unwrap_or(0.0));
+    }
+    let mut order: Vec<usize> = (0..input.items.len()).collect();
+    let metric = |i: usize| {
+        let b = &input.items[i].bbox;
+        (b.width() * b.height(), b.width().max(b.height()))
+    };
+    order.sort_by(|&a, &b| {
+        let (area_a, dim_a) = metric(a);
+        let (area_b, dim_b) = metric(b);
+        area_b.total_cmp(&area_a).then_with(|| dim_b.total_cmp(&dim_a)).then_with(|| a.cmp(&b))
+    });
+    let mut angles: Vec<f64> = Vec::new();
+    for angle in o.rotations.iter().filter(|a| a.is_finite()) {
+        let a = angle.rem_euclid(360.0);
+        if !angles.iter().any(|seen| (seen - a).abs() < 1e-9) {
+            angles.push(a);
+        }
+    }
+    let limit = Some((ab.width() - 2.0 * margin, ab.height() - 2.0 * margin));
+    let mut fixed = vec![false; input.items.len()];
+    loop {
+        let mut grid = Grid { cells: base.cells.clone(), ..base };
+        let mut pre = grid.prefix();
+        let mut packed = Vec::new();
+        let mut missed = Vec::new();
+        for &index in order.iter().filter(|&&i| !fixed[i]) {
+            let item = &input.items[index];
+            let variants: Vec<_> = angles.iter().filter_map(|&a| {
+                make_variant(&item.shapes, &item.bbox, a, res, item.kerf_expand, clearance + item.kerf_expand, limit)
+            }).collect();
+            if let Some((i, j, k)) = best_auto_position(&grid, &pre, &variants) {
+                let v = &variants[k];
+                let transform = grid.stamp(&mut pre, v, i, j);
+                packed.push((index, AutoNestPlacement { ids: item.ids.clone(), transform, angle: v.angle }));
+            } else {
+                missed.push(index);
+            }
+        }
+        if missed.is_empty() {
+            for (index, placement) in packed {
+                let item = &input.items[index];
+                result.before_bbox.union(&item.bbox);
+                for shape in &item.shapes {
+                    result.after_bbox.union(&shape.transformed(&placement.transform).bbox());
+                }
+                result.placements.push(placement);
+            }
+            result.unplaced -= result.placements.len();
+            return result;
+        }
+        if packed.is_empty() {
+            return result;
+        }
+        // Unplaced items keep their original positions; repack around them before committing.
+        for index in missed {
+            fixed[index] = true;
+            let item = &input.items[index];
+            for shape in &item.shapes {
+                base.mark_auto_shape(shape, clearance + item.kerf_expand);
+            }
+        }
+    }
+}
+
+pub fn commit_auto_nest(project: &mut Project, placements: &[AutoNestPlacement]) -> Vec<u64> {
+    let by_id: HashMap<_, _> = placements.iter().flat_map(|p| p.ids.iter().map(|&id| (id, &p.transform))).collect();
+    let mut ids = Vec::new();
+    for o in &mut project.objects {
+        if let Some(t) = by_id.get(&o.id) {
+            o.transform = t.then_after(&o.transform);
+            ids.push(o.id);
+        }
+    }
+    ids
 }
 
 /// A fill ready to solve: the filler imported (as it would be into the project) and
@@ -689,6 +998,218 @@ mod tests {
     fn opts(gap: f64, margin: f64, rot: f64) -> NestOptions {
         NestOptions { gap, margin, rotations: rotation_steps(rot), max_copies: 0, resolution: Some(0.25) }
     }
+
+    fn add_rect(p: &mut Project, layer: u32, x: f64, y: f64, w: f64, h: f64) -> u64 {
+        let id = p.alloc_id();
+        p.objects.push(Object {
+            id, layer, transform: Affine::translate(x, y), kind: ObjKind::Vector(solid(rect(0.0, 0.0, w, h)).paths),
+            nonzero_fill: false, link_base: Some(Affine::IDENTITY),
+        });
+        id
+    }
+
+    fn auto_opts() -> AutoNestOptions {
+        AutoNestOptions { gap: 0.0, kerf: 0.0, rotations: vec![0.0], resolution: Some(0.25), ..Default::default() }
+    }
+
+    #[test]
+    fn auto_nest_compacts_scattered_parts_deterministically() {
+        let mut p = Project::default();
+        p.layers.push(Layer::with_mode(0, [0, 0, 0], LayerMode::Line));
+        add_rect(&mut p, 0, 25.0, 20.0, 10.0, 10.0);
+        add_rect(&mut p, 0, 55.0, 50.0, 10.0, 10.0);
+        add_rect(&mut p, 0, 80.0, 35.0, 10.0, 10.0);
+        let input = prepare_auto_nest(&p, &[], &bed(100.0, 75.0), AutoNestOptions::default());
+        let result = auto_nest(&input);
+        assert_eq!(result.placements, auto_nest(&input).placements);
+        assert_eq!(result.placements.len(), 3);
+        assert_eq!(result.unplaced, 0);
+        assert!(result.area_saved_pct() > 80.0);
+        assert!(result.resolution > 0.0);
+        assert_eq!(commit_auto_nest(&mut p, &result.placements).len(), 3);
+        for pair in p.objects.windows(2) {
+            assert!(pair[1].bbox().min.x - pair[0].bbox().max.x >= 2.2 - 1e-9);
+        }
+        assert!(p.objects.iter().all(|o| o.link_base == Some(Affine::IDENTITY)));
+    }
+
+    #[test]
+    fn auto_nest_keeps_separate_holes_and_overlapping_shapes_with_their_part() {
+        let mut p = Project::default();
+        p.layers.push(Layer::with_mode(0, [0, 0, 0], LayerMode::Line));
+        let outer = add_rect(&mut p, 0, 15.0, 10.0, 10.0, 10.0);
+        let hole = add_rect(&mut p, 0, 17.0, 12.0, 3.0, 3.0);
+        let overlap = add_rect(&mut p, 0, 24.0, 14.0, 4.0, 4.0);
+        let chain = add_rect(&mut p, 0, 27.0, 16.0, 4.0, 4.0);
+        let separate = add_rect(&mut p, 0, 27.0, 10.0, 3.0, 3.0);
+        let before: Vec<_> = p.objects.iter().map(|o| o.transform).collect();
+        let input = prepare_auto_nest(&p, &[], &bed(40.0, 30.0), auto_opts());
+        assert_eq!(input.items.len(), 2);
+        assert_eq!(input.items[0].ids, [outer, hole, overlap, chain]);
+        assert_eq!(input.items[1].ids, [separate]);
+        let result = auto_nest(&input);
+        assert_eq!(result.unplaced, 0);
+        assert_eq!(result.placements[0].ids, [outer, hole, overlap, chain]);
+        let transform = result.placements[0].transform;
+        assert_ne!(transform, Affine::IDENTITY);
+        commit_auto_nest(&mut p, &result.placements);
+        for (o, old) in p.objects[..4].iter().zip(before) {
+            assert_eq!(o.transform, transform.then_after(&old));
+        }
+    }
+
+    #[test]
+    fn auto_nest_adds_beam_kerf_and_both_layer_offsets_to_clearance() {
+        let mut p = Project::default();
+        p.layers.push(Layer::with_mode(0, [0, 0, 0], LayerMode::Line));
+        p.layers[0].kerf_offset = 1.0;
+        add_rect(&mut p, 0, 5.0, 5.0, 10.0, 10.0);
+        add_rect(&mut p, 0, 25.0, 5.0, 10.0, 10.0);
+        let options = auto_opts();
+        let measure = |kerf, use_layer_kerf| {
+            let mut project = p.clone();
+            let opts = AutoNestOptions { gap: 1.0, kerf, use_layer_kerf, ..options.clone() };
+            let input = prepare_auto_nest(&project, &[], &bed(50.0, 25.0), opts);
+            let result = auto_nest(&input);
+            assert_eq!(result.unplaced, 0);
+            commit_auto_nest(&mut project, &result.placements);
+            let a = project.objects[0].bbox();
+            let b = project.objects[1].bbox();
+            (a.min.x.min(a.min.y), b.min.x - a.max.x)
+        };
+        assert_eq!(measure(0.0, false), (2.0, 1.0));
+        assert_eq!(measure(0.5, false), (2.0, 1.5));
+        assert_eq!(measure(0.5, true), (3.0, 3.5));
+    }
+
+    #[test]
+    fn auto_nest_rotates_elongated_parts() {
+        let mut p = Project::default();
+        p.layers.push(Layer::with_mode(0, [0, 0, 0], LayerMode::Line));
+        let id = add_rect(&mut p, 0, 8.0, 12.0, 18.0, 5.0);
+        let b = bed(10.0, 24.0);
+        let mut input = prepare_auto_nest(&p, &[id], &b, auto_opts());
+        assert_eq!(auto_nest(&input).unplaced, 1);
+        input.opts.rotations = rotation_steps(90.0);
+        let result = auto_nest(&input);
+        assert_eq!(result.unplaced, 0);
+        assert_eq!(result.placements[0].angle, 90.0);
+        assert!(b.contains_box(&result.after_bbox));
+        assert!((result.after_bbox.height() - 18.0).abs() < 1e-9);
+    }
+
+    #[test]
+    fn auto_nest_reserves_bed_clearance_for_closed_cut_lead_ins() {
+        let mut p = Project::default();
+        p.layers.push(Layer::with_mode(0, [0, 0, 0], LayerMode::Line));
+        let id = add_rect(&mut p, 0, 15.0, 10.0, 8.0, 5.0);
+        let b = bed(40.0, 30.0);
+        let opts = AutoNestOptions { use_layer_kerf: false, ..auto_opts() };
+        let without_lead = auto_nest(&prepare_auto_nest(&p, &[id], &b, opts.clone()));
+        p.layers[0].lead_in = 2.0;
+        let with_lead = auto_nest(&prepare_auto_nest(&p, &[id], &b, opts.clone()));
+        assert_eq!(with_lead.unplaced, 0);
+        assert_eq!(with_lead.after_bbox.min.x - without_lead.after_bbox.min.x, 2.0);
+        assert_eq!(with_lead.after_bbox.min.y - without_lead.after_bbox.min.y, 2.0);
+        p.layers[0].lead_in_kind = LeadKind::Arc;
+        let with_arc = auto_nest(&prepare_auto_nest(&p, &[id], &b, opts));
+        assert_eq!(with_arc.unplaced, 0);
+        assert!(with_arc.after_bbox.min.x - without_lead.after_bbox.min.x >= 2.0 * std::f64::consts::SQRT_2);
+        assert!(with_arc.after_bbox.min.y - without_lead.after_bbox.min.y >= 2.0 * std::f64::consts::SQRT_2);
+    }
+
+    #[test]
+    fn auto_nest_keeps_unselected_and_unfitting_parts_fixed() {
+        let mut p = Project::default();
+        p.layers.push(Layer::with_mode(0, [0, 0, 0], LayerMode::Line));
+        p.layers[0].kerf_offset = 0.5;
+        add_rect(&mut p, 0, 0.0, 0.0, 42.0, 8.0);
+        let large = add_rect(&mut p, 0, 0.0, 8.0, 42.0, 9.0);
+        let small = add_rect(&mut p, 0, 30.0, 23.0, 6.0, 5.0);
+        let opts = AutoNestOptions { gap: 1.0, kerf: 0.5, ..auto_opts() };
+        let input = prepare_auto_nest(&p, &[large, small], &bed(40.0, 30.0), opts);
+        let before: Vec<_> = p.objects.iter().map(|o| o.transform).collect();
+        let result = auto_nest(&input);
+        assert_eq!(result.unplaced, 1);
+        assert_eq!(commit_auto_nest(&mut p, &result.placements), [small]);
+        assert_eq!(p.objects[0].transform, before[0]);
+        assert_eq!(p.objects[1].transform, before[1]);
+        assert!(p.objects[2].bbox().min.y - p.objects[1].bbox().max.y >= 2.5);
+    }
+
+    #[test]
+    fn auto_nest_does_not_pack_in_holes_of_unselected_cut_parts() {
+        let mut p = Project::default();
+        p.layers.push(Layer::with_mode(0, [0, 0, 0], LayerMode::Line));
+        add_rect(&mut p, 0, 0.0, 0.0, 40.0, 30.0);
+        let ObjKind::Vector(paths) = &mut p.objects[0].kind else { unreachable!() };
+        paths.push(PathData { pts: rect(5.0, 5.0, 30.0, 20.0), closed: true });
+        let small = add_rect(&mut p, 0, 50.0, 0.0, 6.0, 5.0);
+        let input = prepare_auto_nest(&p, &[small], &bed(40.0, 30.0), auto_opts());
+        assert_eq!(input.obstacles[0].rule, FillRule::Solid);
+        let result = auto_nest(&input);
+        assert_eq!(result.unplaced, 1);
+        assert!(result.placements.is_empty());
+    }
+
+    #[test]
+    fn auto_nest_handles_empty_input_and_explicitly_selected_non_output_parts() {
+        let mut p = Project::default();
+        p.layers.push(Layer::with_mode(0, [0, 0, 0], LayerMode::Line));
+        p.layers[0].output = false;
+        let id = add_rect(&mut p, 0, 10.0, 10.0, 4.0, 4.0);
+        let b = bed(30.0, 30.0);
+        let empty = auto_nest(&prepare_auto_nest(&p, &[], &b, auto_opts()));
+        assert!(empty.placements.is_empty());
+        assert_eq!(empty.unplaced, 0);
+        assert_eq!(empty.area_saved_pct(), 0.0);
+        let explicit = auto_nest(&prepare_auto_nest(&p, &[id], &b, auto_opts()));
+        assert_eq!(explicit.placements[0].ids, [id]);
+        let invalid_bed = auto_nest(&prepare_auto_nest(&p, &[id], &bed(0.0, 30.0), auto_opts()));
+        assert_eq!(invalid_bed.unplaced, 1);
+        assert!(invalid_bed.placements.is_empty());
+    }
+
+    #[test]
+    fn auto_nest_can_place_open_paths_at_zero_clearance() {
+        let mut p = Project::default();
+        p.layers.push(Layer::with_mode(0, [0, 0, 0], LayerMode::Line));
+        for y in [5.0, 10.0] {
+            let id = p.alloc_id();
+            p.objects.push(Object {
+                id, layer: 0, transform: Affine::IDENTITY,
+                kind: ObjKind::Vector(vec![PathData { pts: vec![P::new(0.0, y), P::new(6.0, y)], closed: false }]),
+                nonzero_fill: false, link_base: None,
+            });
+        }
+        let result = auto_nest(&prepare_auto_nest(&p, &[], &bed(12.0, 12.0), auto_opts()));
+        assert_eq!(result.unplaced, 0);
+        commit_auto_nest(&mut p, &result.placements);
+        assert!(p.objects[1].bbox().min.y > p.objects[0].bbox().min.y);
+    }
+
+    #[test]
+    fn auto_nest_does_not_apply_layer_compensation_to_open_cuts() {
+        let mut p = Project::default();
+        p.layers.push(Layer::with_mode(0, [0, 0, 0], LayerMode::Line));
+        p.layers[0].kerf_offset = 1.0;
+        p.layers[0].lead_in = 2.0;
+        let id = p.alloc_id();
+        p.objects.push(Object {
+            id, layer: 0, transform: Affine::IDENTITY,
+            kind: ObjKind::Vector(vec![PathData { pts: vec![P::new(0.0, 5.0), P::new(10.0, 5.0)], closed: false }]),
+            nonzero_fill: false, link_base: None,
+        });
+        let b = bed(15.0, 8.0);
+        let input = prepare_auto_nest(&p, &[id], &b, auto_opts());
+        assert_eq!(input.items[0].kerf_expand, 0.0);
+        let result = auto_nest(&input);
+        assert_eq!(result.unplaced, 0);
+        assert_eq!(result.placements[0].ids, [id]);
+        let as_obstacle = prepare_auto_nest(&p, &[id + 1], &b, auto_opts());
+        assert_eq!(as_obstacle.obstacle_kerfs, [0.0]);
+    }
+
     fn placed(filler: &[Shape], t: &Affine) -> Vec<Vec<P>> {
         filler.iter().flat_map(|s| s.transformed(t).paths.into_iter().map(|p| p.pts)).collect()
     }
