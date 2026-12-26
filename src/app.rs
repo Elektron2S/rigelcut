@@ -1924,18 +1924,26 @@ impl App {
         self.show_preview && self.settings.preview_material != PreviewMaterial::Flat
     }
 
-    fn shows_object_outline(&self, id: u64) -> bool {
-        !self.material_preview_active() || self.sel.contains(&id)
+    fn shows_object_outline(&self, id: u64, bb: &BBox) -> bool {
+        if !self.material_preview_active() || self.sel.contains(&id) {
+            return true;
+        }
+        let (bw, bh) = self.bed();
+        let bed = BBox { min: P::new(0.0, 0.0), max: P::new(bw, bh) };
+        !bb.is_empty() && !bed.contains_box(bb)
     }
 
     fn hit(&self, p: P) -> Option<u64> {
         let tol = 6.0 / self.zoom as f64;
         for o in self.project.objects.iter().rev() {
             let Some(layer) = self.project.layer(o.layer) else { continue };
-            if !layer.visible || (!layer.output && !self.shows_object_outline(o.id)) {
+            if !layer.visible {
                 continue;
             }
             let bb = o.bbox();
+            if !layer.output && !self.shows_object_outline(o.id, &bb) {
+                continue;
+            }
             if !(BBox { min: P::new(bb.min.x - tol, bb.min.y - tol), max: P::new(bb.max.x + tol, bb.max.y + tol) }).contains(p) {
                 continue;
             }
@@ -3306,20 +3314,19 @@ impl App {
         let objects: Vec<(u64, u32, bool)> = self.project.objects.iter().map(|o| (o.id, o.layer, matches!(o.kind, ObjKind::Image(_)))).collect();
         for (idx, (id, lid, is_img)) in objects.iter().enumerate() {
             let Some(layer) = self.project.layer(*lid) else { continue };
-            if !layer.visible || !self.geom.object_bbox(idx).is_some_and(|bb| crate::viewcache::bbox_visible(&view, bb)) {
+            let Some(bb) = self.geom.object_bbox(idx) else { continue };
+            if !layer.visible || !crate::viewcache::bbox_visible(&view, bb) || !self.shows_object_outline(*id, bb) {
                 continue;
             }
             let color = c32(layer.color);
             let fill_mode = layer.mode == LayerMode::Fill;
             let selected = self.sel.contains(id);
-            if !self.shows_object_outline(*id) {
-                continue;
-            }
             if *is_img {
                 let o = &self.project.objects[idx];
                 let corners = o.image_corners().map(|c| self.to_screen(c));
                 if physical {
-                    painter.add(Shape::closed_line(corners.to_vec(), sel_stroke));
+                    let stroke = if selected { sel_stroke } else { Stroke::new(1.0, color) };
+                    painter.add(Shape::closed_line(corners.to_vec(), stroke));
                     continue;
                 }
                 let ObjKind::Image(img) = &o.kind else { continue };
@@ -3353,7 +3360,7 @@ impl App {
                 }
                 for p in paths {
                     let pts = screen_pts(p);
-                    if physical {
+                    if physical && selected {
                         painter.add(Shape::line(pts, sel_stroke));
                     } else {
                         if selected {
@@ -5684,6 +5691,29 @@ mod tests {
         app.sel.clear();
         app.settings.preview_material = PreviewMaterial::Flat;
         assert_eq!(app.hit(overlap), Some(reference));
+    }
+
+    #[test]
+    fn material_preview_draws_and_hits_output_past_bed_edge() {
+        let mut app = headless_app();
+        app.settings.bed_width = 20.0;
+        app.settings.bed_height = 20.0;
+        app.create_shape(P::new(10.0, 10.0), P::new(20.0, 12.0), false);
+        let inside_corner = P::new(10.0, 10.0);
+        let outside_corner = P::new(22.0, 17.0);
+        app.create_shape(P::new(18.0, 13.0), outside_corner, false);
+        let outside = app.project.objects[1].id;
+        app.sel.clear();
+        app.show_preview = true;
+        setup_canvas(&mut app);
+        let frame = render_canvas(&mut app, vec![]);
+        let drew_corner = |corner| frame.shapes.iter().any(|clipped| {
+            matches!(&clipped.shape, Shape::Path(path) if path.points.len() == 5 && path.points.contains(&app.to_screen(corner)))
+        });
+        assert!(drew_corner(outside_corner));
+        assert!(!drew_corner(inside_corner));
+        assert_eq!(app.hit(P::new(21.0, 15.0)), Some(outside));
+        frame.drop_without_applying_deltas();
     }
 
     fn canvas_button(app: &mut App, pos: Pos2, pressed: bool) {
