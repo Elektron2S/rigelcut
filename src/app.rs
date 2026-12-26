@@ -1642,6 +1642,20 @@ impl App {
         let lines: Vec<String> = g.lines().map(str::to_string).collect();
         self.machine.begin_job(JobRun::new("Frame", lines.len(), 0.0, None));
         let _ = self.dev.send(DevCmd::StartJob { name: "frame".into(), lines });
+        self.reveal_laser_controls();
+    }
+
+    fn reveal_laser_controls(&mut self) {
+        let chrome_changed = self.settings.minimal_chrome || !self.settings.show_sidebar || !self.settings.show_machine_panel;
+        if chrome_changed {
+            self.settings.minimal_chrome = false;
+            self.settings.show_sidebar = true;
+            self.settings.show_machine_panel = true;
+            self.chrome.layer_popover = false;
+            self.fitted = false;
+            self.save_settings();
+        }
+        self.tab = Tab::Laser;
     }
 
     /// 3×3 picker for which point of the job's bounding box sits at the head.
@@ -6985,5 +6999,22 @@ mod tests {
         assert!(!app.settings.minimal_chrome);
         assert!(app.settings.show_sidebar);
         assert!(app.settings.show_machine_panel);
+    }
+
+    #[test]
+    fn start_frame_reveals_laser_stop_controls_from_focus_mode() {
+        let mut app = headless_app();
+        app.settings_load_failed = true;
+        app.settings.minimal_chrome = true;
+        app.settings.show_sidebar = false;
+        app.settings.show_machine_panel = false;
+        app.tab = Tab::Console;
+
+        app.start_frame("G0 X0 Y0\nG0 X10 Y10\n");
+
+        assert!(!app.settings.minimal_chrome);
+        assert!(app.settings.show_sidebar);
+        assert!(app.settings.show_machine_panel);
+        assert!(app.tab == Tab::Laser);
     }
 }
