@@ -1446,6 +1446,7 @@ impl App {
             vec![bb.min, P::new(bb.max.x, bb.min.y), bb.max, P::new(bb.min.x, bb.max.y), bb.min]
         };
         self.checkpoint();
+        self.sync_cur_layer();
         let lid = shape_layer(&mut self.project, self.cur_layer);
         let id = self.project.alloc_id();
         self.project.objects.push(Object { id, layer: lid, transform: Affine::IDENTITY, kind: ObjKind::Vector(vec![PathData { pts, closed: true }]), nonzero_fill: false, link_base: None });
@@ -1643,6 +1644,12 @@ impl App {
         self.machine.begin_job(JobRun::new("Frame", lines.len(), 0.0, None));
         let _ = self.dev.send(DevCmd::StartJob { name: "frame".into(), lines });
         self.reveal_laser_controls();
+    }
+
+    fn sync_cur_layer(&mut self) {
+        if self.cur_layer.is_none_or(|id| self.project.layer(id).is_none()) {
+            self.cur_layer = self.project.layers.first().map(|l| l.id);
+        }
     }
 
     fn reveal_laser_controls(&mut self) {
@@ -2392,9 +2399,7 @@ impl App {
         if self.layer_list(ui, panel_height) {
             self.record_layer_edit(before_list);
         }
-        if self.cur_layer.is_none_or(|id| self.project.layer(id).is_none()) {
-            self.cur_layer = self.project.layers.first().map(|l| l.id);
-        }
+        self.sync_cur_layer();
         let Some(id) = self.cur_layer else {
             self.layer_edit_coalesce = None;
             return;
@@ -4500,6 +4505,7 @@ impl eframe::App for App {
                 self.palette(ui);
             });
         }
+        self.sync_cur_layer();
         if self.chrome_sidebar_visible() {
             egui::Panel::right("side").default_size(400.0).min_size(320.0).show(ui, |ui| {
                 let panel_h = ui.available_height();
@@ -6809,6 +6815,7 @@ mod tests {
                     app.palette(ui);
                 });
             }
+            app.sync_cur_layer();
             if app.chrome_sidebar_visible() {
                 egui::Panel::right("side").default_size(400.0).min_size(320.0).show(ui, |ui| {
                     let panel_h = ui.available_height();
@@ -7016,5 +7023,24 @@ mod tests {
         assert!(app.settings.show_sidebar);
         assert!(app.settings.show_machine_panel);
         assert!(app.tab == Tab::Laser);
+    }
+
+    #[test]
+    fn create_shape_with_hidden_sidebar_uses_existing_fill_layer() {
+        let mut app = headless_app();
+        app.settings_load_failed = true;
+        app.settings.minimal_chrome = true;
+        app.settings.show_sidebar = false;
+        let fill_id = app.project.layer_for_color([0, 0, 255], LayerMode::Fill);
+        app.cur_layer = None;
+
+        workspace_frame(&mut app, vec![]);
+        assert_eq!(app.cur_layer, Some(fill_id));
+
+        // Even without a preceding UI frame, create_shape syncs cur_layer before drawing.
+        app.cur_layer = None;
+        app.create_shape(P::new(10.0, 10.0), P::new(40.0, 30.0), false);
+        assert_eq!(app.project.layers.len(), 1, "should not create an extra Cut layer");
+        assert_eq!(app.project.objects.last().map(|o| o.layer), Some(fill_id));
     }
 }
