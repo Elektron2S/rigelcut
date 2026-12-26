@@ -564,6 +564,7 @@
     "layer.max_power": "최대 출력",
     "layer.min_power": "최소 출력",
     "layer.passes": "패스",
+    "layer.advanced": "고급",
     "layer.air_assist": "에어 어시스트",
     "layer.kerf": "커프 보정",
     "layer.kerf_tip": "절단 폭 보정입니다. 양수 값은 바깥 윤곽을 바깥쪽으로, 구멍을 안쪽으로 옮겨 부품이 치수대로 나옵니다(측정한 절단 폭의 절반을 사용). 음수 값은 반대입니다. 열린 경로는 변하지 않습니다. 미리보기를 켜면 보정된 경로를 볼 수 있습니다.",

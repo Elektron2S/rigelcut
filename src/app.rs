@@ -281,6 +281,7 @@ pub struct App {
     /// Active continuous layer-setting edit (`(layer_id, field, gesture)`) whose undo
     /// checkpoint has already been recorded for the current drag or text entry.
     layer_edit_coalesce: Option<(u32, &'static str, LayerEditGesture)>,
+    layer_settings_scope: u64,
     // The Weak keeps each cached address reserved without retaining the raster data.
     textures: HashMap<usize, (Weak<RasterImage>, egui::TextureHandle)>,
     dev: Sender<DevCmd>,
@@ -453,6 +454,7 @@ impl App {
             drag: Drag::None,
             drag_checkpointed: false,
             layer_edit_coalesce: None,
+            layer_settings_scope: 0,
             textures: HashMap::new(),
             dev,
             events,
@@ -689,6 +691,7 @@ impl App {
             PendingUnsaved::New => {
                 self.checkpoint();
                 self.project = Project::default();
+                self.layer_settings_scope += 1;
                 self.sel.clear();
                 self.project_path = None;
                 self.link_seen = None;
@@ -746,6 +749,7 @@ impl App {
         match Project::load(&path) {
             Ok(p) => {
                 self.project = p;
+                self.layer_settings_scope += 1;
                 self.undo.clear();
                 self.redo.clear();
                 self.layer_edit_coalesce = None;
@@ -2401,14 +2405,26 @@ impl App {
             ui.label(i18n::t("layer.max_power"));
             tracker.track_slider("power", ui, &mut l.power, 0.0..=100.0, |s| s.suffix(" %"));
             ui.end_row();
+            ui.label(i18n::t("layer.passes"));
+            tracker.track_drag("passes", ui, &mut l.passes, 1..=50, |dv| dv);
+            ui.end_row();
+        });
+        egui::CollapsingHeader::new(i18n::t("layer.advanced"))
+            .id_salt(("layer_advanced", self.layer_settings_scope, id))
+            .show(ui, |ui| Self::advanced_layer_settings(ui, l, &mut tracker));
+        if layer_selection_controls(ui, has_sel) {
+            self.sel = ids.into_iter().collect();
+        }
+        self.finish_layer_edits(id, before_layers, tracker);
+    }
+
+    fn advanced_layer_settings(ui: &mut egui::Ui, l: &mut Layer, tracker: &mut LayerEditTracker) {
+        egui::Grid::new("layer_advanced_settings").num_columns(2).show(ui, |ui| {
             if l.mode == LayerMode::Image && l.dither == Dither::Grayscale {
                 ui.label(i18n::t("layer.min_power"));
                 tracker.track_slider("min_power", ui, &mut l.min_power, 0.0..=100.0, |s| s.suffix(" %"));
                 ui.end_row();
             }
-            ui.label(i18n::t("layer.passes"));
-            tracker.track_drag("passes", ui, &mut l.passes, 1..=50, |dv| dv);
-            ui.end_row();
             ui.label(i18n::t("layer.air_assist"));
             tracker.discrete(ui.checkbox(&mut l.air_assist, "M8").changed());
             ui.end_row();
@@ -2550,10 +2566,6 @@ impl App {
                 ui.end_row();
             }
         });
-        if layer_selection_controls(ui, has_sel) {
-            self.sel = ids.into_iter().collect();
-        }
-        self.finish_layer_edits(id, before_layers, tracker);
     }
 
     fn laser_tab(&mut self, ui: &mut egui::Ui) {
@@ -3508,6 +3520,7 @@ impl App {
             Ok(added) => {
                 if let Some(project) = replacement {
                     self.project = project;
+                    self.layer_settings_scope += 1;
                     self.project_path = None;
                     self.link_seen = None;
                 }
@@ -6461,6 +6474,59 @@ mod tests {
     }
 
     #[test]
+    fn advanced_layer_settings_start_collapsed_and_toggle_per_layer() {
+        let mut app = headless_app();
+        app.egui_ctx.global_style_mut(|style| style.animation_time = 0.0);
+        let has_text = |texts: &[(String, Rect)], label| texts.iter().any(|(text, _)| text == label);
+        assert!(!has_text(&layers_frame(&mut app, vec![]), "Advanced"));
+
+        let cut = app.project.layer_for_color([0, 0, 0], LayerMode::Line);
+        let image = app.project.layer_for_color([255, 0, 0], LayerMode::Image);
+        app.project.layer_mut(image).unwrap().dither = Dither::Grayscale;
+        app.cur_layer = Some(cut);
+
+        layers_frame(&mut app, vec![]);
+        let texts = layers_frame(&mut app, vec![]);
+        for label in ["Speed", "Max power", "Passes", "Advanced"] {
+            assert!(has_text(&texts, label), "{label} should be visible");
+        }
+        for label in ["Air assist", "Kerf offset", "Lead-in"] {
+            assert!(!has_text(&texts, label), "{label} should be collapsed");
+        }
+        click_layers(&mut app, find_text(&texts, "Advanced").center());
+        let texts = layers_frame(&mut app, vec![]);
+        for label in ["Air assist", "Kerf offset", "Lead-in"] {
+            assert!(has_text(&texts, label), "{label} should be expanded");
+        }
+
+        app.cur_layer = Some(image);
+        let texts = layers_frame(&mut app, vec![]);
+        for label in ["Min power", "Overscan", "Dither"] {
+            assert!(!has_text(&texts, label), "{label} should be collapsed on the image layer");
+        }
+        click_layers(&mut app, find_text(&texts, "Advanced").center());
+        let texts = layers_frame(&mut app, vec![]);
+        for label in ["Min power", "Overscan", "Dither"] {
+            assert!(has_text(&texts, label), "{label} should be expanded on the image layer");
+        }
+        click_layers(&mut app, find_text(&texts, "Advanced").center());
+        let texts = layers_frame(&mut app, vec![]);
+        assert!(!has_text(&texts, "Dither"));
+
+        app.cur_layer = Some(cut);
+        assert!(has_text(&layers_frame(&mut app, vec![]), "Kerf offset"));
+        assert!(app.undo.is_empty());
+        assert!(!app.is_dirty());
+
+        app.run_transition(&app.egui_ctx.clone(), PendingUnsaved::New);
+        let new_cut = app.project.layer_for_color([0, 0, 0], LayerMode::Line);
+        assert_eq!(new_cut, cut);
+        let texts = layers_frame(&mut app, vec![]);
+        assert!(has_text(&texts, "Advanced"));
+        assert!(!has_text(&texts, "Kerf offset"));
+    }
+
+    #[test]
     fn layer_slider_drag_coalesces_into_single_undo_step() {
         let mut app = headless_app();
         let lid = app.project.layer_for_color([0, 0, 0], LayerMode::Line);
@@ -6524,6 +6590,7 @@ mod tests {
     #[test]
     fn direct_layer_edits_record_undo_and_coalesce_continuous_controls() {
         let mut app = headless_app();
+        app.egui_ctx.global_style_mut(|style| style.animation_time = 0.0);
         let l0 = app.project.layer_for_color([0, 0, 0], LayerMode::Line);
         let l1 = app.project.layer_for_color([255, 0, 0], LayerMode::Fill);
         app.cur_layer = Some(l0);
@@ -6556,6 +6623,8 @@ mod tests {
         assert_eq!(app.undo.len(), 1);
 
         // 2. Discrete checkbox edit (Air assist) records its own undo step.
+        let texts = layers_frame(&mut app, vec![]);
+        click_layers(&mut app, find_text(&texts, "Advanced").center());
         let texts = layers_frame(&mut app, vec![]);
         let air_rect = find_text(&texts, "M8");
         let air_before = app.project.layer(l0).unwrap().air_assist;

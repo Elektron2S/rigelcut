@@ -564,6 +564,7 @@
     "layer.max_power": "Công suất tối đa",
     "layer.min_power": "Công suất tối thiểu",
     "layer.passes": "Số lượt",
+    "layer.advanced": "Nâng cao",
     "layer.air_assist": "Thổi khí",
     "layer.kerf": "Bù bề rộng cắt",
     "layer.kerf_tip": "Bù bề rộng rãnh cắt. Giá trị dương đẩy đường bao ngoài ra và lỗ vào trong để chi tiết đúng kích thước (dùng một nửa bề rộng rãnh đo được); giá trị âm thì ngược lại. Đường hở không đổi. Bật Xem trước để thấy đường đã bù.",

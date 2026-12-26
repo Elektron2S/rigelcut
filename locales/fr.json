@@ -564,6 +564,7 @@
     "layer.max_power": "Puissance max.",
     "layer.min_power": "Puissance min.",
     "layer.passes": "Passes",
+    "layer.advanced": "Avancé",
     "layer.air_assist": "Assistance d'air",
     "layer.kerf": "Compensation du trait",
     "layer.kerf_tip": "Compensation du trait de coupe. Une valeur positive déplace les contours extérieurs vers l'extérieur et les trous vers l'intérieur pour obtenir des pièces aux cotes (utilisez la moitié de la largeur mesurée) ; une valeur négative fait l'inverse. Les tracés ouverts ne changent pas. Activez l'Aperçu pour voir le tracé compensé.",

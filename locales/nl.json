@@ -564,6 +564,7 @@
     "layer.max_power": "Max. vermogen",
     "layer.min_power": "Min. vermogen",
     "layer.passes": "Passages",
+    "layer.advanced": "Geavanceerd",
     "layer.air_assist": "Luchtondersteuning",
     "layer.kerf": "Kerfcompensatie",
     "layer.kerf_tip": "Compensatie voor de snedebreedte. Positief verplaatst buitencontouren naar buiten en gaten naar binnen zodat onderdelen op maat zijn (gebruik de helft van de gemeten snedebreedte); negatief doet het omgekeerde. Open paden veranderen niet. Zet Voorbeeld aan om het gecompenseerde pad te zien.",

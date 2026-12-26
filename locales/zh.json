@@ -564,6 +564,7 @@
     "layer.max_power": "最大功率",
     "layer.min_power": "最小功率",
     "layer.passes": "次数",
+    "layer.advanced": "高级",
     "layer.air_assist": "吹气辅助",
     "layer.kerf": "割缝补偿",
     "layer.kerf_tip": "切缝宽度补偿。正值使外轮廓外扩、孔内缩，让零件尺寸准确（取实测切缝宽度的一半）；负值则相反。开放路径不变。打开“预览”可查看补偿后的路径。",

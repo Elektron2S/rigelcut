@@ -564,6 +564,7 @@
     "layer.max_power": "Max power",
     "layer.min_power": "Min power",
     "layer.passes": "Passes",
+    "layer.advanced": "Advanced",
     "layer.air_assist": "Air assist",
     "layer.kerf": "Kerf offset",
     "layer.kerf_tip": "Kerf compensation. Positive moves outer contours outward and holes inward so parts come out to size (use half the measured cut width); negative does the reverse. Open paths are not changed. Turn on Preview to see the compensated path.",

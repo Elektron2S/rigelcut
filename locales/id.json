@@ -564,6 +564,7 @@
     "layer.max_power": "Daya maks.",
     "layer.min_power": "Daya min.",
     "layer.passes": "Lintasan",
+    "layer.advanced": "Lanjutan",
     "layer.air_assist": "Bantuan udara",
     "layer.kerf": "Kompensasi kerf",
     "layer.kerf_tip": "Kompensasi lebar potong. Nilai positif menggeser kontur luar ke luar dan lubang ke dalam agar ukuran hasil tepat (gunakan setengah lebar potong terukur); nilai negatif sebaliknya. Jalur terbuka tidak diubah. Aktifkan Pratinjau untuk melihat jalur terkompensasi.",
