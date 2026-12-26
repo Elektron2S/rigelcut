@@ -217,6 +217,17 @@ impl App {
         Some((self.rev, cut))
     }
 
+    fn wizard_test_step(&mut self, permits_motion: bool) -> WizardStep {
+        self.fitted = false;
+        self.invalidate_preview();
+        let cut = TestCut {
+            size: TestCut::default().size.min(TestCut::max_size(self.bed())),
+            ..TestCut::default()
+        };
+        let loaded = if self.project.objects.is_empty() { self.load_wizard_cut(cut) } else { None };
+        WizardStep::Test { cut, loaded, permits_motion }
+    }
+
     fn wizard_connection_ui(&mut self, ui: &mut egui::Ui, wizard: &mut Wizard) -> bool {
         let choosing = self.machine.is_disconnected() && !wizard.connecting;
         if !self.machine.is_disconnected() && !self.machine.conn_port().is_empty() {
@@ -409,12 +420,7 @@ impl App {
                 self.settings.known_machines.push(wizard.port.clone());
             }
             self.wizard_complete();
-            let cut = TestCut {
-                size: TestCut::default().size.min(TestCut::max_size(self.bed())),
-                ..TestCut::default()
-            };
-            let loaded = self.load_wizard_cut(cut);
-            wizard.step = WizardStep::Test { cut, loaded, permits_motion };
+            wizard.step = self.wizard_test_step(permits_motion);
         } else if back {
             wizard.step = WizardStep::Connect;
         } else if retry {
@@ -440,6 +446,38 @@ fn test_is_current(cut: TestCut, loaded: Option<(u64, TestCut)>, permits_motion:
 mod tests {
     use super::*;
     use crate::device::LogKind;
+    use crate::materials::MaterialStore;
+
+    #[test]
+    fn applying_setup_only_loads_the_test_into_an_empty_project() {
+        for has_design in [true, false] {
+            let (dev, _) = std::sync::mpsc::channel();
+            let (_, events) = std::sync::mpsc::channel();
+            let mut app = App::with_device(egui::Context::default(), Settings::default(), MaterialStore::default(), dev, events);
+            app.fitted = true;
+            if has_design {
+                app.create_shape(P::new(2.0, 3.0), P::new(5.0, 7.0), false);
+                assert!(app.is_dirty());
+            }
+            let before = app.project.output_bbox();
+            let doc_rev = app.doc_rev;
+
+            let WizardStep::Test { cut, loaded, .. } = app.wizard_test_step(true) else {
+                panic!("expected the test step")
+            };
+            assert!(!app.fitted);
+            if has_design {
+                assert!(loaded.is_none());
+                assert_eq!(app.project.output_bbox(), before);
+                assert_eq!(app.doc_rev, doc_rev);
+                assert!(app.is_dirty());
+            } else {
+                assert!(loaded == Some((app.rev, cut)));
+                assert_eq!(app.project.objects.len(), 1);
+                assert_eq!(app.project.output_bbox().width(), 20.0);
+            }
+        }
+    }
 
     #[test]
     fn detected_serial_wins_over_simulator_and_wifi() {
