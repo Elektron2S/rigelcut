@@ -2252,59 +2252,61 @@ impl App {
     }
 
     fn toolbar(&mut self, ui: &mut egui::Ui) {
-        ui.horizontal(|ui| {
-            for (tool, icon, label, tip) in [
-                (Tool::Select, Icon::Select, "toolbar.select", "toolbar.select_tip"),
-                (Tool::Rect, Icon::Rect, "toolbar.rect", "toolbar.rect_tip"),
-                (Tool::Ellipse, Icon::Ellipse, "toolbar.ellipse", "toolbar.ellipse_tip"),
-            ] {
-                if ui.add(IconButton::new(icon, i18n::t(label)).selected(self.tool == tool)).on_hover_text(i18n::t(tip)).clicked() {
-                    self.tool = tool;
+        egui::ScrollArea::horizontal().id_salt("toolbar").auto_shrink([false, true]).show(ui, |ui| {
+            ui.horizontal(|ui| {
+                for (tool, icon, label, tip) in [
+                    (Tool::Select, Icon::Select, "toolbar.select", "toolbar.select_tip"),
+                    (Tool::Rect, Icon::Rect, "toolbar.rect", "toolbar.rect_tip"),
+                    (Tool::Ellipse, Icon::Ellipse, "toolbar.ellipse", "toolbar.ellipse_tip"),
+                ] {
+                    if ui.add(IconButton::new(icon, i18n::t(label)).selected(self.tool == tool)).on_hover_text(i18n::t(tip)).clicked() {
+                        self.tool = tool;
+                    }
                 }
-            }
-            ui.separator();
-            if ui.add(IconButton::new(Icon::Import, i18n::t("toolbar.import"))).clicked() {
-                self.dialog_import();
-            }
-            if ui.add(IconButton::new(Icon::Save, i18n::t("toolbar.save"))).clicked() {
-                self.save_project(false);
-            }
-            if ui.add(IconButton::new(Icon::TestGrid, i18n::t("toolbar.material_test"))).on_hover_text(i18n::t("toolbar.material_test_tip")).clicked() {
-                self.show_test = true;
-            }
-            if ui.add(IconButton::new(Icon::Edit, i18n::t("toolbar.edit_inkscape"))).on_hover_text(i18n::t("toolbar.edit_inkscape_tip")).clicked() {
-                self.edit_in_inkscape();
-            }
-            ui.separator();
-            let has = !self.sel.is_empty();
-            if ui.add_enabled(has, IconButton::icon(Icon::MirrorH)).on_hover_text(i18n::t("menu.arrange.mirror_h")).clicked() {
-                self.mirror(true);
-            }
-            if ui.add_enabled(has, IconButton::icon(Icon::MirrorV)).on_hover_text(i18n::t("menu.arrange.mirror_v")).clicked() {
-                self.mirror(false);
-            }
-            if ui.add_enabled(has, IconButton::icon(Icon::RotateCcw)).on_hover_text(i18n::t("menu.arrange.rotate_ccw")).clicked() {
-                self.rotate(90.0);
-            }
-            if ui.add_enabled(has, IconButton::icon(Icon::RotateCw)).on_hover_text(i18n::t("menu.arrange.rotate_cw")).clicked() {
-                self.rotate(-90.0);
-            }
-            if ui.add_enabled(has, IconButton::icon(Icon::Center)).on_hover_text(i18n::t("menu.arrange.center_bed")).clicked() {
-                self.center_on_bed();
-            }
-            if ui.add_enabled(has, IconButton::icon(Icon::Trash)).on_hover_text(i18n::t("toolbar.delete")).clicked() {
-                self.delete_selection();
-            }
-            self.arrange_toolbar(ui);
-            ui.separator();
-            icons::toggle(ui, &mut self.show_preview, Icon::Preview, &i18n::t("toolbar.preview"));
-            if ui.add(IconButton::new(Icon::Fit, i18n::t("toolbar.fit"))).on_hover_text(i18n::t("menu.view.zoom_bed")).clicked() {
-                self.fitted = false;
-            }
-            ui.separator();
-            if ui.add(IconButton::new(Icon::Info, i18n::t("toolbar.about"))).clicked() {
-                self.about.open(ui.ctx());
-            }
+                ui.separator();
+                if ui.add(IconButton::new(Icon::Import, i18n::t("toolbar.import"))).clicked() {
+                    self.dialog_import();
+                }
+                if ui.add(IconButton::new(Icon::Save, i18n::t("toolbar.save"))).clicked() {
+                    self.save_project(false);
+                }
+                if ui.add(IconButton::new(Icon::TestGrid, i18n::t("toolbar.material_test"))).on_hover_text(i18n::t("toolbar.material_test_tip")).clicked() {
+                    self.show_test = true;
+                }
+                if ui.add(IconButton::new(Icon::Edit, i18n::t("toolbar.edit_inkscape"))).on_hover_text(i18n::t("toolbar.edit_inkscape_tip")).clicked() {
+                    self.edit_in_inkscape();
+                }
+                ui.separator();
+                let has = !self.sel.is_empty();
+                if ui.add_enabled(has, IconButton::icon(Icon::MirrorH)).on_hover_text(i18n::t("menu.arrange.mirror_h")).clicked() {
+                    self.mirror(true);
+                }
+                if ui.add_enabled(has, IconButton::icon(Icon::MirrorV)).on_hover_text(i18n::t("menu.arrange.mirror_v")).clicked() {
+                    self.mirror(false);
+                }
+                if ui.add_enabled(has, IconButton::icon(Icon::RotateCcw)).on_hover_text(i18n::t("menu.arrange.rotate_ccw")).clicked() {
+                    self.rotate(90.0);
+                }
+                if ui.add_enabled(has, IconButton::icon(Icon::RotateCw)).on_hover_text(i18n::t("menu.arrange.rotate_cw")).clicked() {
+                    self.rotate(-90.0);
+                }
+                if ui.add_enabled(has, IconButton::icon(Icon::Center)).on_hover_text(i18n::t("menu.arrange.center_bed")).clicked() {
+                    self.center_on_bed();
+                }
+                if ui.add_enabled(has, IconButton::icon(Icon::Trash)).on_hover_text(i18n::t("toolbar.delete")).clicked() {
+                    self.delete_selection();
+                }
+                self.arrange_toolbar(ui);
+                ui.separator();
+                icons::toggle(ui, &mut self.show_preview, Icon::Preview, &i18n::t("toolbar.preview"));
+                if ui.add(IconButton::new(Icon::Fit, i18n::t("toolbar.fit"))).on_hover_text(i18n::t("menu.view.zoom_bed")).clicked() {
+                    self.fitted = false;
+                }
+                ui.separator();
+                if ui.add(IconButton::new(Icon::Info, i18n::t("toolbar.about"))).clicked() {
+                    self.about.open(ui.ctx());
+                }
+            });
         });
         // numeric edit bar
         let bb = self.sel_bbox();
@@ -4591,6 +4593,36 @@ mod tests {
             })
             .expect("Skip button drawn");
         assert!(below_menu.contains_rect(skip.1) && skip.0.contains_rect(skip.1), "{skip:?}");
+    }
+
+    #[test]
+    fn toolbar_scrolls_to_its_last_button_on_narrow_windows() {
+        let mut app = headless_app();
+        let ctx = egui::Context::default();
+        uiutil::apply_brand_theme(&ctx);
+        let screen = Rect::from_min_size(Pos2::ZERO, egui::vec2(500.0, 400.0));
+        let mut frame = |events| {
+            let input = egui::RawInput { screen_rect: Some(screen), events, ..Default::default() };
+            let mut out = ctx.run_ui(input, |ui| app.toolbar(ui));
+            out.textures_delta.clear();
+            out
+        };
+        let about = |out: &egui::FullOutput| {
+            out.shapes.iter().any(|c| matches!(&c.shape, Shape::Text(t)
+                if t.galley.text() == "About" && c.clip_rect.contains_rect(t.visual_bounding_rect())))
+        };
+        assert!(!about(&frame(Vec::new())));
+        frame(vec![egui::Event::PointerMoved(Pos2::new(250.0, 10.0))]);
+        for _ in 0..20 {
+            frame(vec![egui::Event::MouseWheel {
+                unit: egui::MouseWheelUnit::Point,
+                delta: egui::vec2(-200.0, 0.0),
+                phase: egui::TouchPhase::Move,
+                source: egui::MouseWheelSource::Wheel,
+                modifiers: egui::Modifiers::NONE,
+            }]);
+        }
+        assert!(about(&frame(Vec::new())));
     }
 
     #[test]
