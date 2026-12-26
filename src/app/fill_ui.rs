@@ -5,7 +5,7 @@ use std::path::PathBuf;
 use std::sync::mpsc::Receiver;
 use std::time::Instant;
 
-use eframe::egui::{self, RichText};
+use eframe::egui::{self, Rect, RichText};
 
 use super::App;
 use crate::i18n;
@@ -30,7 +30,7 @@ struct Running {
 }
 
 pub(super) struct FillState {
-    show: bool,
+    pub(super) show: bool,
     filler: Option<PathBuf>,
     gap: f64,
     margin: f64,
@@ -162,7 +162,7 @@ impl App {
         self.info(msg);
     }
 
-    pub(super) fn fill_window(&mut self, ctx: &egui::Context) {
+    pub(super) fn fill_window(&mut self, ctx: &egui::Context, below_menu: Rect) {
         self.poll_fill();
         if !self.fill.show {
             return;
@@ -175,7 +175,7 @@ impl App {
         let mut start = false;
         let mut browse = false;
         let busy = self.fill.running.is_some();
-        egui::Window::new(i18n::t("dialog.fill_svg")).id(egui::Id::unique("fill_empty_space")).open(&mut open).resizable(false).default_width(320.0).show(ctx, |ui| {
+        egui::Window::new(i18n::t("dialog.fill_svg")).id(egui::Id::unique("fill_empty_space")).open(&mut open).resizable(false).default_width(320.0).constrain_to(below_menu).vscroll(true).show(ctx, |ui| {
             ui.label(i18n::t("fill.desc"));
             ui.separator();
             let f = &mut self.fill;

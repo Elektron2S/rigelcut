@@ -17,6 +17,7 @@ use crate::gcode::{self, JobOptions, Seg, Stats};
 use crate::geom::{dist_point_segment, point_in_polygon, Affine, BBox, P};
 use crate::dxf;
 use crate::i18n;
+use crate::icons::{self, Icon, IconButton};
 use crate::import;
 use crate::joblog::{self, JobStart};
 use crate::machine_state::{Conn, JobRun, MachineEffect, MachineState};
@@ -27,7 +28,7 @@ use crate::pulse;
 use crate::materials::{MaterialStore, Preset};
 use crate::materials_ui::{Notice, PresetsUi};
 use crate::model::{Checklist, ChecklistEntry, Dither, FrameShape, Layer, LayerMode, LeadKind, LinkedFileStamp, MachineOrigin, ObjKind, Object, PathData, Project, RasterImage, Seam, Settings, StartAnchor, StartFrom, PALETTE};
-use crate::uiutil::{self, BLUE, COOL, ICE, MIDNIGHT, PAPER, SLATE};
+use crate::uiutil::{self, Tone, BLUE, COOL, ICE, MIDNIGHT, PAPER, SLATE};
 
 mod about_ui;
 mod align_ui;
@@ -1951,12 +1952,12 @@ impl App {
             return i18n::t("laser.simulator");
         }
         if let Some((_, l)) = self.settings.wifi_hosts.iter().find(|(u, _)| u == p) {
-            return format!("📶 {l}");
+            return format!("WiFi · {}", l.trim_start_matches("WiFi "));
         }
         if discover::parse_telnet_url(p).is_some() {
-            return format!("📶 {}", p.trim_start_matches("telnet://"));
+            return format!("WiFi · {}", p.trim_start_matches("telnet://"));
         }
-        format!("🔌 {}", short_port(p))
+        format!("USB · {}", short_port(p))
     }
 
     fn remember_host(&mut self, url: String, label: String) {
@@ -2251,53 +2252,62 @@ impl App {
     }
 
     fn toolbar(&mut self, ui: &mut egui::Ui) {
-        ui.horizontal(|ui| {
-            ui.selectable_value(&mut self.tool, Tool::Select, i18n::t("toolbar.select")).on_hover_text(i18n::t("toolbar.select_tip"));
-            ui.selectable_value(&mut self.tool, Tool::Rect, i18n::t("toolbar.rect")).on_hover_text(i18n::t("toolbar.rect_tip"));
-            ui.selectable_value(&mut self.tool, Tool::Ellipse, i18n::t("toolbar.ellipse")).on_hover_text(i18n::t("toolbar.ellipse_tip"));
-            ui.separator();
-            if ui.button(i18n::t("toolbar.import")).clicked() {
-                self.dialog_import();
-            }
-            if ui.button(i18n::t("toolbar.save")).clicked() {
-                self.save_project(false);
-            }
-            if ui.button(i18n::t("toolbar.material_test")).on_hover_text(i18n::t("toolbar.material_test_tip")).clicked() {
-                self.show_test = true;
-            }
-            if ui.button(i18n::t("toolbar.edit_inkscape")).on_hover_text(i18n::t("toolbar.edit_inkscape_tip")).clicked() {
-                self.edit_in_inkscape();
-            }
-            ui.separator();
-            let has = !self.sel.is_empty();
-            if ui.add_enabled(has, egui::Button::new("⇔")).on_hover_text(i18n::t("menu.arrange.mirror_h")).clicked() {
-                self.mirror(true);
-            }
-            if ui.add_enabled(has, egui::Button::new("⇕")).on_hover_text(i18n::t("menu.arrange.mirror_v")).clicked() {
-                self.mirror(false);
-            }
-            if ui.add_enabled(has, egui::Button::new("⟲")).on_hover_text(i18n::t("menu.arrange.rotate_ccw")).clicked() {
-                self.rotate(90.0);
-            }
-            if ui.add_enabled(has, egui::Button::new("⟳")).on_hover_text(i18n::t("menu.arrange.rotate_cw")).clicked() {
-                self.rotate(-90.0);
-            }
-            if ui.add_enabled(has, egui::Button::new("⊕")).on_hover_text(i18n::t("menu.arrange.center_bed")).clicked() {
-                self.center_on_bed();
-            }
-            if ui.add_enabled(has, egui::Button::new("🗑")).on_hover_text(i18n::t("toolbar.delete")).clicked() {
-                self.delete_selection();
-            }
-            self.arrange_toolbar(ui);
-            ui.separator();
-            ui.toggle_value(&mut self.show_preview, i18n::t("toolbar.preview"));
-            if ui.button(i18n::t("toolbar.fit")).on_hover_text(i18n::t("menu.view.zoom_bed")).clicked() {
-                self.fitted = false;
-            }
-            ui.separator();
-            if ui.button(i18n::t("toolbar.about")).clicked() {
-                self.about.open(ui.ctx());
-            }
+        egui::ScrollArea::horizontal().id_salt("toolbar").auto_shrink([false, true]).show(ui, |ui| {
+            ui.horizontal(|ui| {
+                for (tool, icon, label, tip) in [
+                    (Tool::Select, Icon::Select, "toolbar.select", "toolbar.select_tip"),
+                    (Tool::Rect, Icon::Rect, "toolbar.rect", "toolbar.rect_tip"),
+                    (Tool::Ellipse, Icon::Ellipse, "toolbar.ellipse", "toolbar.ellipse_tip"),
+                ] {
+                    if ui.add(IconButton::new(icon, i18n::t(label)).selected(self.tool == tool)).on_hover_text(i18n::t(tip)).clicked() {
+                        self.tool = tool;
+                    }
+                }
+                ui.separator();
+                if ui.add(IconButton::new(Icon::Import, i18n::t("toolbar.import"))).clicked() {
+                    self.dialog_import();
+                }
+                if ui.add(IconButton::new(Icon::Save, i18n::t("toolbar.save"))).clicked() {
+                    self.save_project(false);
+                }
+                if ui.add(IconButton::new(Icon::TestGrid, i18n::t("toolbar.material_test"))).on_hover_text(i18n::t("toolbar.material_test_tip")).clicked() {
+                    self.show_test = true;
+                }
+                if ui.add(IconButton::new(Icon::Edit, i18n::t("toolbar.edit_inkscape"))).on_hover_text(i18n::t("toolbar.edit_inkscape_tip")).clicked() {
+                    self.edit_in_inkscape();
+                }
+                ui.separator();
+                let has = !self.sel.is_empty();
+                if ui.add_enabled(has, IconButton::icon(Icon::MirrorH, i18n::t("menu.arrange.mirror_h"))).on_hover_text(i18n::t("menu.arrange.mirror_h")).clicked() {
+                    self.mirror(true);
+                }
+                if ui.add_enabled(has, IconButton::icon(Icon::MirrorV, i18n::t("menu.arrange.mirror_v"))).on_hover_text(i18n::t("menu.arrange.mirror_v")).clicked() {
+                    self.mirror(false);
+                }
+                if ui.add_enabled(has, IconButton::icon(Icon::RotateCcw, i18n::t("menu.arrange.rotate_ccw"))).on_hover_text(i18n::t("menu.arrange.rotate_ccw")).clicked() {
+                    self.rotate(90.0);
+                }
+                if ui.add_enabled(has, IconButton::icon(Icon::RotateCw, i18n::t("menu.arrange.rotate_cw"))).on_hover_text(i18n::t("menu.arrange.rotate_cw")).clicked() {
+                    self.rotate(-90.0);
+                }
+                if ui.add_enabled(has, IconButton::icon(Icon::Center, i18n::t("menu.arrange.center_bed"))).on_hover_text(i18n::t("menu.arrange.center_bed")).clicked() {
+                    self.center_on_bed();
+                }
+                if ui.add_enabled(has, IconButton::icon(Icon::Trash, i18n::t("toolbar.delete"))).on_hover_text(i18n::t("toolbar.delete")).clicked() {
+                    self.delete_selection();
+                }
+                self.arrange_toolbar(ui);
+                ui.separator();
+                icons::toggle(ui, &mut self.show_preview, IconButton::new(Icon::Preview, i18n::t("toolbar.preview")));
+                if ui.add(IconButton::new(Icon::Fit, i18n::t("toolbar.fit"))).on_hover_text(i18n::t("menu.view.zoom_bed")).clicked() {
+                    self.fitted = false;
+                }
+                ui.separator();
+                if ui.add(IconButton::new(Icon::Info, i18n::t("toolbar.about"))).clicked() {
+                    self.about.open(ui.ctx());
+                }
+            });
+            scroll_to_new_focus(ui);
         });
         // numeric edit bar
         let bb = self.sel_bbox();
@@ -2321,7 +2331,7 @@ impl App {
                 let wc = ui.add(egui::DragValue::new(&mut w).speed(0.1).range(0.01..=10000.0).max_decimals(3).suffix(" mm")).changed();
                 ui.label("H");
                 let hc = ui.add(egui::DragValue::new(&mut h).speed(0.1).range(0.01..=10000.0).max_decimals(3).suffix(" mm")).changed();
-                ui.checkbox(&mut self.lock_ratio, "🔒").on_hover_text(i18n::t("toolbar.lock_ratio"));
+                icons::toggle(ui, &mut self.lock_ratio, IconButton::icon(Icon::Lock, i18n::t("toolbar.lock_ratio"))).on_hover_text(i18n::t("toolbar.lock_ratio"));
                 ui.separator();
                 ui.add(egui::DragValue::new(&mut self.rotate_deg).speed(1.0).range(-360.0..=360.0).suffix("°"));
                 if ui.button(i18n::t("toolbar.rotate")).clicked() {
@@ -2575,7 +2585,7 @@ impl App {
                 });
             }
             let scanning = self.port_scan.is_scanning();
-            if ui.add_enabled(!scanning, egui::Button::new("↻")).on_hover_text(i18n::t("laser.rescan_ports")).clicked() {
+            if ui.add_enabled(!scanning, IconButton::icon(Icon::RotateCw, i18n::t("laser.rescan_ports"))).on_hover_text(i18n::t("laser.rescan_ports")).clicked() {
                 self.port_scan.start(ui.ctx());
             }
             if scanning {
@@ -2603,7 +2613,7 @@ impl App {
                 let cs = c.to_string();
                 let ts = t.to_string();
                 ui.label(i18n::tf("laser.searching_wifi", &[("current", &cs), ("total", &ts)]));
-            } else if ui.button(i18n::t("laser.search_wifi")).on_hover_text(i18n::t("laser.search_wifi_tip")).clicked() {
+            } else if ui.add(IconButton::new(Icon::Wifi, i18n::t("laser.search_wifi"))).on_hover_text(i18n::t("laser.search_wifi_tip")).clicked() {
                 self.start_search(ui.ctx().clone());
             }
             let r = ui.add(egui::TextEdit::singleline(&mut self.manual_host).hint_text(i18n::t("laser.ip_hint")).desired_width(120.0));
@@ -2621,19 +2631,19 @@ impl App {
                 .on_hover_text(i18n::t("laser.sd_upload_tip"));
         }
         let (state, color) = match (self.machine.conn(), self.machine.status()) {
-            (Conn::Disconnected, _) => (i18n::t("laser.state.disconnected"), Color32::GRAY),
-            (Conn::Connecting, _) => (i18n::t("laser.state.connecting"), Color32::from_rgb(200, 150, 0)),
-            (Conn::Rehandshaking, _) => (i18n::t("laser.state.rehandshaking"), Color32::from_rgb(200, 150, 0)),
-            (Conn::Connected, None) => (i18n::t("laser.state.connected"), Color32::from_rgb(0, 150, 0)),
+            (Conn::Disconnected, _) => (i18n::t("laser.state.disconnected"), ui.visuals().weak_text_color()),
+            (Conn::Connecting, _) => (i18n::t("laser.state.connecting"), uiutil::tone(ui.visuals(), Tone::Warning)),
+            (Conn::Rehandshaking, _) => (i18n::t("laser.state.rehandshaking"), uiutil::tone(ui.visuals(), Tone::Warning)),
+            (Conn::Connected, None) => (i18n::t("laser.state.connected"), uiutil::tone(ui.visuals(), Tone::Success)),
             (Conn::Connected, Some(s)) => {
                 let c = if s.state.starts_with("Alarm") {
-                    Color32::RED
+                    uiutil::tone(ui.visuals(), Tone::Error)
                 } else if s.state.starts_with("Run") || s.state.starts_with("Jog") {
-                    Color32::from_rgb(0, 120, 220)
+                    uiutil::tone(ui.visuals(), Tone::Info)
                 } else if s.state.starts_with("Hold") {
-                    Color32::from_rgb(220, 140, 0)
+                    uiutil::tone(ui.visuals(), Tone::Warning)
                 } else {
-                    Color32::from_rgb(0, 150, 0)
+                    uiutil::tone(ui.visuals(), Tone::Success)
                 };
                 (s.state.clone(), c)
             }
@@ -2651,18 +2661,18 @@ impl App {
         let generating = self.job_gen.is_some();
         let can_start = self.machine.can_start_job();
         ui.horizontal(|ui| {
-            if ui.add_enabled(ok && !busy, egui::Button::new(i18n::t("laser.home"))).clicked() {
+            if ui.add_enabled(ok && !busy, IconButton::new(Icon::Home, i18n::t("laser.home"))).clicked() {
                 self.send("$H");
             }
-            if ui.add_enabled(ok && !busy, egui::Button::new(i18n::t("laser.unlock"))).clicked() {
+            if ui.add_enabled(ok && !busy, IconButton::new(Icon::Unlock, i18n::t("laser.unlock"))).clicked() {
                 self.send("$X");
             }
-            if ui.add_enabled(can_start && !generating, egui::Button::new(i18n::t("laser.frame"))).on_hover_text(i18n::t("laser.frame_tip")).clicked() {
+            if ui.add_enabled(can_start && !generating, IconButton::new(Icon::Frame, i18n::t("laser.frame"))).on_hover_text(i18n::t("laser.frame_tip")).clicked() {
                 self.prepare_motion(MotionAction::Frame);
             }
         });
         ui.horizontal(|ui| {
-            let start = egui::Button::new(RichText::new(i18n::t("laser.start")).strong()).fill(Color32::from_rgb(40, 140, 60));
+            let start = IconButton::new(Icon::Play, i18n::t("laser.start")).solid(uiutil::GO_FILL, Color32::WHITE);
             let r = ui.add_enabled(can_start && !generating, start);
             let r = if generating { r.on_disabled_hover_text(i18n::t("laser.generating")) } else { r };
             if r.clicked() {
@@ -2670,13 +2680,13 @@ impl App {
             }
             let held = self.machine.is_held();
             if held {
-                if ui.add_enabled(ok, egui::Button::new(i18n::t("laser.resume"))).clicked() {
+                if ui.add_enabled(ok, IconButton::new(Icon::Play, i18n::t("laser.resume"))).clicked() {
                     let _ = self.dev.send(DevCmd::Realtime(b'~'));
                 }
-            } else if ui.add_enabled(ok, egui::Button::new(i18n::t("laser.pause"))).clicked() {
+            } else if ui.add_enabled(ok, IconButton::new(Icon::Pause, i18n::t("laser.pause"))).clicked() {
                 let _ = self.dev.send(DevCmd::Realtime(b'!'));
             }
-            let stop = egui::Button::new(RichText::new(i18n::t("laser.stop")).strong().color(Color32::WHITE)).fill(Color32::from_rgb(190, 30, 30));
+            let stop = IconButton::new(Icon::Stop, i18n::t("laser.stop")).solid(uiutil::STOP_FILL, Color32::WHITE);
             if ui.add_enabled(ok, stop).clicked() {
                 self.cancel_frame_preflight();
                 let _ = self.dev.send(DevCmd::Stop);
@@ -2806,20 +2816,32 @@ impl App {
         let mo = self.settings.machine_origin;
         ui.add_enabled_ui(ok, |ui| {
             egui::Grid::new("jog").show(ui, |ui| {
-                let b = |ui: &mut egui::Ui, t: &str| ui.add_sized([44.0, 36.0], egui::Button::new(t)).clicked();
-                if b(ui, "↖") { jog = Some(mo.jog_vector(-step, step)); }
-                if b(ui, "↑") { jog = Some(mo.jog_vector(0.0, step)); }
-                if b(ui, "↗") { jog = Some(mo.jog_vector(step, step)); }
+                let b = |ui: &mut egui::Ui, angle: i16| {
+                    let name = match angle {
+                        0 => "move.jog_right",
+                        45 => "move.jog_up_right",
+                        90 => "move.jog_up",
+                        135 => "move.jog_up_left",
+                        180 => "move.jog_left",
+                        225 => "move.jog_down_left",
+                        270 => "move.jog_down",
+                        _ => "move.jog_down_right",
+                    };
+                    ui.add_sized([44.0, 36.0], IconButton::icon(Icon::Arrow(angle), i18n::t(name))).clicked()
+                };
+                if b(ui, 135) { jog = Some(mo.jog_vector(-step, step)); }
+                if b(ui, 90) { jog = Some(mo.jog_vector(0.0, step)); }
+                if b(ui, 45) { jog = Some(mo.jog_vector(step, step)); }
                 ui.end_row();
-                if b(ui, "←") { jog = Some(mo.jog_vector(-step, 0.0)); }
-                if ui.add_sized([44.0, 36.0], egui::Button::new("⌂")).on_hover_text(i18n::t("move.go_origin_tip")).clicked() {
+                if b(ui, 180) { jog = Some(mo.jog_vector(-step, 0.0)); }
+                if ui.add_sized([44.0, 36.0], IconButton::icon(Icon::Home, i18n::t("move.go_origin_tip"))).on_hover_text(i18n::t("move.go_origin_tip")).clicked() {
                     self.send("G0 X0 Y0");
                 }
-                if b(ui, "→") { jog = Some(mo.jog_vector(step, 0.0)); }
+                if b(ui, 0) { jog = Some(mo.jog_vector(step, 0.0)); }
                 ui.end_row();
-                if b(ui, "↙") { jog = Some(mo.jog_vector(-step, -step)); }
-                if b(ui, "↓") { jog = Some(mo.jog_vector(0.0, -step)); }
-                if b(ui, "↘") { jog = Some(mo.jog_vector(step, -step)); }
+                if b(ui, 225) { jog = Some(mo.jog_vector(-step, -step)); }
+                if b(ui, 270) { jog = Some(mo.jog_vector(0.0, -step)); }
+                if b(ui, 315) { jog = Some(mo.jog_vector(step, -step)); }
                 ui.end_row();
             });
             if let Some((dx, dy)) = jog {
@@ -2872,7 +2894,7 @@ impl App {
             "move.pulse_tip",
             &[("s", &pulse::power_s(self.settings.pulse_power, self.settings.s_max).to_string()), ("ms", &self.settings.pulse_ms.to_string())],
         );
-        let btn = egui::Button::new(RichText::new(i18n::t("move.pulse")).strong());
+        let btn = IconButton::new(Icon::Pulse, i18n::t("move.pulse"));
         let r = ui.add_enabled(blocked.is_none(), btn).on_hover_text(tip);
         let r = match &blocked {
             Some(why) => r.on_disabled_hover_text(why),
@@ -2922,10 +2944,10 @@ impl App {
         egui::ScrollArea::vertical().id_salt("console_scroll").max_height(log_height).stick_to_bottom(true).auto_shrink([false, false]).show_rows(ui, row_h, self.log.len(), |ui, rows| {
             for (k, s) in self.log.iter().skip(rows.start).take(rows.len()) {
                 let (prefix, color) = match k {
-                    LogKind::Sent => ("> ", Color32::from_rgb(70, 110, 200)),
+                    LogKind::Sent => ("> ", uiutil::tone(ui.visuals(), Tone::Info)),
                     LogKind::Recv => ("", ui.visuals().text_color()),
-                    LogKind::Info => ("# ", Color32::from_rgb(0, 140, 70)),
-                    LogKind::Error => ("! ", Color32::from_rgb(210, 40, 40)),
+                    LogKind::Info => ("# ", uiutil::tone(ui.visuals(), Tone::Success)),
+                    LogKind::Error => ("! ", uiutil::tone(ui.visuals(), Tone::Error)),
                 };
                 let line = format!("{prefix}{s}");
                 ui.add(egui::Label::new(RichText::new(&line).monospace().color(color)).truncate()).on_hover_text(line);
@@ -2959,8 +2981,8 @@ impl App {
         ui.horizontal(|ui| {
             for c in PALETTE {
                 let (r, resp) = ui.allocate_exact_size(Vec2::new(22.0, 18.0), Sense::click());
-                ui.painter().rect_filled(r, 2.0, c32(c));
-                ui.painter().rect_stroke(r, 2.0, Stroke::new(1.0, Color32::GRAY), StrokeKind::Inside);
+                ui.painter().rect_filled(r, 3.0, c32(c));
+                ui.painter().rect_stroke(r, 3.0, Stroke::new(1.0, ui.visuals().widgets.noninteractive.bg_stroke.color), StrokeKind::Inside);
                 if resp.hovered() {
                     ui.painter().rect_stroke(r, 2.0, Stroke::new(2.0, ui.visuals().strong_text_color()), StrokeKind::Outside);
                 }
@@ -2979,7 +3001,8 @@ impl App {
             if let Some(p) = self.project.linked_file.clone() {
                 ui.separator();
                 let name = p.file_name().map(|f| f.to_string_lossy().into_owned()).unwrap_or_default();
-                ui.label(format!("🔗 {name}")).on_hover_text(i18n::tf("status.reloads", &[("path", &p.display().to_string())]));
+                icons::show(ui, Icon::Link);
+                ui.label(name).on_hover_text(i18n::tf("status.reloads", &[("path", &p.display().to_string())]));
                 if ui.small_button(i18n::t("status.unlink")).clicked() {
                     self.unlink();
                 }
@@ -2988,7 +3011,7 @@ impl App {
                 && t.elapsed().as_secs() < 8
             {
                 ui.separator();
-                ui.label(RichText::new(m).color(if *err { Color32::RED } else { ui.visuals().text_color() })).on_hover_text(m);
+                ui.label(RichText::new(m).color(if *err { uiutil::tone(ui.visuals(), Tone::Error) } else { ui.visuals().text_color() })).on_hover_text(m);
             }
         });
     }
@@ -3203,12 +3226,12 @@ impl App {
         let (y_dx, y_align) = if flip_x { (4.0, Align2::LEFT_CENTER) } else { (-4.0, Align2::RIGHT_CENTER) };
         let mut g = 0.0;
         while g <= bw + 1e-9 {
-            painter.text(on_bed(P::new(g, 0.0)) + Vec2::new(0.0, x_dy), x_align, format!("{g:.0}"), FontId::proportional(10.0), label_c);
+            painter.text(on_bed(P::new(g, 0.0)) + Vec2::new(0.0, x_dy), x_align, format!("{g:.0}"), FontId::proportional(11.0), label_c);
             g += 50.0;
         }
         let mut g = 50.0;
         while g <= bh + 1e-9 {
-            painter.text(on_bed(P::new(0.0, g)) + Vec2::new(y_dx, 0.0), y_align, format!("{g:.0}"), FontId::proportional(10.0), label_c);
+            painter.text(on_bed(P::new(0.0, g)) + Vec2::new(y_dx, 0.0), y_align, format!("{g:.0}"), FontId::proportional(11.0), label_c);
             g += 50.0;
         }
         painter.rect_stroke(bed, 0.0, Stroke::new(1.0, major), StrokeKind::Middle);
@@ -3570,7 +3593,7 @@ impl App {
         }
     }
 
-    fn history_window(&mut self, ctx: &egui::Context) {
+    fn history_window(&mut self, ctx: &egui::Context, below_menu: Rect) {
         let mut open = true;
         let mut copy: Option<String> = None;
         let mut reload = false;
@@ -3579,7 +3602,7 @@ impl App {
         let path = self.job_log_path.clone();
         let blocked = history_file::available_path(path.as_deref()).err();
         let h = &mut self.history;
-        egui::Window::new(i18n::t("dialog.job_history")).id(egui::Id::unique("job_history")).open(&mut open).default_width(760.0).show(ctx, |ui| {
+        egui::Window::new(i18n::t("dialog.job_history")).id(egui::Id::unique("job_history")).open(&mut open).default_width(760.0).default_height(280.0).constrain_to(below_menu).vscroll(true).show(ctx, |ui| {
             ui.horizontal(|ui| {
                 ui.label(i18n::t("history.filter"));
                 ui.text_edit_singleline(&mut h.filter);
@@ -3597,7 +3620,7 @@ impl App {
             });
             if h.confirm_clear {
                 ui.horizontal(|ui| {
-                    ui.colored_label(Color32::LIGHT_RED, i18n::t("history.confirm_clear"));
+                    ui.colored_label(uiutil::tone(ui.visuals(), Tone::Error), i18n::t("history.confirm_clear"));
                     if ui.button(i18n::t("history.delete")).clicked() {
                         clear = true;
                         h.confirm_clear = false;
@@ -3941,17 +3964,17 @@ impl App {
     fn windows(&mut self, ctx: &egui::Context, below_menu: Rect) {
         self.alignment_window(ctx, below_menu);
         if self.setup.is_some() {
-            self.setup_window(ctx);
+            self.setup_window(ctx, below_menu);
         }
         if self.show_test {
             self.test_window(ctx, below_menu);
         }
-        self.array_window(ctx);
-        self.fill_window(ctx);
+        self.array_window(ctx, below_menu);
+        self.fill_window(ctx, below_menu);
         if self.history.open {
-            self.history_window(ctx);
+            self.history_window(ctx, below_menu);
         }
-        match self.presets.windows(ctx) {
+        match self.presets.windows(ctx, below_menu) {
             Some(Notice::Info(m)) => self.info(m),
             Some(Notice::Error(m)) => self.error(m),
             None => {}
@@ -3966,10 +3989,7 @@ impl App {
             let can_probe = self.connected() && self.setup.is_none();
             machine_settings_window(below_menu).open(&mut open).show(ctx, |ui| {
                 if load_failed {
-                    ui.colored_label(
-                        Color32::from_rgb(220, 120, 0),
-                        i18n::t("settings.load_failed_banner"),
-                    );
+                    ui.colored_label(uiutil::tone(ui.visuals(), Tone::Warning), i18n::t("settings.load_failed_banner"));
                     ui.separator();
                 }
                 let s = &mut self.settings;
@@ -4033,13 +4053,13 @@ impl App {
                         for (i, t) in c.custom.iter_mut().enumerate() {
                             ui.horizontal(|ui| {
                                 ui.add(egui::TextEdit::singleline(t).desired_width(200.0));
-                                if ui.add_enabled(i > 0, egui::Button::new("⬆")).clicked() {
+                                if ui.add_enabled(i > 0, IconButton::icon(Icon::ChevronUp, i18n::t("settings.checklist.move_up"))).clicked() {
                                     swap = Some((i - 1, i));
                                 }
-                                if ui.add_enabled(i + 1 < n, egui::Button::new("⬇")).clicked() {
+                                if ui.add_enabled(i + 1 < n, IconButton::icon(Icon::ChevronDown, i18n::t("settings.checklist.move_down"))).clicked() {
                                     swap = Some((i, i + 1));
                                 }
-                                if ui.button("🗑").clicked() {
+                                if ui.add(IconButton::icon(Icon::Trash, i18n::t("toolbar.delete"))).clicked() {
                                     del = Some(i);
                                 }
                             });
@@ -4056,7 +4076,7 @@ impl App {
                     });
                 });
                 ui.horizontal(|ui| {
-                    if ui.button(i18n::t("dialog.save")).clicked() {
+                    if ui.add(uiutil::primary_button(i18n::t("dialog.save"), BLUE)).clicked() {
                         save_clicked = true;
                         self.fitted = false;
                         self.invalidate_preview();
@@ -4113,7 +4133,7 @@ impl App {
                 let lines_s = p.stats.lines.to_string();
                 ui.label(i18n::tf("dialog.start_job.gcode_lines", &[("count", &lines_s)]));
                 for w in &p.warnings {
-                    ui.label(RichText::new(format!("⚠ {w}")).color(Color32::from_rgb(220, 120, 0)));
+                    ui.label(RichText::new(format!("▲ {w}")).color(uiutil::tone(ui.visuals(), Tone::Warning)));
                 }
                 if !p.checklist.is_empty() {
                     ui.separator();
@@ -4130,7 +4150,7 @@ impl App {
                 }
                 let ready = can_start && Checklist::can_start(&p.checklist, &p.ticks);
                 ui.horizontal(|ui| {
-                    let start = ui.add_enabled(ready, egui::Button::new(RichText::new(i18n::t("laser.start")).strong()));
+                    let start = ui.add_enabled(ready, uiutil::primary_button(i18n::t("laser.start"), uiutil::GO_FILL));
                     let start = if can_start { start } else { start.on_disabled_hover_text(i18n::t("dialog.start_job.wait_idle")) };
                     if start.clicked() {
                         action = Some(true);
@@ -4175,7 +4195,7 @@ impl App {
                     ui.heading(i18n::t("dialog.unsaved.heading"));
                     ui.label(i18n::t("dialog.unsaved.prompt"));
                     ui.horizontal(|ui| {
-                        save = ui.button(i18n::t("dialog.save")).clicked();
+                        save = ui.add(uiutil::primary_button(i18n::t("dialog.save"), BLUE)).clicked();
                         discard = ui.button(i18n::t("dialog.discard")).clicked();
                         cancel = ui.button(i18n::t("dialog.cancel")).clicked();
                     });
@@ -4367,6 +4387,23 @@ fn layer_selection_controls(ui: &mut egui::Ui, has_selection: bool) -> bool {
     .inner
 }
 
+/// Bring a control of this scroll area into view when keyboard focus moves to it.
+/// `Response::gained_focus` misses Shift+Tab, so the focused id is compared instead.
+fn scroll_to_new_focus(ui: &mut egui::Ui) {
+    let key = ui.scope_id().with("focus");
+    let focused = ui.memory(|m| m.focused());
+    if ui.data(|d| d.get_temp::<Option<egui::Id>>(key)) == Some(focused) {
+        return;
+    }
+    ui.data_mut(|d| d.insert_temp(key, focused));
+    if let Some(response) = focused.and_then(|id| ui.ctx().read_response(id))
+        && response.layer_id == ui.layer_id()
+        && ui.min_rect().y_range().contains(response.rect.center().y)
+    {
+        ui.scroll_to_rect(response.rect, None);
+    }
+}
+
 fn machine_settings_window(below_menu: Rect) -> egui::Window<'static> {
     egui::Window::new(i18n::t("dialog.machine_settings"))
         .id(egui::Id::unique("machine_settings"))
@@ -4463,11 +4500,14 @@ impl eframe::App for App {
                     ui.selectable_value(&mut self.tab, Tab::Console, i18n::t("tab.console"));
                 });
                 ui.separator();
-                match self.tab {
-                    Tab::Laser => self.laser_tab(ui),
-                    Tab::Move => self.move_tab(ui),
-                    Tab::Console => self.console_tab(ui, (panel_h * 0.5).clamp(160.0, 420.0)),
-                }
+                ui.scope(|ui| {
+                    uiutil::fade_on_change(ui, "side_tab", self.tab);
+                    match self.tab {
+                        Tab::Laser => self.laser_tab(ui),
+                        Tab::Move => self.move_tab(ui),
+                        Tab::Console => self.console_tab(ui, (panel_h * 0.5).clamp(160.0, 420.0)),
+                    }
+                });
             });
         });
         egui::CentralPanel::no_frame().show(ui, |ui| {
@@ -4521,6 +4561,136 @@ mod tests {
             dev,
             events,
         )
+    }
+
+    #[test]
+    fn dialogs_stay_below_the_menu() {
+        let mut app = headless_app();
+        app.arrange.show_array = true;
+        app.fill.show = true;
+        app.open_history();
+        app.presets.open_manager();
+        let ctx = egui::Context::default();
+        uiutil::apply_brand_theme(&ctx);
+        let screen = Rect::from_min_size(Pos2::ZERO, egui::vec2(1000.0, 600.0));
+        let below_menu = Rect::from_min_max(Pos2::new(0.0, 80.0), screen.max);
+        for _ in 0..3 {
+            let input = egui::RawInput { screen_rect: Some(screen), ..Default::default() };
+            let mut out = ctx.run_ui(input, |ui| app.windows(ui.ctx(), below_menu));
+            out.textures_delta.clear();
+        }
+        for id in ["arrange_array", "job_history", "material_presets"] {
+            let rect = ctx.memory(|m| m.area_rect(egui::Id::unique(id))).unwrap_or_else(|| panic!("{id} not shown"));
+            assert!(below_menu.expand(1.0).contains_rect(rect), "{id}: {rect:?}");
+        }
+    }
+
+    #[test]
+    fn machine_setup_buttons_are_reachable_on_short_windows() {
+        let mut app = headless_app();
+        app.open_setup(true);
+        let ctx = egui::Context::default();
+        uiutil::apply_brand_theme(&ctx);
+        let screen = Rect::from_min_size(Pos2::ZERO, egui::vec2(800.0, 300.0));
+        let below_menu = Rect::from_min_max(Pos2::new(0.0, 80.0), screen.max);
+        let mut frame = |events| {
+            let input = egui::RawInput { screen_rect: Some(screen), events, ..Default::default() };
+            let mut out = ctx.run_ui(input, |ui| app.setup_window(ui.ctx(), below_menu));
+            out.textures_delta.clear();
+            out
+        };
+        for _ in 0..3 {
+            frame(Vec::new());
+        }
+        let centre = ctx.memory(|m| m.area_rect(egui::Id::unique("machine_setup"))).unwrap().center();
+        frame(vec![egui::Event::PointerMoved(centre)]);
+        for _ in 0..20 {
+            frame(vec![egui::Event::MouseWheel {
+                unit: egui::MouseWheelUnit::Point,
+                delta: egui::vec2(0.0, -200.0),
+                phase: egui::TouchPhase::Move,
+                source: egui::MouseWheelSource::Wheel,
+                modifiers: egui::Modifiers::NONE,
+            }]);
+        }
+        let out = frame(Vec::new());
+        let skip = out
+            .shapes
+            .iter()
+            .find_map(|c| match &c.shape {
+                Shape::Text(t) if t.galley.text() == "Skip" => Some((c.clip_rect, t.visual_bounding_rect())),
+                _ => None,
+            })
+            .expect("Skip button drawn");
+        assert!(below_menu.contains_rect(skip.1) && skip.0.contains_rect(skip.1), "{skip:?}");
+    }
+
+    #[test]
+    fn toolbar_scrolls_to_its_last_button_on_narrow_windows() {
+        let mut app = headless_app();
+        let ctx = egui::Context::default();
+        uiutil::apply_brand_theme(&ctx);
+        let screen = Rect::from_min_size(Pos2::ZERO, egui::vec2(500.0, 400.0));
+        let mut frame = |events| {
+            let input = egui::RawInput { screen_rect: Some(screen), events, ..Default::default() };
+            let mut out = ctx.run_ui(input, |ui| app.toolbar(ui));
+            out.textures_delta.clear();
+            out
+        };
+        let about = |out: &egui::FullOutput| {
+            out.shapes.iter().any(|c| matches!(&c.shape, Shape::Text(t)
+                if t.galley.text() == "About" && c.clip_rect.contains_rect(t.visual_bounding_rect())))
+        };
+        assert!(!about(&frame(Vec::new())));
+        frame(vec![egui::Event::PointerMoved(Pos2::new(250.0, 10.0))]);
+        for _ in 0..20 {
+            frame(vec![egui::Event::MouseWheel {
+                unit: egui::MouseWheelUnit::Point,
+                delta: egui::vec2(-200.0, 0.0),
+                phase: egui::TouchPhase::Move,
+                source: egui::MouseWheelSource::Wheel,
+                modifiers: egui::Modifiers::NONE,
+            }]);
+        }
+        assert!(about(&frame(Vec::new())));
+    }
+
+    #[test]
+    fn tabbing_across_a_narrow_toolbar_keeps_focus_in_view() {
+        let mut app = headless_app();
+        app.settings.snap_grid = true;
+        let ctx = egui::Context::default();
+        uiutil::apply_brand_theme(&ctx);
+        let screen = Rect::from_min_size(Pos2::ZERO, egui::vec2(500.0, 400.0));
+        let mut time = 0.0;
+        let mut frame = |events| {
+            time += 1.0;
+            let input = egui::RawInput { screen_rect: Some(screen), time: Some(time), events, ..Default::default() };
+            let mut out = ctx.run_ui(input, |ui| app.toolbar(ui));
+            out.textures_delta.clear();
+        };
+        frame(Vec::new());
+        let mut furthest: f32 = 0.0;
+        // forward past the wrap-around, then backward
+        for step in 0..45 {
+            frame(vec![egui::Event::Key {
+                key: Key::Tab,
+                physical_key: None,
+                pressed: true,
+                repeat: false,
+                modifiers: if step < 22 { egui::Modifiers::NONE } else { egui::Modifiers::SHIFT },
+            }]);
+            for _ in 0..6 {
+                frame(Vec::new());
+            }
+            let id = ctx.memory(|m| m.focused()).expect("a focused control");
+            let rect = ctx.read_response(id).expect("focused control drawn").rect;
+            if rect.center().y < 22.0 {
+                assert!(screen.x_range().contains(rect.left()) && screen.x_range().contains(rect.right()), "step {step}: {rect:?}");
+                furthest = furthest.max(rect.right());
+            }
+        }
+        assert!(furthest > 400.0);
     }
 
     #[test]
@@ -4578,7 +4748,7 @@ mod tests {
             events,
             ..Default::default()
         };
-        ctx.run_pass(input, |ctx| app.history_window(ctx))
+        ctx.run_pass(input, |ctx| app.history_window(ctx, ctx.content_rect()))
     }
 
     fn history_text(output: &egui::FullOutput) -> impl Iterator<Item = &egui::epaint::TextShape> {
@@ -5599,7 +5769,7 @@ mod tests {
     }
 
     fn frame_menu_item(output: &egui::FullOutput) -> Option<Pos2> {
-        history_text(output).find(|text| text.galley.text() == "⬚ Frame selected")
+        history_text(output).find(|text| text.galley.text() == "Frame selected")
             .map(|text| text.visual_bounding_rect().center())
     }
 
