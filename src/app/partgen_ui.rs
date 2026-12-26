@@ -130,13 +130,21 @@ impl App {
         self.error(i18n::tf("partgen.failed", &[("error", &i18n::core(&format!("{error:#}")))]));
     }
 
-    fn save_part_svg(&mut self) {
+    fn part_svg_project(&self, bed: (f64, f64)) -> anyhow::Result<Project> {
         let mut project = Project::default();
+        partgen::add_part(&mut project, &self.partgen.params, bed, self.settings.curve_tolerance, self.partgen.auto_place)?;
+        Ok(project)
+    }
+
+    fn save_part_svg(&mut self) {
         let bed = self.bed();
-        if let Err(e) = partgen::generate(&mut project, &self.partgen.params, bed, self.settings.curve_tolerance) {
-            self.partgen_error(&e);
-            return;
-        }
+        let project = match self.part_svg_project(bed) {
+            Ok(project) => project,
+            Err(e) => {
+                self.partgen_error(&e);
+                return;
+            }
+        };
         let name = format!("part-{}.svg", self.partgen.params.kind.slug());
         let Some(mut path) = self.save_file(|d| d.add_filter("SVG", &["svg"]).set_file_name(name)) else { return };
         if path.extension().is_none() {
@@ -286,6 +294,23 @@ mod tests {
         assert!(app.is_dirty());
         assert_eq!(app.undo.len(), 1);
         assert!(app.undo[0].0.objects.is_empty());
+    }
+
+    #[test]
+    fn partgen_svg_export_uses_auto_place_for_an_out_of_bed_origin() {
+        let mut app = headless_app();
+        let bed = app.bed();
+        app.partgen.params = PartParams::defaults(PartKind::KerfGauge);
+        app.partgen.params.set_origin(rigelcut::geom::P::new(bed.0, 0.0));
+        app.partgen.auto_place = false;
+        assert!(app.part_svg_project(bed).is_err());
+
+        app.partgen.auto_place = true;
+        let project = app.part_svg_project(bed).unwrap();
+        let bbox = project.bbox_of(project.objects.iter().map(|o| &o.id));
+        assert!(!bbox.is_empty());
+        assert!((bbox.max.x - (bed.0 - 2.5)).abs() < 1e-9);
+        assert!(app.project.objects.is_empty());
     }
 
     #[test]
