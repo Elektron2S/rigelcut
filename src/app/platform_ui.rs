@@ -20,6 +20,7 @@ struct Ownership {
 struct ActiveModel {
     owner: Ownership,
     metadata: Metadata,
+    import_notice: Option<String>,
 }
 
 #[derive(Debug)]
@@ -486,6 +487,14 @@ impl App {
     fn platform_update_form(&mut self, ui: &mut egui::Ui) {
         ui.heading(i18n::t("platform.update_menu"));
         ui.label(i18n::t("platform.update_help"));
+        if let Some(notice) = self
+            .platform
+            .active
+            .as_ref()
+            .and_then(|active| active.import_notice.as_deref())
+        {
+            ui.colored_label(ui.visuals().warn_fg_color, i18n::core(notice));
+        }
         if self.platform.updated {
             ui.label(i18n::t("platform.updated"));
         }
@@ -601,16 +610,20 @@ impl App {
     pub(super) fn install_online_model(&mut self, download: DownloadedModel) {
         let path = download.file.path();
         let result = match download.source.extension() {
-            Ok("rcut") => Project::load(path),
+            Ok("rcut") => Project::load(path).map(|project| (project, None)),
             Ok(ext) => {
                 let mut project = Project::default();
                 let tolerance = self.settings.curve_tolerance;
                 let result = if ext == "svg" {
-                    import::import_downloaded_svg(&mut project, path, tolerance).map(|(_, _)| ())
+                    import::import_downloaded_svg(&mut project, path, tolerance)
+                        .map(|(_, report)| report.notice())
                 } else {
-                    dxf::import_dxf(&mut project, path, tolerance).map(|(_, _)| ())
+                    dxf::import_dxf(&mut project, path, tolerance).map(|(_, report)| {
+                        let summary = report.summary();
+                        (!summary.is_empty()).then_some(summary)
+                    })
                 };
-                result.map(|()| project)
+                result.map(|notice| (project, notice))
             }
             Err(_) => {
                 self.platform.error = Some(Error::UnsupportedFile);
@@ -618,18 +631,24 @@ impl App {
             }
         };
         match result {
-            Ok(project) => {
+            Ok((project, import_notice)) => {
                 self.install_project(project, None);
                 self.mark_clean();
-                self.platform.active = download.owner.map(|owner| ActiveModel {
-                    owner,
-                    metadata: download.model.metadata.clone(),
-                });
-                self.platform.open = false;
-                self.info(i18n::tf(
+                let mut message = i18n::tf(
                     "platform.opened",
                     &[("title", &download.model.metadata.title)],
-                ));
+                );
+                if let Some(notice) = &import_notice {
+                    message.push(' ');
+                    message.push_str(&i18n::core(notice));
+                }
+                self.platform.active = download.owner.map(|owner| ActiveModel {
+                    owner,
+                    metadata: download.model.metadata,
+                    import_notice,
+                });
+                self.platform.open = false;
+                self.info(message);
             }
             Err(error) => self.error(i18n::tf(
                 "msg.open_failed",
@@ -757,5 +776,36 @@ pub(in crate::app) mod tests {
             "box.rcut"
         );
         assert!(app.last_error.is_some());
+    }
+
+    #[test]
+    fn skipped_online_artwork_warns_on_open_and_remains_visible_for_update() {
+        let svg = br##"<svg xmlns="http://www.w3.org/2000/svg" width="10" height="10">
+            <defs><mask id="hide"><rect width="10" height="10" fill="black"/></mask></defs>
+            <rect width="5" height="5" mask="url(#hide)"/><rect width="3" height="3"/>
+            </svg>"##;
+        let dxf = b"0\nSECTION\n2\nENTITIES\n0\nHATCH\n8\n0\n0\nLINE\n8\n0\n10\n0\n20\n0\n11\n3\n21\n4\n0\nENDSEC\n0\nEOF\n";
+        for (extension, contents, expected) in [
+            (
+                "svg",
+                svg.as_slice(),
+                "SVG masks are unsupported; masked artwork was skipped",
+            ),
+            ("dxf", dxf.as_slice(), "skipped 1 HATCH"),
+        ] {
+            let mut app = headless_app();
+            app.install_online_model(download(extension, contents));
+            let active = app.platform.active.as_ref().unwrap();
+            let notice = active.import_notice.as_deref().unwrap();
+            assert!(notice.contains(expected), "{notice}");
+            assert!(
+                app.message
+                    .as_ref()
+                    .unwrap()
+                    .0
+                    .contains(&i18n::core(notice))
+            );
+            assert_eq!(app.project.objects.len(), 1);
+        }
     }
 }
