@@ -43,6 +43,7 @@ mod history_file;
 mod lang_ui;
 mod layers_ui;
 mod partgen_ui;
+mod platform_ui;
 mod playback_ui;
 mod preview_raster;
 mod probe_ui;
@@ -286,6 +287,7 @@ enum PendingUnsaved {
     New,
     OpenFile(PathBuf),
     OpenDownloaded(DownloadedFile),
+    OpenOnline(Box<platform_ui::DownloadedModel>),
     Quit,
 }
 
@@ -388,6 +390,7 @@ pub struct App {
     wifi_hostname: String,
     ipc: Option<Receiver<ipc::Msg>>,
     remote_open: Option<Receiver<Result<DownloadedFile, DownloadError>>>,
+    platform: platform_ui::PlatformUi,
     remote_open_queue: VecDeque<DownloadUrl>,
     link_seen: Option<LinkedFileStamp>,
     link_pending: Option<(LinkedFileStamp, Instant)>,
@@ -578,6 +581,7 @@ impl App {
             wifi_hostname: "laser-controller".into(),
             ipc: None,
             remote_open: None,
+            platform: platform_ui::PlatformUi::default(),
             remote_open_queue: VecDeque::new(),
             link_seen: None,
             link_pending: None,
@@ -785,6 +789,7 @@ impl App {
             PendingUnsaved::New => {
                 self.checkpoint();
                 self.project = Project::default();
+                self.platform.reset_document();
                 self.layer_settings_scope += 1;
                 self.sel.clear();
                 self.project_path = None;
@@ -794,6 +799,7 @@ impl App {
             }
             PendingUnsaved::OpenFile(path) => self.open_project_now(path),
             PendingUnsaved::OpenDownloaded(file) => self.load_project(file.path().to_path_buf(), false),
+            PendingUnsaved::OpenOnline(download) => self.install_online_model(*download),
             PendingUnsaved::Quit => {
                 self.allow_close = true;
                 ctx.send_viewport_cmd(egui::ViewportCommand::Close);
@@ -846,38 +852,36 @@ impl App {
 
     fn load_project(&mut self, path: PathBuf, local: bool) {
         match Project::load(&path) {
-            Ok(mut p) => {
-                if !local {
-                    p.linked_file = None;
-                    p.linked_file_stamp = None;
-                    p.linked_source_ids.clear();
-                    for object in &mut p.objects {
-                        object.link_base = None;
-                    }
-                }
-                self.project = p;
-                self.layer_settings_scope += 1;
-                self.undo.clear();
-                self.redo.clear();
-                self.layer_edit_coalesce = None;
-                self.sel.clear();
-                self.project_path = if local {
-                    self.note_file(&path, false);
-                    Some(path)
-                } else {
-                    None
-                };
-                self.link_seen = self
-                    .project
-                    .linked_file_stamp
-                    .or_else(|| self.project.linked_file.as_deref().and_then(file_key));
-                self.link_pending = None;
-                self.changed();
-                if local {
-                    self.mark_clean();
-                }
-            }
+            Ok(project) => self.install_project(project, local.then_some(path)),
             Err(e) => self.error(i18n::tf("msg.open_failed", &[("error", &format!("{e:#}"))])),
+        }
+    }
+
+    fn install_project(&mut self, mut project: Project, path: Option<PathBuf>) {
+        if let Some(path) = &path {
+            self.note_file(path, false);
+        } else {
+            project.linked_file = None;
+            project.linked_file_stamp = None;
+            project.linked_source_ids.clear();
+            for object in &mut project.objects {
+                object.link_base = None;
+            }
+        }
+        self.platform.reset_document();
+        self.project = project;
+        self.layer_settings_scope += 1;
+        self.undo.clear();
+        self.redo.clear();
+        self.layer_edit_coalesce = None;
+        self.sel.clear();
+        self.project_path = path;
+        self.link_seen = self.project.linked_file_stamp
+            .or_else(|| self.project.linked_file.as_deref().and_then(file_key));
+        self.link_pending = None;
+        self.changed();
+        if self.project_path.is_some() {
+            self.mark_clean();
         }
     }
 
@@ -2367,6 +2371,7 @@ impl App {
                 if ui.button(i18n::t("menu.file.save_as")).clicked() {
                     self.save_project(true);
                 }
+                self.platform_file_menu(ui);
                 if ui.add_enabled(self.job_gen.is_none(), egui::Button::new(i18n::t("menu.file.save_gcode"))).clicked() {
                     self.save_gcode();
                 }
@@ -2523,6 +2528,9 @@ impl App {
                 }
             });
             ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                if ui.small_button(i18n::t("platform.short")).on_hover_text(i18n::t("platform.title")).clicked() {
+                    self.platform.open_browser(ui.ctx());
+                }
                 if self.settings.minimal_chrome {
                     if ui
                         .button(i18n::t("chrome.exit_focus"))
@@ -4016,6 +4024,7 @@ impl App {
             Ok(added) => {
                 if let Some(project) = replacement {
                     self.project = project;
+                    self.platform.reset_document();
                     self.layer_settings_scope += 1;
                     self.project_path = None;
                     self.link_seen = None;
@@ -4448,6 +4457,7 @@ impl App {
     }
 
     fn windows(&mut self, ctx: &egui::Context, below_menu: Rect) {
+        self.platform_window(ctx, below_menu);
         self.alignment_window(ctx, below_menu);
         self.wizard_window(ctx, below_menu);
         if self.setup.is_some() {
@@ -4968,6 +4978,7 @@ impl eframe::App for App {
         }
         self.handle_close_request(ctx, ctx.input(|i| i.viewport().close_requested()));
         self.poll_remote_open();
+        self.poll_platform(ctx);
         self.about.finish_download(self.machine.is_busy());
     }
 

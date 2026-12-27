@@ -208,6 +208,7 @@ impl App {
         let project = cut.project(self.bed())?;
         self.checkpoint();
         self.project = project;
+        self.platform.reset_document();
         self.project_path = None;
         self.link_seen = None;
         self.link_pending = None;
@@ -445,8 +446,18 @@ fn test_is_current(cut: TestCut, loaded: Option<(u64, TestCut)>, permits_motion:
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::app::platform_ui::tests::{attach_owned_platform_model, has_platform_model};
+    use crate::app::tests::headless_app;
     use crate::device::LogKind;
     use crate::materials::MaterialStore;
+
+    #[test]
+    fn loading_wizard_cut_detaches_the_online_model() {
+        let mut app = headless_app();
+        attach_owned_platform_model(&mut app);
+        assert!(app.load_wizard_cut(TestCut::default()).is_some());
+        assert!(!has_platform_model(&app));
+    }
 
     #[test]
     fn applying_setup_only_loads_the_test_into_an_empty_project() {

@@ -20,6 +20,8 @@ pub mod materials;
 pub mod model;
 pub mod nest;
 pub mod partgen;
+#[cfg(feature = "desktop")]
+pub mod platform;
 pub mod preflight;
 pub mod preview_png;
 pub mod pulse;

@@ -104,6 +104,7 @@ impl App {
             Ok(added) => {
                 if let Some(project) = replacement {
                     self.project = project;
+                    self.platform.reset_document();
                     self.project_path = None;
                     self.link_seen = None;
                 }
@@ -260,6 +261,7 @@ fn fields(ui: &mut egui::Ui, state: &mut PartGenState) {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::app::platform_ui::tests::{attach_owned_platform_model, has_platform_model};
     use crate::app::tests::headless_app;
 
     #[test]
@@ -294,6 +296,20 @@ mod tests {
         assert!(app.is_dirty());
         assert_eq!(app.undo.len(), 1);
         assert!(app.undo[0].0.objects.is_empty());
+    }
+
+    #[test]
+    fn partgen_replacement_detaches_the_online_model_but_adding_does_not() {
+        for replace in [false, true] {
+            let mut app = headless_app();
+            attach_owned_platform_model(&mut app);
+            app.partgen.replace = replace;
+            app.partgen.params.kind = PartKind::KerfGauge;
+            app.add_part_to_design();
+
+            assert!(!app.project.objects.is_empty());
+            assert_eq!(has_platform_model(&app), !replace);
+        }
     }
 
     #[test]
