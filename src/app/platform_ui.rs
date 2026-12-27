@@ -673,7 +673,7 @@ fn error_message(error: Error) -> String {
 }
 
 #[cfg(test)]
-mod tests {
+pub(in crate::app) mod tests {
     use std::io::Write;
 
     use super::*;
@@ -703,6 +703,18 @@ mod tests {
                 filename: format!("box.{extension}"),
             }),
         }
+    }
+
+    pub(in crate::app) fn attach_owned_platform_model(app: &mut App) {
+        app.install_online_model(download(
+            "rcut",
+            &serde_json::to_vec(&Project::default()).unwrap(),
+        ));
+        assert!(has_platform_model(app));
+    }
+
+    pub(in crate::app) fn has_platform_model(app: &App) -> bool {
+        app.platform.active.is_some()
     }
 
     #[test]
