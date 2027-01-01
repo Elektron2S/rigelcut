@@ -73,6 +73,14 @@ pub struct Model {
     #[serde(default)]
     pub download_count: u64,
     #[serde(default)]
+    pub featured: bool,
+    #[serde(default, alias = "likes")]
+    pub like_count: u64,
+    #[serde(default)]
+    pub make_count: u64,
+    #[serde(default)]
+    pub detail_url: Option<String>,
+    #[serde(default)]
     pub files: Vec<ModelFile>,
 }
 
@@ -99,12 +107,32 @@ impl ModelFile {
     }
 }
 
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum Sort {
+    #[default]
+    Popular,
+    Newest,
+    Likes,
+}
+
+impl Sort {
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::Popular => "popular",
+            Self::Newest => "newest",
+            Self::Likes => "likes",
+        }
+    }
+}
+
 #[derive(Clone, Default)]
 pub struct Query {
     pub search: String,
     pub category: String,
     pub material: String,
     pub mine: bool,
+    pub featured: bool,
+    pub sort: Sort,
     pub page: u64,
 }
 
@@ -254,6 +282,10 @@ impl Client {
             if query.mine {
                 pairs.append_pair("mine", "1");
             }
+            if query.featured {
+                pairs.append_pair("featured", "1");
+            }
+            pairs.append_pair("sort", query.sort.as_str());
             pairs.append_pair("page", &page.to_string());
         }
         match read_json(self.get(url, true, false)?)? {
@@ -295,6 +327,26 @@ impl Client {
         Ok(file)
     }
 
+    pub fn publish(&mut self, metadata: &Metadata, project: &Project) -> Result<Model, Error> {
+        if self.user().is_none() {
+            return Err(Error::Http(401));
+        }
+        if metadata.title.trim().is_empty() {
+            return Err(Error::InvalidResponse);
+        }
+        let files = [Upload {
+            field: "files[]",
+            name: "project.rcut".into(),
+            mime: "application/json",
+            bytes: serialize_project(project)?,
+        }];
+        let (content_type, body) = multipart(metadata, &files)?;
+        let url = self.api(&["projects"]);
+        match read_json(self.send(url, false, &content_type, &body, true)?)? {
+            Detail::Wrapped { project } | Detail::Model(project) => Ok(project),
+        }
+    }
+
     pub fn update(
         &mut self,
         model: &Model,
@@ -327,17 +379,7 @@ impl Client {
             name = format!("project-{suffix}.rcut");
             suffix += 1;
         }
-        let mut project = project.clone();
-        project.linked_file = None;
-        project.linked_file_stamp = None;
-        project.linked_source_ids.clear();
-        for object in &mut project.objects {
-            object.link_base = None;
-        }
-        let bytes = serde_json::to_vec(&project).map_err(|_| Error::File)?;
-        if bytes.len() as u64 > FILE_LIMIT {
-            return Err(Error::TooLarge);
-        }
+        let bytes = serialize_project(project)?;
         let mut remaining = FILE_LIMIT - bytes.len() as u64;
         let mut files = vec![Upload {
             field: "files[]",
@@ -580,6 +622,21 @@ fn read_json<T: DeserializeOwned>(mut response: Response<ureq::Body>) -> Result<
     serde_json::from_slice(&bytes).map_err(|_| Error::InvalidResponse)
 }
 
+fn serialize_project(project: &Project) -> Result<Vec<u8>, Error> {
+    let mut project = project.clone();
+    project.linked_file = None;
+    project.linked_file_stamp = None;
+    project.linked_source_ids.clear();
+    for object in &mut project.objects {
+        object.link_base = None;
+    }
+    let bytes = serde_json::to_vec(&project).map_err(|_| Error::File)?;
+    if bytes.len() as u64 > FILE_LIMIT {
+        return Err(Error::TooLarge);
+    }
+    Ok(bytes)
+}
+
 struct Upload {
     field: &'static str,
     name: String,
@@ -759,6 +816,7 @@ mod tests {
             material: "plywood".into(),
             mine: true,
             page: 2,
+            ..Query::default()
         };
         assert_eq!(client.projects(&query).unwrap_err(), Error::Http(401));
         client.login("maker", "pw").unwrap();
@@ -778,7 +836,7 @@ mod tests {
         assert!(client.projects(&Query::default()).unwrap().items.is_empty());
         let requests = worker.join().unwrap();
         assert!(requests[1].head.starts_with(
-            "GET /api/v1/projects?q=laser+%26+box&category=boxes&material=plywood&mine=1&page=2 "
+            "GET /api/v1/projects?q=laser+%26+box&category=boxes&material=plywood&mine=1&sort=popular&page=2 "
         ));
         assert!(
             requests[2]
@@ -791,6 +849,112 @@ mod tests {
                 .to_ascii_lowercase()
                 .contains("authorization: bearer mock-token")
         );
+    }
+
+    #[test]
+    fn lists_featured_and_sorted_models_with_engagement_counts() {
+        let with_counts = MODEL.replacen(
+            '{',
+            r#"{"featured":true,"like_count":12,"make_count":5,"detail_url":"/models/laser-box","#,
+            1,
+        );
+        let with_likes = with_counts.replace("like_count", "likes");
+        let (base, worker) = server(vec![
+            ok(&format!("[{with_counts}]")),
+            ok(&format!("[{with_likes}]")),
+            ok(&format!("[{MODEL}]")),
+        ]);
+        let mut client = Client::load(Some(&base), None).unwrap();
+        for (sort, featured) in [
+            (Sort::Popular, true),
+            (Sort::Newest, true),
+            (Sort::Likes, false),
+        ] {
+            let page = client
+                .projects(&Query {
+                    featured,
+                    sort,
+                    ..Query::default()
+                })
+                .unwrap();
+            let model = &page.items[0];
+            assert_eq!(model.featured, featured);
+            assert_eq!(model.like_count, if featured { 12 } else { 0 });
+            assert_eq!(model.make_count, if featured { 5 } else { 0 });
+            assert_eq!(
+                model.detail_url.as_deref(),
+                featured.then_some("/models/laser-box")
+            );
+        }
+        let requests = worker.join().unwrap();
+        for (request, query) in requests.iter().zip([
+            "featured=1&sort=popular",
+            "featured=1&sort=newest",
+            "sort=likes",
+        ]) {
+            assert!(
+                request
+                    .head
+                    .starts_with(&format!("GET /api/v1/projects?{query}&page=1 "))
+            );
+        }
+    }
+
+    #[test]
+    fn publishes_current_project_and_requires_authentication_and_a_title() {
+        let wrapped = format!(r#"{{"project":{MODEL}}}"#);
+        let (base, worker) = server(vec![
+            ok(LOGIN),
+            (201, "", wrapped.into_bytes()),
+            (201, "", MODEL.as_bytes().to_vec()),
+            (401, "", vec![]),
+        ]);
+        let dir = tempfile::tempdir().unwrap();
+        let mut client = Client::load(Some(&base), Some(dir.path().join("session.json"))).unwrap();
+        let project = Project {
+            linked_file: Some(PathBuf::from("/private/local/art.svg")),
+            ..Project::default()
+        };
+        let mut metadata = Metadata {
+            title: "Box".into(),
+            ..Metadata::default()
+        };
+        assert_eq!(
+            client.publish(&metadata, &project).unwrap_err(),
+            Error::Http(401)
+        );
+        client.login("maker", "pw").unwrap();
+        assert_eq!(
+            client.publish(&metadata, &project).unwrap().slug,
+            "laser box"
+        );
+        assert_eq!(client.publish(&metadata, &project).unwrap().id, 7);
+        metadata.title = "  ".into();
+        assert_eq!(
+            client.publish(&metadata, &project).unwrap_err(),
+            Error::InvalidResponse
+        );
+        metadata.title = "Box".into();
+        assert_eq!(
+            client.publish(&metadata, &project).unwrap_err(),
+            Error::Http(401)
+        );
+        assert!(client.user().is_none());
+        let requests = worker.join().unwrap();
+        let request = &requests[1];
+        assert!(request.head.starts_with("POST /api/v1/projects "));
+        let head = request.head.to_ascii_lowercase();
+        assert!(head.contains("authorization: bearer mock-token"));
+        assert!(head.contains("content-type: multipart/form-data; boundary="));
+        let body = std::str::from_utf8(&request.body).unwrap();
+        assert!(body.contains("name=\"title\"\r\n\r\nBox\r\n"));
+        let (_, file) = body
+            .split_once("name=\"files[]\"; filename=\"project.rcut\"\r\nContent-Type: application/json\r\n\r\n")
+            .unwrap();
+        let (file, _) = file.split_once("\r\n").unwrap();
+        let uploaded: Project = serde_json::from_str(file).unwrap();
+        assert!(uploaded.linked_file.is_none());
+        assert!(!body.contains("/private/local/art.svg"));
     }
 
     #[test]

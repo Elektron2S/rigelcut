@@ -4,7 +4,10 @@ use std::sync::mpsc::{self, Receiver, TryRecvError};
 use std::thread;
 
 use eframe::egui;
-use rigelcut::platform::{self, Client, Error, Metadata, Model, ModelFile, Page, Query, Storage};
+use rigelcut::platform::{
+    self, Client, Error, Metadata, Model, ModelFile, Page, Query, Sort, Storage,
+};
+use url::Url;
 
 use super::{App, PendingUnsaved};
 use crate::{dxf, i18n, import, model::Project};
@@ -46,18 +49,33 @@ enum Event {
     Detail(Model),
     Download(Box<DownloadedModel>),
     Updated(Ownership, String, Metadata, u64),
+    Published(Model, Metadata, u64),
 }
 
 type Operation = Receiver<(Client, Result<Event, Error>)>;
 
+#[derive(Clone, Copy, Default, PartialEq, Eq)]
+enum View {
+    #[default]
+    Browse,
+    Update,
+    Publish,
+}
+
+struct Published {
+    url: Option<Url>,
+}
+
 #[derive(Default)]
 pub(super) struct PlatformUi {
     open: bool,
-    show_update: bool,
+    view: View,
     client: Option<Client>,
     pending: Option<Operation>,
     error: Option<Error>,
     updated: bool,
+    published: Option<Published>,
+    publishing_current_document: bool,
     server: String,
     username: String,
     password: String,
@@ -75,7 +93,11 @@ pub(super) struct PlatformUi {
 impl PlatformUi {
     pub(super) fn open_browser(&mut self, ctx: &egui::Context) {
         self.open = true;
-        self.show_update = false;
+        self.view = View::Browse;
+        self.connect(ctx);
+    }
+
+    fn connect(&mut self, ctx: &egui::Context) {
         if self.client.is_none() && self.pending.is_none() {
             match Client::open() {
                 Ok(client) => {
@@ -94,8 +116,10 @@ impl PlatformUi {
 
     pub(super) fn reset_document(&mut self) {
         self.active = None;
-        self.show_update = false;
+        self.view = View::Browse;
         self.updated = false;
+        self.published = None;
+        self.publishing_current_document = false;
     }
 
     fn signed_in(&self) -> bool {
@@ -254,18 +278,31 @@ impl PlatformUi {
 
     fn browser(&mut self, ui: &mut egui::Ui) {
         let signed_in = self.signed_in();
-        ui.horizontal(|ui| {
-            let all = ui.selectable_value(&mut self.query.mine, false, i18n::t("platform.all"));
-            let mine = ui
-                .add_enabled_ui(signed_in, |ui| {
-                    ui.selectable_value(&mut self.query.mine, true, i18n::t("platform.mine"))
-                })
-                .inner;
-            if all.changed() || mine.changed() {
-                self.query.page = 1;
-                self.search(ui.ctx(), self.query.clone());
-            }
+        let previous_tab = (self.query.featured, self.query.mine);
+        let previous_sort = self.query.sort;
+        ui.horizontal_wrapped(|ui| {
+            let mut tab = previous_tab;
+            ui.selectable_value(&mut tab, (false, false), i18n::t("platform.all"));
+            ui.selectable_value(&mut tab, (true, false), i18n::t("platform.featured"));
+            ui.add_enabled_ui(signed_in, |ui| {
+                ui.selectable_value(&mut tab, (false, true), i18n::t("platform.mine"));
+            });
+            (self.query.featured, self.query.mine) = tab;
+            egui::ComboBox::from_id_salt("platform_sort")
+                .selected_text(sort_label(self.query.sort))
+                .show_ui(ui, |ui| {
+                    for sort in [Sort::Popular, Sort::Newest, Sort::Likes] {
+                        ui.selectable_value(&mut self.query.sort, sort, sort_label(sort));
+                    }
+                });
         });
+        if previous_tab != (self.query.featured, self.query.mine)
+            || previous_sort != self.query.sort
+        {
+            self.query.page = 1;
+            self.search(ui.ctx(), self.query.clone());
+            return;
+        }
         ui.horizontal_wrapped(|ui| {
             let mut enter = false;
             for (value, hint) in [
@@ -291,6 +328,7 @@ impl PlatformUi {
             ui.separator();
             ui.heading(&model.metadata.title);
             ui.label(i18n::tf("platform.by", &[("username", &model.username)]));
+            model_engagement(ui, model);
             if let Some(description) = &model.metadata.description {
                 ui.label(description);
             }
@@ -367,6 +405,7 @@ impl PlatformUi {
                                 slug = Some(model.slug.clone());
                             }
                             ui.label(i18n::tf("platform.by", &[("username", &model.username)]));
+                            model_engagement(ui, model);
                             ui.label(i18n::tf(
                                 "platform.downloads",
                                 &[("count", &model.download_count.to_string())],
@@ -417,15 +456,47 @@ impl PlatformUi {
     }
 }
 
+fn sort_label(sort: Sort) -> String {
+    i18n::t(match sort {
+        Sort::Popular => "platform.sort_popular",
+        Sort::Newest => "platform.sort_newest",
+        Sort::Likes => "platform.sort_likes",
+    })
+}
+
+fn model_engagement(ui: &mut egui::Ui, model: &Model) {
+    ui.horizontal_wrapped(|ui| {
+        if model.featured {
+            ui.strong(i18n::t("platform.featured"));
+        }
+        for (key, count) in [
+            ("platform.likes", model.like_count),
+            ("platform.makes", model.make_count),
+        ] {
+            ui.label(i18n::tf(key, &[("count", &count.to_string())]));
+        }
+    });
+}
+
 impl App {
     pub(super) fn platform_file_menu(&mut self, ui: &mut egui::Ui) {
         if ui.button(i18n::t("platform.title")).clicked() {
             self.platform.open_browser(ui.ctx());
             ui.close();
         }
+        if ui
+            .add_enabled(
+                self.platform.pending.is_none(),
+                egui::Button::new(i18n::t("platform.publish_menu")),
+            )
+            .clicked()
+        {
+            self.open_platform_publish(ui.ctx());
+            ui.close();
+        }
         if self.platform.can_update() && ui.button(i18n::t("platform.update_menu")).clicked() {
             self.platform.open = true;
-            self.platform.show_update = true;
+            self.platform.view = View::Update;
             self.platform.updated = false;
             self.platform.error = None;
             if let Some(active) = &self.platform.active {
@@ -451,6 +522,14 @@ impl App {
                 if let Some(error) = self.platform.error {
                     ui.colored_label(ui.visuals().error_fg_color, error_message(error));
                 }
+                if let Some(published) = &self.platform.published {
+                    ui.horizontal_wrapped(|ui| {
+                        ui.strong(i18n::t("platform.published"));
+                        if let Some(url) = &published.url {
+                            ui.hyperlink_to(i18n::t("platform.view_published"), url.as_str());
+                        }
+                    });
+                }
                 if self.platform.pending.is_some() {
                     ui.horizontal(|ui| {
                         ui.spinner();
@@ -460,7 +539,7 @@ impl App {
                 }
                 if self.platform.client.is_none() {
                     if ui.button(i18n::t("platform.refresh")).clicked() {
-                        self.platform.open_browser(ctx);
+                        self.platform.connect(ctx);
                     }
                     return;
                 }
@@ -469,13 +548,25 @@ impl App {
                     return;
                 }
                 ui.separator();
-                if self.platform.show_update && self.platform.can_update() {
-                    if ui.button(i18n::t("platform.all")).clicked() {
-                        self.platform.show_update = false;
+                let signed_in = self.platform.signed_in();
+                if self.platform.view != View::Publish
+                    && signed_in
+                    && ui.button(i18n::t("platform.publish")).clicked()
+                {
+                    self.open_platform_publish(ctx);
+                }
+                if self.platform.view != View::Browse
+                    && ui.button(i18n::t("platform.all")).clicked()
+                {
+                    self.platform.view = View::Browse;
+                }
+                match self.platform.view {
+                    View::Update if self.platform.can_update() => self.platform_update_form(ui),
+                    View::Publish if signed_in => self.platform_publish_form(ui),
+                    View::Publish => {
+                        ui.label(i18n::t("platform.error_auth"));
                     }
-                    self.platform_update_form(ui);
-                } else {
-                    self.platform.browser(ui);
+                    _ => self.platform.browser(ui),
                 }
             });
         self.platform.open = open;
@@ -498,25 +589,7 @@ impl App {
         if self.platform.updated {
             ui.label(i18n::t("platform.updated"));
         }
-        let draft = &mut self.platform.draft;
-        ui.label(i18n::t("platform.model_title"));
-        ui.text_edit_singleline(&mut draft.title);
-        ui.label(i18n::t("platform.description"));
-        ui.text_edit_multiline(draft.description.get_or_insert_with(String::new));
-        for (label, value) in [
-            ("platform.category", &mut draft.category),
-            ("platform.material", &mut draft.material),
-            ("platform.license", &mut draft.license_type),
-        ] {
-            ui.label(i18n::t(label));
-            ui.text_edit_singleline(value.get_or_insert_with(String::new));
-        }
-        if ui
-            .add_enabled(
-                !draft.title.trim().is_empty(),
-                egui::Button::new(i18n::t("platform.update")),
-            )
-            .clicked()
+        if metadata_form(ui, &mut self.platform.draft, "platform.update")
             && let Some(active) = &self.platform.active
         {
             let owner = active.owner.clone();
@@ -533,6 +606,39 @@ impl App {
                     .ok_or(Error::InvalidResponse)?;
                 let filename = client.update(&model, source.id, &metadata, &project)?;
                 Ok(Event::Updated(owner, filename, metadata, revision))
+            });
+        }
+    }
+
+    fn open_platform_publish(&mut self, ctx: &egui::Context) {
+        if self.platform.view != View::Publish {
+            self.platform.draft = Metadata::default();
+        }
+        if self.platform.draft.title.trim().is_empty()
+            && let Some(stem) = self
+                .project_path
+                .as_deref()
+                .and_then(std::path::Path::file_stem)
+        {
+            self.platform.draft.title = stem.to_string_lossy().into_owned();
+        }
+        self.platform.view = View::Publish;
+        self.platform.open = true;
+        self.platform.error = None;
+        self.platform.published = None;
+        self.platform.connect(ctx);
+    }
+
+    fn platform_publish_form(&mut self, ui: &mut egui::Ui) {
+        ui.heading(i18n::t("platform.publish_menu"));
+        if metadata_form(ui, &mut self.platform.draft, "platform.publish") {
+            let metadata = self.platform.draft.clone();
+            let project = self.project.clone();
+            let revision = self.doc_rev;
+            self.platform.publishing_current_document = true;
+            self.platform.start(ui.ctx(), move |client| {
+                let model = client.publish(&metadata, &project)?;
+                Ok(Event::Published(model, metadata, revision))
             });
         }
     }
@@ -565,6 +671,8 @@ impl App {
             Err(TryRecvError::Disconnected) => Err(Error::Network),
         };
         self.platform.pending = None;
+        let publishing_current_document =
+            std::mem::take(&mut self.platform.publishing_current_document);
         if !self.platform.signed_in() {
             self.platform.storage = None;
             if self.platform.query.mine || self.platform.applied.mine {
@@ -579,7 +687,7 @@ impl App {
                 self.platform.search(ctx, self.platform.applied.clone());
             }
             Ok(Event::SignedOut) => {
-                self.platform.show_update = false;
+                self.platform.view = View::Browse;
                 self.platform.search(ctx, self.platform.applied.clone());
             }
             Ok(Event::Listing(page)) => {
@@ -603,8 +711,49 @@ impl App {
                 }
                 self.info(i18n::t("platform.updated"));
             }
+            Ok(Event::Published(model, metadata, revision)) => {
+                self.finish_platform_publish(
+                    model,
+                    metadata,
+                    revision,
+                    publishing_current_document,
+                );
+            }
             Err(error) => self.platform.error = Some(error),
         }
+    }
+
+    fn finish_platform_publish(
+        &mut self,
+        model: Model,
+        metadata: Metadata,
+        revision: u64,
+        current_document: bool,
+    ) {
+        let client = self.platform.client.as_ref();
+        let url = model.detail_url.as_deref().and_then(|raw| {
+            let url = client?.base().join(raw).ok()?;
+            (matches!(url.scheme(), "http" | "https")
+                && url.has_host()
+                && url.username().is_empty()
+                && url.password().is_none())
+            .then_some(url)
+        });
+        self.platform.published = Some(Published { url });
+        self.platform.view = View::Browse;
+        if current_document {
+            self.platform.active = client.and_then(|client| {
+                Some(ActiveModel {
+                    owner: published_owner(&model, client.base(), client.user()?.id)?,
+                    metadata,
+                    import_notice: None,
+                })
+            });
+            if self.project_path.is_none() && self.doc_rev == revision {
+                self.mark_clean();
+            }
+        }
+        self.info(i18n::t("platform.published"));
     }
 
     pub(super) fn install_online_model(&mut self, download: DownloadedModel) {
@@ -656,6 +805,40 @@ impl App {
             )),
         }
     }
+}
+
+fn published_owner(model: &Model, server: &Url, user_id: u64) -> Option<Ownership> {
+    let file = model
+        .files
+        .iter()
+        .find(|file| file.extension() == Ok("rcut"))
+        .or_else(|| model.files.first())?;
+    Some(Ownership {
+        server: server.to_string(),
+        user_id,
+        slug: model.slug.clone(),
+        filename: file.filename.clone(),
+    })
+}
+
+fn metadata_form(ui: &mut egui::Ui, draft: &mut Metadata, submit: &str) -> bool {
+    ui.label(i18n::t("platform.model_title"));
+    ui.text_edit_singleline(&mut draft.title);
+    ui.label(i18n::t("platform.description"));
+    ui.text_edit_multiline(draft.description.get_or_insert_with(String::new));
+    for (label, value) in [
+        ("platform.category", &mut draft.category),
+        ("platform.material", &mut draft.material),
+        ("platform.license", &mut draft.license_type),
+    ] {
+        ui.label(i18n::t(label));
+        ui.text_edit_singleline(value.get_or_insert_with(String::new));
+    }
+    ui.add_enabled(
+        !draft.title.trim().is_empty(),
+        egui::Button::new(i18n::t(submit)),
+    )
+    .clicked()
 }
 
 fn decode_preview(bytes: Vec<u8>) -> Option<egui::ColorImage> {
@@ -734,6 +917,60 @@ pub(in crate::app) mod tests {
 
     pub(in crate::app) fn has_platform_model(app: &App) -> bool {
         app.platform.active.is_some()
+    }
+
+    #[test]
+    fn published_model_prefers_the_first_rcut_file_for_updates() {
+        let mut model: Model = serde_json::from_str(
+            r#"{"id":1,"slug":"box","title":"Box","username":"owner","files":[
+                {"id":2,"filename":"thumb.svg","download_url":"/thumb.svg"},
+                {"id":3,"filename":"box.RCUT","download_url":"/box.rcut"},
+                {"id":4,"filename":"other.rcut","download_url":"/other.rcut"}
+            ]}"#,
+        )
+        .unwrap();
+        let server = Url::parse(platform::DEFAULT_URL).unwrap();
+        assert_eq!(
+            published_owner(&model, &server, 7).unwrap(),
+            Ownership {
+                server: server.to_string(),
+                user_id: 7,
+                slug: "box".into(),
+                filename: "box.RCUT".into(),
+            }
+        );
+        model.files.truncate(1);
+        assert_eq!(
+            published_owner(&model, &server, 7).unwrap().filename,
+            "thumb.svg"
+        );
+        model.files.clear();
+        assert!(published_owner(&model, &server, 7).is_none());
+    }
+
+    #[test]
+    fn publish_only_cleans_the_current_unchanged_document_without_a_local_file() {
+        let model: Model =
+            serde_json::from_str(r#"{"id":1,"slug":"box","title":"Box","username":"owner"}"#)
+                .unwrap();
+        let mut app = headless_app();
+        app.changed();
+        let revision = app.doc_rev;
+        app.finish_platform_publish(model.clone(), model.metadata.clone(), revision, true);
+        assert!(!app.is_dirty());
+        assert!(app.platform.published.as_ref().unwrap().url.is_none());
+
+        app.changed();
+        app.finish_platform_publish(model.clone(), model.metadata.clone(), revision, true);
+        assert!(app.is_dirty());
+
+        let revision = app.doc_rev;
+        app.finish_platform_publish(model.clone(), model.metadata.clone(), revision, false);
+        assert!(app.is_dirty());
+
+        app.project_path = Some("box.rcut".into());
+        app.finish_platform_publish(model.clone(), model.metadata.clone(), revision, true);
+        assert!(app.is_dirty());
     }
 
     #[test]
