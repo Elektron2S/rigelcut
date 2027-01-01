@@ -749,7 +749,10 @@ impl App {
                     import_notice: None,
                 })
             });
-            if self.project_path.is_none() && self.doc_rev == revision {
+            if self.project_path.is_none()
+                && self.project.linked_file.is_none()
+                && self.doc_rev == revision
+            {
                 self.mark_clean();
             }
         }
@@ -969,6 +972,11 @@ pub(in crate::app) mod tests {
         assert!(app.is_dirty());
 
         app.project_path = Some("box.rcut".into());
+        app.finish_platform_publish(model.clone(), model.metadata.clone(), revision, true);
+        assert!(app.is_dirty());
+
+        app.project_path = None;
+        app.project.linked_file = Some("linked.svg".into());
         app.finish_platform_publish(model.clone(), model.metadata.clone(), revision, true);
         assert!(app.is_dirty());
     }
